@@ -1,19 +1,20 @@
 === AB Security Shield ===
 Contributors: absiddikshakib
-Tags: security, login protection, hardening, file integrity, activity log
+Tags: security, firewall, waf, login protection, hardening
 Requires at least: 6.5
 Tested up to: 7.2
 Requires PHP: 8.1
-Stable tag: 1.1.2
+Stable tag: 2.0.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
-Lightweight WordPress security: login protection, safe hardening, file integrity checks, vulnerability alerts and an activity log.
+Lightweight security: WAF (monitor/block), login protection, hardening, file integrity, vulnerability alerts, activity log.
 
 == Description ==
 
 AB Security Shield is a lightweight security plugin for small business and WooCommerce sites:
 
+* Web application firewall (WAF): inspects requests for SQL injection, XSS, code/command execution, file-inclusion/path-traversal and known scanner user agents. It starts in monitor mode — matches are counted and logged, nothing is blocked — and block mode is opt-in after you review monitor results. Administrators, allowlisted IPs, logged-in admin-ajax/admin-post (including Elementor editor saves), authenticated REST, and WooCommerce AJAX/Store API/checkout requests are never inspected; password, nonce and token fields are never scanned or logged.
 * Login protection with lockouts and an IP allowlist.
 * Login IP & country blocking: reject login attempts from blocklisted IPs/CIDR ranges or blocked countries (browsing and WooCommerce checkout are never blocked).
 * Safe, reversible hardening toggles.
@@ -24,9 +25,9 @@ AB Security Shield is a lightweight security plugin for small business and WooCo
 * Optional authenticator-app two-factor authentication (TOTP) with recovery codes.
 * Database check & manual cleanup: read-only health checks (table prefix, autoloaded options, expired transients, revisions, spam, orphaned meta, database size) plus conservative one-click-at-a-time cleanup of well-defined junk. Never automatic.
 
-Version 1.1.0 adds the weekly email security report. Version 1.0.0 was the first stable release. It has been tested on a local WordPress 7.2 install (activation, login lockout, IP/country blocking, hardening headers/enumeration blocks, activity log, file-integrity scan including modified-file detection, two-factor login, database cleanup, and every admin screen), locally with WooCommerce and Elementor active, and checked with the official Plugin Check tool. Honest limitations: it is not a web application firewall and does not remove malware; login IP detection uses the direct connection IP, so behind some proxies/CDNs lockouts can be blunt (see the FAQ); the optional vulnerability check needs your own WPScan token and its free plan is quota-limited and non-commercial. As with any security plugin, test on staging first and keep a current backup.
+Version 2.0.0 adds the web application firewall (monitor mode by default). Version 1.0.0 was the first stable release. It has been tested on a local WordPress 7.2 install (activation, login lockout, IP/country blocking, hardening headers/enumeration blocks, activity log, file-integrity scan including modified-file detection, two-factor login, database cleanup, and every admin screen), locally with WooCommerce and Elementor active, and checked with the official Plugin Check tool. Honest limitations: the WAF is an in-plugin firewall — it inspects requests after WordPress and PHP have loaded, so it is not a server-level firewall and cannot stop attacks that never reach WordPress; it does not remove malware; login IP detection uses the direct connection IP, so behind some proxies/CDNs lockouts can be blunt (see the FAQ); the optional vulnerability check needs your own WPScan token and its free plan is quota-limited and non-commercial. As with any security plugin, test on staging first and keep a current backup.
 
-Single-site installs only. Multisite is not supported in v1.
+Single-site installs only. Multisite is not supported.
 
 == Installation ==
 
@@ -86,13 +87,29 @@ Cleanup is manual only — nothing runs on a schedule. Back up your database fir
 
 Once a week at 09:00 site time on the day you choose (Monday by default), AB Security Shield emails a plain-text summary of the last 7 days to the alert email address (the site admin email if that field is blank): failed logins, lockouts and blocked attempts, the last file-integrity result, vulnerability-check status, database-check warnings, how many administrators have two-factor authentication, and activity highlights. Action items are listed only when a real issue exists in the stored data; otherwise it says no action is needed. There is no security score. The report is built only from data already stored on your site: it triggers no scans and contacts no external service. Counts that cannot be known (for example when the activity log is switched off) are reported as unavailable, never as zero, and expired vulnerability details are reported as needing a re-check, never as safe. It is on by default; turn it off or change the day under Security Shield > Settings > Email alerts, or send one immediately with the dashboard button. Note: WordPress cron runs when the site receives visits, so on a low-traffic site the report can arrive later than 09:00.
 
-= Does this replace Wordfence or a firewall? =
+= How does the WAF work: monitor mode vs block mode? =
 
-No. Version 1 focuses on login protection, hardening, integrity checks and alerts. It is not a full web application firewall and does not remove malware.
+The WAF inspects each request early — URI, GET/POST parameters and (for scanner rules) the user agent — against conservative, well-known attack patterns in five categories you can toggle individually: SQL injection, cross-site scripting (XSS), code/command execution, file inclusion/path traversal, and known scanner user agents. In monitor mode (the default) matches are counted and recorded in the activity log with the rule ID and request path only (never parameter values), and every request is allowed. In block mode matches are rejected with a generic 403 that reveals no rule details. Run monitor mode first and review the WAF entries in the activity log; only switch to block when you are confident legitimate visitors are not matching. Pattern matching can have false positives, and no pattern list catches every possible payload.
+
+= Is the WAF a server-level firewall? =
+
+No, and any plugin claiming otherwise should be treated with suspicion. This WAF runs inside WordPress, after WordPress and PHP have loaded, so it cannot stop attacks that never reach WordPress (network-level floods, requests blocked or exploited at the web server, vulnerabilities in other server software). It inspects form parameters, not raw JSON/XML request bodies. For server-level protection use your host's or CDN's firewall (for example Cloudflare) in addition.
+
+= Will the WAF break WooCommerce or Elementor? =
+
+It is designed not to. Never inspected: administrators, allowlisted IPs, logged-in admin-ajax/admin-post requests (which covers Elementor editor saves), authenticated REST requests, WooCommerce wc-ajax and Store API endpoints, and WooCommerce checkout/cart POST bodies. Password, nonce and token fields are never scanned or logged, so strong passwords containing symbols are unaffected. Still, run monitor mode first on a live store and check the log before enabling block mode.
+
+= Someone legitimate is being blocked by the WAF. How do I fix it? =
+
+Add their IP address to the IP allowlist (allowlisted IPs are always exempt), switch the WAF back to monitor mode, turn off the rule category that matched (the activity log shows the rule ID), or — if you cannot sign in — define `ABSS_DISABLE_WAF` as `true` in `wp-config.php` to disable inspection entirely, sign in, fix the settings, then remove the constant. Note this constant is separate from `ABSS_DISABLE_LOGIN_PROTECTION`, which covers login protection and IP/country blocking.
+
+= Does this replace Wordfence or a server firewall? =
+
+No. It adds an in-plugin WAF with monitor/block modes alongside login protection, hardening, integrity checks and alerts, but it is not a server-level firewall, has no malware removal, and does not use a cloud threat-intelligence feed.
 
 == Privacy ==
 
-Login protection stores failed-login IP addresses and usernames; rows are pruned after 7 days. The activity log records security events (logins, lockouts, user/plugin/theme changes, updates, settings changes) with IP addresses and usernames, kept for a configurable retention period (default 30 days, deleted daily, with a hard row cap). Passwords, tokens, cookies and API keys are never logged, and settings changes are logged by key name only, never by value. The vulnerability check, when enabled by the site owner, sends plugin/theme slugs and the WordPress version to WPScan using the site owner's own API token; installed plugin/theme versions are compared on this site and are not sent. Country blocking, when enabled and no Cloudflare country header is present, sends the login visitor's IP address to ipapi.co; the detected country is cached on this site for 24 hours. Blocked login attempts are recorded in the activity log at most once per IP per hour.
+Login protection stores failed-login IP addresses and usernames; rows are pruned after 7 days. The activity log records security events (logins, lockouts, user/plugin/theme changes, updates, settings changes) with IP addresses and usernames, kept for a configurable retention period (default 30 days, deleted daily, with a hard row cap). Passwords, tokens, cookies and API keys are never logged, and settings changes are logged by key name only, never by value. The vulnerability check, when enabled by the site owner, sends plugin/theme slugs and the WordPress version to WPScan using the site owner's own API token; installed plugin/theme versions are compared on this site and are not sent. Country blocking, when enabled and no Cloudflare country header is present, sends the login visitor's IP address to ipapi.co; the detected country is cached on this site for 24 hours. Blocked login attempts are recorded in the activity log at most once per IP per hour. The WAF inspects request URIs, parameters and user agents on this site only and sends nothing anywhere; matches are recorded with the rule ID, request path and IP address (throttled to once per IP and rule per hour), never with parameter values, and daily monitored/blocked counters are kept for 30 days.
 
 == External services ==
 
@@ -103,6 +120,9 @@ The vulnerability check contacts the WPScan API (https://wpscan.com/api/v3/) whe
 Country blocking contacts the ipapi.co API (https://ipapi.co/) only when country blocking is enabled, a login is attempted, and no Cloudflare CF-IPCountry header is present. Only the visitor's IP address is sent, in the request URL over HTTPS, to https://ipapi.co/{ip}/country/ ; the plain-text two-letter country code returned is cached on this site for 24 hours. Private/reserved IP addresses are never sent. If the lookup fails, the login is allowed. ipapi.co privacy policy: https://ipapi.co/privacy/ Terms of service: https://ipapi.co/terms/
 
 == Upgrade Notice ==
+
+= 2.0.0 =
+Adds a web application firewall, ON in monitor mode by default: matches are counted and logged, nothing is blocked until you switch to block mode under Settings > Web application firewall (WAF). Review monitor results first. Emergency bypass: ABSS_DISABLE_WAF in wp-config.php.
 
 = 1.1.2 =
 Security fix — update promptly if you use two-factor authentication. Closes a two-factor bypass, makes failed codes count toward lockouts, and adds the code field to the WooCommerce login form.
@@ -135,6 +155,12 @@ Adds optional TOTP two-factor authentication (off by default). Test enrolment an
 QA build. Tested on local WordPress 7.2 and with Plugin Check.
 
 == Changelog ==
+
+= 2.0.0 =
+* New web application firewall (major feature): request inspection at plugins_loaded priority 1 against conservative documented rules in five toggleable categories — SQL injection (union select, tautologies, time-based, schema probing, stacked queries, quote-comment), XSS (script tags, javascript: URIs, event handlers, svg/math handlers, data:text/html), code/command execution (eval/base64_decode and similar, shell metacharacters, command substitution, PHP tags), file inclusion/path traversal (../ sequences, wp-config and sensitive files, stream wrappers) and known scanner user agents. Input is bounded (max 100 parameters, 4 KB per value) and normalised (repeated URL-decoding, entity decoding) before matching.
+* Monitor mode by default: matches are counted in daily counters (30 days kept, shown on the dashboard and in the weekly report) and logged throttled (once per IP + rule per hour, rule ID + path only, never values). Block mode is opt-in and returns a generic 403 with no rule details.
+* False-positive safeguards: administrators, allowlisted IPs, logged-in admin-ajax/admin-post (Elementor saves), authenticated REST, WooCommerce wc-ajax/Store API endpoints and checkout/cart POST bodies are never inspected; password/nonce/token fields are never scanned or logged. Emergency bypass ABSS_DISABLE_WAF in wp-config.php, separate from the login-protection bypass.
+* Honest limits documented in settings and FAQ: an in-plugin WAF inspects after WordPress loads and is not a server-level firewall; raw JSON/XML bodies are not inspected. WAF stats option removed on uninstall. Dashboard card, settings section and weekly-report WAF line added. Note: dashboard/settings screenshots predate the WAF.
 
 = 1.1.2 =
 * Security fix (two-factor): the application-password exemption previously triggered on the mere presence of a Basic-auth header, so a stolen main password plus a bogus header could skip the code check. Exemption now requires core's application_password_did_authenticate signal for the same user; XML-RPC with the main password is rejected for enrolled users (use an application password).

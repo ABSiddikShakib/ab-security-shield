@@ -18,6 +18,7 @@ delete_option( 'abss_vulnerability_state' );
 delete_option( 'abss_alerts_state' );
 delete_option( 'abss_database_check' );
 delete_option( 'abss_weekly_report_last_sent' );
+delete_option( 'abss_waf_stats' );
 
 foreach ( array( 'abss_file_integrity_scan', 'abss_file_integrity_continue', 'abss_vulnerability_check', 'abss_prune_activity_log', 'abss_weekly_report' ) as $abss_hook ) {
 	wp_clear_scheduled_hook( $abss_hook );

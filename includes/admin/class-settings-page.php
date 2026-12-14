@@ -330,6 +330,10 @@ class SettingsPage {
 				'title' => __( 'Login IP & country blocking', 'ab-security-shield' ),
 				'intro' => __( 'Blocks login attempts only — visitors and WooCommerce customers can still browse and buy. Allowlisted IPs are always exempt. Country blocking is off by default: without a Cloudflare country header, the login IP address is sent to ipapi.co to detect its country (cached 24 hours); unknown countries are never blocked. Emergency bypass: ABSS_DISABLE_LOGIN_PROTECTION in wp-config.php also disables this blocking.', 'ab-security-shield' ),
 			),
+			'waf'         => array(
+				'title' => __( 'Web application firewall (WAF)', 'ab-security-shield' ),
+				'intro' => __( 'Inspects requests for known attack patterns (SQL injection, XSS, code/command execution, file inclusion, scanner user agents). It starts in monitor mode: matches are counted and logged, nothing is blocked. Review the activity log, then switch to block mode when you are confident there are no false positives. Honest limit: this in-plugin WAF inspects requests after WordPress loads — it is not a server-level firewall and cannot stop attacks that never reach WordPress. Administrators, allowlisted IPs, logged-in admin-ajax/admin-post (including Elementor editor saves), authenticated REST, and WooCommerce AJAX/Store API/checkout requests are never inspected. Emergency bypass: define ABSS_DISABLE_WAF as true in wp-config.php.', 'ab-security-shield' ),
+			),
 			'hardening'   => array(
 				'title' => __( 'Hardening', 'ab-security-shield' ),
 				'intro' => __( 'Active. Safe options are on by default; risky options are off and marked with a warning. Every toggle reverses on the next request after you switch it off.', 'ab-security-shield' ),
@@ -463,6 +467,68 @@ class SettingsPage {
 						$cf_country
 					)
 					: __( 'Two-letter ISO country codes, comma separated (e.g. RU, CN). Only used when country blocking is on. Invalid codes are removed on save.', 'ab-security-shield' ),
+			),
+
+			// Web application firewall.
+			array(
+				'key'            => 'waf_enabled',
+				'section'        => 'waf',
+				'type'           => 'checkbox',
+				'label'          => __( 'WAF', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Inspect requests for known attack patterns', 'ab-security-shield' ),
+				'description'    => __( 'On by default in monitor mode, which blocks nothing. Password, nonce and token fields are never inspected or logged.', 'ab-security-shield' ),
+			),
+			array(
+				'key'         => 'waf_mode',
+				'section'     => 'waf',
+				'type'        => 'select',
+				'label'       => __( 'WAF mode', 'ab-security-shield' ),
+				'description' => __( 'Monitor: count and log matches, allow every request. Block: reject matches with a generic 403.', 'ab-security-shield' ),
+				'warning'     => __( 'Block mode can block real customers if a rule matches legitimate input. Run monitor mode first, review WAF entries in the activity log, and only then switch to block. If someone is wrongly blocked, add their IP to the allowlist, switch back to monitor, or define ABSS_DISABLE_WAF in wp-config.php.', 'ab-security-shield' ),
+				'options'     => array(
+					'monitor' => __( 'Monitor only (recommended first)', 'ab-security-shield' ),
+					'block'   => __( 'Block matching requests', 'ab-security-shield' ),
+				),
+			),
+			array(
+				'key'            => 'waf_rule_sqli',
+				'section'        => 'waf',
+				'type'           => 'checkbox',
+				'label'          => __( 'SQL injection rules', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Detect SQL injection patterns (union select, tautologies, time-based, schema probing)', 'ab-security-shield' ),
+				'description'    => '',
+			),
+			array(
+				'key'            => 'waf_rule_xss',
+				'section'        => 'waf',
+				'type'           => 'checkbox',
+				'label'          => __( 'XSS rules', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Detect cross-site scripting patterns (script tags, javascript: URIs, event handlers)', 'ab-security-shield' ),
+				'description'    => '',
+			),
+			array(
+				'key'            => 'waf_rule_rce',
+				'section'        => 'waf',
+				'type'           => 'checkbox',
+				'label'          => __( 'Code/command execution rules', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Detect code and shell command patterns (eval, base64_decode, shell metacharacters)', 'ab-security-shield' ),
+				'description'    => '',
+			),
+			array(
+				'key'            => 'waf_rule_lfi',
+				'section'        => 'waf',
+				'type'           => 'checkbox',
+				'label'          => __( 'File inclusion rules', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Detect path traversal and sensitive-file access (../, wp-config, /etc/passwd, stream wrappers)', 'ab-security-shield' ),
+				'description'    => '',
+			),
+			array(
+				'key'            => 'waf_rule_scanner',
+				'section'        => 'waf',
+				'type'           => 'checkbox',
+				'label'          => __( 'Scanner user-agent rules', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Detect known scanner user agents (sqlmap, nikto, nmap, WPScan, etc.)', 'ab-security-shield' ),
+				'description'    => __( 'User agents are easy to spoof; this catches lazy automated scans only. If you run your own vulnerability scans, expect them in the log — or allowlist your scanning IP.', 'ab-security-shield' ),
 			),
 
 			// Hardening — safe defaults.

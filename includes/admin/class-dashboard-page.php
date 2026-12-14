@@ -22,6 +22,7 @@ use ABSecurityShield\LoginProtection;
 use ABSecurityShield\Settings;
 use ABSecurityShield\DatabaseCheck;
 use ABSecurityShield\WeeklyReport;
+use ABSecurityShield\Waf;
 
 defined( 'ABSPATH' ) || exit;
 
@@ -49,7 +50,7 @@ class DashboardPage {
 
 			<div class="notice notice-info">
 				<p>
-					<strong><?php echo esc_html__( 'All modules: login protection, IP/country blocking, hardening, activity log, file integrity, vulnerability check, email alerts, weekly security report, two-factor authentication and database check/cleanup.', 'ab-security-shield' ); ?></strong>
+					<strong><?php echo esc_html__( 'All modules: web application firewall, login protection, IP/country blocking, hardening, activity log, file integrity, vulnerability check, email alerts, weekly security report, two-factor authentication and database check/cleanup.', 'ab-security-shield' ); ?></strong>
 					<?php echo esc_html__( 'This dashboard shows how the plugin is configured, module by module. As with any security plugin, test changes on staging first and keep a current backup.', 'ab-security-shield' ); ?>
 				</p>
 			</div>
@@ -196,6 +197,15 @@ class DashboardPage {
 				'detail'      => $this->ip_blocking_detail( $settings ),
 			),
 			array(
+				'label'       => __( 'Web application firewall (WAF)', 'ab-security-shield' ),
+				'configured'  => (bool) $settings['waf_enabled'] && ! Waf::is_bypassed(),
+				'active'      => true,
+				'phase'       => 16,
+				'section'     => 'waf',
+				'description' => __( 'Inspects requests for known attack patterns. Monitor mode counts and logs only; block mode rejects matches. Not a server-level firewall.', 'ab-security-shield' ),
+				'detail'      => $this->waf_detail( $settings ),
+			),
+			array(
 				'label'       => __( 'Hardening', 'ab-security-shield' ),
 				'configured'  => $hardening_selected > 0,
 				'active'      => true,
@@ -287,6 +297,32 @@ class DashboardPage {
 				'description' => __( 'Read-only database health checks and conservative manual cleanup of expired transients, revisions, spam and orphaned meta. Never automatic.', 'ab-security-shield' ),
 				'detail'      => $this->database_detail(),
 			),
+		);
+	}
+
+	/**
+	 * WAF card detail: mode plus today's counters.
+	 *
+	 * @param array<string,mixed> $settings Current settings.
+	 * @return string
+	 */
+	private function waf_detail( array $settings ) {
+		if ( Waf::is_bypassed() ) {
+			return __( 'Bypassed by the ABSS_DISABLE_WAF constant in wp-config.php.', 'ab-security-shield' );
+		}
+
+		if ( ! $settings['waf_enabled'] ) {
+			return __( 'Switched off. Turn it on under Settings > Web application firewall (WAF); it starts in monitor mode.', 'ab-security-shield' );
+		}
+
+		$today = ( new Waf() )->today_counts();
+
+		return sprintf(
+			/* translators: 1: mode (monitor/block), 2: monitored today, 3: blocked today. */
+			__( 'Mode: %1$s. Today: %2$d monitored, %3$d blocked. See the activity log for rule details.', 'ab-security-shield' ),
+			'block' === $settings['waf_mode'] ? __( 'block', 'ab-security-shield' ) : __( 'monitor (nothing blocked)', 'ab-security-shield' ),
+			$today['monitored'],
+			$today['blocked']
 		);
 	}
 

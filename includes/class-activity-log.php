@@ -96,6 +96,8 @@ class ActivityLog {
 			'database_cleanup'              => __( 'Database cleanup', 'ab-security-shield' ),
 			'weekly_report_sent'            => __( 'Weekly report sent', 'ab-security-shield' ),
 			'weekly_report_failed'          => __( 'Weekly report email failed', 'ab-security-shield' ),
+			'waf_monitored'                 => __( 'WAF match monitored (allowed)', 'ab-security-shield' ),
+			'waf_blocked'                   => __( 'WAF request blocked', 'ab-security-shield' ),
 		);
 	}
 

@@ -2,8 +2,8 @@
 /**
  * Plugin Name:       AB Security Shield
  * Plugin URI:        https://absiddikshakib.com/
- * Description:       Lightweight WordPress security: login protection and IP/country blocking, hardening, file integrity, vulnerability alerts, activity log, email alerts and a weekly security report, TOTP two-factor authentication and database check/cleanup.
- * Version:           1.1.2
+ * Description:       Lightweight WordPress security: web application firewall (monitor/block), login protection and IP/country blocking, hardening, file integrity, vulnerability alerts, activity log, email alerts and a weekly security report, TOTP two-factor authentication and database check/cleanup.
+ * Version:           2.0.0
  * Author:            AB Siddik Shakib
  * Author URI:        https://absiddikshakib.com/
  * License:           GPLv2 or later
@@ -18,7 +18,7 @@
 
 defined( 'ABSPATH' ) || exit;
 
-define( 'ABSS_VERSION', '1.1.2' );
+define( 'ABSS_VERSION', '2.0.0' );
 define( 'ABSS_PLUGIN_FILE', __FILE__ );
 define( 'ABSS_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
 define( 'ABSS_PLUGIN_URL', plugin_dir_url( __FILE__ ) );
@@ -27,6 +27,11 @@ define( 'ABSS_PLUGIN_BASENAME', plugin_basename( __FILE__ ) );
 require_once ABSS_PLUGIN_DIR . 'includes/class-autoloader.php';
 
 \ABSecurityShield\Autoloader::register();
+
+// The WAF must inspect at plugins_loaded priority 1, so it is
+// registered here, before plugins_loaded fires. Every other
+// module registers from Plugin::run() at the default priority.
+( new \ABSecurityShield\Waf() )->register();
 
 register_activation_hook( __FILE__, array( '\ABSecurityShield\Activator', 'activate' ) );
 register_deactivation_hook( __FILE__, array( '\ABSecurityShield\Deactivator', 'deactivate' ) );

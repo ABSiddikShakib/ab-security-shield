@@ -319,6 +319,7 @@ class WeeklyReport {
 		$lines[] = '';
 
 		$lines = array_merge( $lines, $this->login_lines() );
+		$lines = array_merge( $lines, $this->waf_lines() );
 		$lines = array_merge( $lines, $this->integrity_lines( $actions ) );
 		$lines = array_merge( $lines, $this->vulnerability_lines( $actions ) );
 		$lines = array_merge( $lines, $this->database_lines( $actions ) );
@@ -366,6 +367,35 @@ class WeeklyReport {
 			__( 'Currently locked out: %d IP + username pair(s).', 'ab-security-shield' ),
 			$locked
 		);
+		$lines[] = '';
+
+		return $lines;
+	}
+
+	/**
+	 * WAF section, from the stored daily counters.
+	 *
+	 * @return string[]
+	 */
+	private function waf_lines() {
+		$lines = array( __( 'Web application firewall (last 7 days)', 'ab-security-shield' ) );
+		$waf   = new Waf( $this->clock );
+
+		if ( Waf::is_bypassed() ) {
+			$lines[] = __( 'WAF bypassed by the ABSS_DISABLE_WAF constant in wp-config.php.', 'ab-security-shield' );
+		} elseif ( ! $waf->is_enabled() ) {
+			$lines[] = __( 'WAF is switched off.', 'ab-security-shield' );
+		} else {
+			$counts  = $waf->counts_last_days( 7 );
+			$lines[] = sprintf(
+				/* translators: 1: mode (monitor/block), 2: monitored count, 3: blocked count. */
+				__( 'Mode: %1$s. Requests matching attack patterns: %2$d monitored (allowed), %3$d blocked.', 'ab-security-shield' ),
+				$waf->mode(),
+				$counts['monitored'],
+				$counts['blocked']
+			);
+		}
+
 		$lines[] = '';
 
 		return $lines;

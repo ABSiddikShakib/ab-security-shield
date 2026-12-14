@@ -93,6 +93,18 @@ class Settings {
 			// enabling adds a code field to the login form.
 			'two_factor_enabled'                 => false,
 			'two_factor_require_admins'          => false,
+
+			// Web application firewall (Phase 16). On by default
+			// in MONITOR mode: matches are counted and logged,
+			// nothing is blocked until the owner switches to
+			// block mode after reviewing monitor results.
+			'waf_enabled'                        => true,
+			'waf_mode'                           => 'monitor',
+			'waf_rule_sqli'                      => true,
+			'waf_rule_xss'                       => true,
+			'waf_rule_rce'                       => true,
+			'waf_rule_lfi'                       => true,
+			'waf_rule_scanner'                   => true,
 		);
 	}
 
@@ -200,6 +212,12 @@ class Settings {
 			'two_factor_enabled',
 			'two_factor_require_admins',
 			'country_block_enabled',
+			'waf_enabled',
+			'waf_rule_sqli',
+			'waf_rule_xss',
+			'waf_rule_rce',
+			'waf_rule_lfi',
+			'waf_rule_scanner',
 		);
 
 		foreach ( $booleans as $key ) {
@@ -236,6 +254,13 @@ class Settings {
 			$input,
 			'weekly_report_day',
 			array( 'mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun' ),
+			$defaults
+		);
+
+		$output['waf_mode'] = self::sanitize_enum(
+			$input,
+			'waf_mode',
+			array( 'monitor', 'block' ),
 			$defaults
 		);
 
