@@ -239,5 +239,106 @@ check(
 	$before_failed + 2 === $log->count_events( 'failed_login' )
 );
 
+// --- Batch C: suspicious-activity correlation -------------------------------
+$now += 2 * DAY_IN_SECONDS;
+$GLOBALS['abss_test_transient_store'] = array();
+$suspicious = static function () use ( $log ) {
+	return $log->count_events( 'suspicious_activity' );
+};
+$seed = static function ( $type, $description, $ip, $user = '' ) use ( $log ) {
+	return $log->log(
+		$type,
+		$description,
+		array(
+			'user_id'    => 0,
+			'user_login' => $user,
+			'ip_address' => $ip,
+		)
+	);
+};
+
+// (a) Hit: 3 failed + WAF + lockout, same IP, within 1h.
+$before = $suspicious();
+for ( $i = 0; $i < 3; $i++ ) {
+	$seed( 'failed_login', 'Failed login attempt for username admin.', '198.51.100.77', 'admin' );
+}
+$seed( 'waf_blocked', 'WAF blocked request (sqli).', '198.51.100.77' );
+check( 'correlation (a) no hit before lockout completes pattern', $before === $suspicious() );
+$seed( 'lockout_created', 'Login locked for username admin from IP 198.51.100.77 after 5 failed attempts.', '198.51.100.77', 'admin' );
+check( 'correlation (a) ip attack burst fires', $before + 1 === $suspicious() );
+$seed( 'failed_login', 'Failed login attempt for username admin.', '198.51.100.77', 'admin' );
+$seed( 'lockout_created', 'Login locked again.', '198.51.100.77', 'admin' );
+check( 'correlation (a) deduped per rule+IP in window', $before + 1 === $suspicious() );
+
+// (a) Miss: no WAF hit.
+$before = $suspicious();
+for ( $i = 0; $i < 3; $i++ ) {
+	$seed( 'failed_login', 'Failed login attempt for username admin.', '198.51.100.78', 'admin' );
+}
+$seed( 'lockout_created', 'Login locked.', '198.51.100.78', 'admin' );
+check( 'correlation (a) miss without WAF hit', $before === $suspicious() );
+
+// (b) Hit: admin login after 2 lockouts, different IP.
+$now   += 2 * HOUR_IN_SECONDS;
+$before = $suspicious();
+$seed( 'lockout_created', 'Login locked for username boss.', '198.51.100.79', 'boss' );
+$seed( 'lockout_created', 'Login locked for username boss again.', '198.51.100.79', 'boss' );
+$seed( 'admin_login', 'Administrator boss logged in.', '198.51.100.80', 'boss' );
+check( 'correlation (b) admin login after lockouts fires', $before + 1 === $suspicious() );
+
+// (b) Miss: admin login with no recent lockouts.
+$now   += 2 * HOUR_IN_SECONDS;
+$before = $suspicious();
+$seed( 'admin_login', 'Administrator boss logged in.', '198.51.100.80', 'boss' );
+check( 'correlation (b) miss without recent lockouts', $before === $suspicious() );
+
+// (c) Hit: plugin activation + new administrator, same IP, 10 minutes.
+$before = $suspicious();
+$seed( 'plugin_activated', 'Plugin evil/evil.php activated.', '198.51.100.81', 'boss' );
+$now += 300;
+$seed( 'user_created', 'User newadmin2 created with role administrator.', '198.51.100.81', 'newadmin2' );
+check( 'correlation (c) plugin + new admin fires', $before + 1 === $suspicious() );
+
+// (c) Miss: plugin activation + editor creation.
+$now   += HOUR_IN_SECONDS;
+$before = $suspicious();
+$seed( 'plugin_activated', 'Plugin akismet/akismet.php activated.', '198.51.100.82', 'boss' );
+$seed( 'user_created', 'User neweditor2 created with role editor.', '198.51.100.82', 'neweditor2' );
+check( 'correlation (c) miss for non-admin user', $before === $suspicious() );
+
+// (c) Role elevation variant.
+$now   += HOUR_IN_SECONDS;
+$before = $suspicious();
+$seed( 'plugin_installed', 'Plugin x/x.php installed.', '198.51.100.83', 'boss' );
+$seed( 'user_role_changed', 'Role for user promoted1 changed from editor to administrator.', '198.51.100.83', 'promoted1' );
+check( 'correlation (c) plugin + role elevation fires', $before + 1 === $suspicious() );
+
+// (d) Hit: settings change + new administrator within 30 minutes.
+$now   += HOUR_IN_SECONDS;
+$before = $suspicious();
+$seed( 'settings_changed', 'Security Shield settings changed: waf_mode.', '198.51.100.84', 'boss' );
+$now += 600;
+$seed( 'user_created', 'User newadmin3 created with role administrator.', '198.51.100.84', 'newadmin3' );
+check( 'correlation (d) settings + new admin fires', $before + 1 === $suspicious() );
+
+// (d) Miss: new administrator alone, no settings change nearby.
+$now   += 2 * HOUR_IN_SECONDS;
+$before = $suspicious();
+$seed( 'user_created', 'User newadmin4 created with role administrator.', '198.51.100.85', 'newadmin4' );
+check( 'correlation (d) miss without settings change', $before === $suspicious() );
+
+// Toggle off: pattern completes but nothing fires.
+Settings::update( array( 'activity_correlation_enabled' => false ) );
+$before = $suspicious();
+for ( $i = 0; $i < 3; $i++ ) {
+	$seed( 'failed_login', 'Failed login attempt for username admin.', '198.51.100.86', 'admin' );
+}
+$seed( 'waf_blocked', 'WAF blocked request (xss).', '198.51.100.86' );
+$seed( 'lockout_created', 'Login locked.', '198.51.100.86', 'admin' );
+check( 'correlation toggle off silences rules', $before === $suspicious() );
+Settings::update( array( 'activity_correlation_enabled' => true ) );
+check( 'correlation on by default in defaults', true === Settings::defaults()['activity_correlation_enabled'] );
+check( 'suspicious_activity is a known event type', ActivityLog::is_known_event_type( 'suspicious_activity' ) );
+
 echo $failures ? "\n{$failures} failure(s)\n" : "\nAll activity log tests passed.\n";
 exit( $failures ? 1 : 0 );

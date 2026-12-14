@@ -105,5 +105,20 @@ check( 'ensure_defaults preserves user choice', Settings::get( 'login_max_attemp
 Settings::reset_defaults();
 check( 'reset restores defaults', Settings::all(), $defaults );
 
+// Batch C defaults + enums.
+check( 'PP conservative default', $defaults['hardening_permissions_policy'], 'conservative' );
+check( 'COOP off default', $defaults['hardening_coop'], 'off' );
+check( 'CSP mode off default', $defaults['hardening_csp_mode'], 'off' );
+check( 'correlation on default', $defaults['activity_correlation_enabled'], true );
+$clean = Settings::sanitize(
+	array(
+		'hardening_coop'     => 'SAME-ORIGIN-ALLOW-POPUPS',
+		'hardening_csp_mode' => 'enforce',
+	)
+);
+check( 'COOP enum normalised', $clean['hardening_coop'], 'same-origin-allow-popups' );
+check( 'CSP enforce kept when explicit', $clean['hardening_csp_mode'], 'enforce' );
+check( 'enum options exposed for import validation', isset( Settings::enum_options()['hardening_csp_mode'] ), true );
+
 echo $failures ? "\n{$failures} failure(s)\n" : "\nAll settings tests passed.\n";
 exit( $failures ? 1 : 0 );

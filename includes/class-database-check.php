@@ -172,7 +172,7 @@ class DatabaseCheck {
 		$checks['expired_transients'] = $this->count_check(
 			__( 'Expired transients', 'ab-security-shield' ),
 			$this->count_expired_transients(),
-			__( 'Temporary cached values whose expiry time has passed. WordPress normally clears these itself; leftovers are safe to delete.', 'ab-security-shield' ),
+			__( 'Temporary cached values whose expiry time has passed, including site transients. WordPress normally clears these itself; leftovers are safe to delete.', 'ab-security-shield' ),
 			'expired_transients'
 		);
 
@@ -249,6 +249,12 @@ class DatabaseCheck {
 			__( 'Cached embed HTML (for example YouTube/Twitter embeds). Safe to delete; WordPress rebuilds it on demand.', 'ab-security-shield' ),
 			'oembed_cache'
 		);
+
+		$checks['duplicate_user_emails'] = $this->duplicate_user_emails_check();
+		$checks['administrators']        = $this->administrators_check();
+		$checks['serialized_objects']    = $this->serialized_objects_check();
+		$checks['unknown_cron_hooks']    = $this->unknown_cron_hooks_check();
+		$checks['tables_without_pk']     = $this->tables_without_primary_key_check();
 
 		$size              = $this->database_size();
 		$checks['db_size'] = array(
@@ -686,6 +692,345 @@ class DatabaseCheck {
 		);
 
 		return max( 0, (int) $count );
+	}
+
+
+	/**
+	 * Duplicate user email addresses (counts only, never the
+	 * addresses). WordPress normally prevents duplicates;
+	 * finding them means imports, manual edits or another
+	 * plugin bypassed that, which can confuse password
+	 * resets. Report only: users are never deleted here.
+	 *
+	 * @return array<string,mixed>
+	 */
+	private function duplicate_user_emails_check() {
+		global $wpdb;
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Prepared statement; counts only.
+		$count = $wpdb->get_var(
+			$wpdb->prepare(
+				'SELECT COUNT(*) FROM (SELECT LOWER(user_email) AS email FROM %i WHERE user_email <> %s GROUP BY LOWER(user_email) HAVING COUNT(*) > 1) AS dup_emails',
+				$this->table( 'users' ),
+				''
+			)
+		);
+
+		$count = max( 0, (int) $count );
+
+		return array(
+			'label'       => __( 'Duplicate user emails', 'ab-security-shield' ),
+			'status'      => $count > 0 ? 'warning' : 'ok',
+			'count'       => $count,
+			'display'     => (string) $count,
+			'explanation' => $count > 0
+				? __( 'Email addresses shared by more than one user account (addresses are not shown). WordPress normally prevents this; duplicates usually come from imports or manual database edits and can confuse password resets. Review the accounts under Users and merge or correct them manually — this plugin never deletes users.', 'ab-security-shield' )
+				: __( 'No email address is shared by more than one user account.', 'ab-security-shield' ),
+			'cleanup'     => '',
+		);
+	}
+
+	/**
+	 * Administrator accounts: count plus usernames (capped).
+	 * Usernames are already visible to administrators under
+	 * Users; no emails or other details are shown.
+	 *
+	 * @return array<string,mixed>
+	 */
+	private function administrators_check() {
+		global $wpdb;
+
+		// Fetch one past the display cap so an unexpectedly
+		// large admin list is reported honestly as capped.
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Prepared statement; usernames only.
+		$rows = $wpdb->get_results(
+			$wpdb->prepare(
+				'SELECT u.user_login FROM %i AS u INNER JOIN %i AS m ON m.user_id = u.ID WHERE m.meta_key = %s AND m.meta_value LIKE %s ORDER BY u.user_login ASC LIMIT %d',
+				$this->table( 'users' ),
+				$this->table( 'usermeta' ),
+				$wpdb->prefix . 'capabilities',
+				'%' . $wpdb->esc_like( '"administrator"' ) . '%',
+				101
+			)
+		);
+
+		$names = array();
+		if ( is_array( $rows ) ) {
+			foreach ( $rows as $row ) {
+				if ( isset( $row->user_login ) ) {
+					$names[] = (string) $row->user_login;
+				}
+			}
+		}
+
+		$count   = count( $names );
+		$capped  = $count > 100;
+		$shown   = array_slice( $names, 0, 20 );
+		$display = $capped ? '100+' : (string) $count;
+
+		if ( 0 === $count ) {
+			$status      = 'warning';
+			$explanation = __( 'No administrator account was found. Without one nobody can manage the site; create one via WP-CLI or your hosting tools if this is not expected (for example on a multisite network, where super admins are managed separately).', 'ab-security-shield' );
+		} else {
+			$status      = 'info';
+			$explanation = sprintf(
+				/* translators: %s: administrator usernames, capped list. */
+				__( 'Administrator accounts: %s. Every administrator can install plugins and edit the site, so remove or demote any account you do not recognise under Users. This plugin never deletes users.', 'ab-security-shield' ),
+				implode( ', ', $shown ) . ( $count > count( $shown ) ? ', …' : '' )
+			);
+		}
+
+		return array(
+			'label'       => __( 'Administrators', 'ab-security-shield' ),
+			'status'      => $status,
+			'count'       => $capped ? 100 : $count,
+			'display'     => $display,
+			'explanation' => $explanation,
+			'cleanup'     => '',
+		);
+	}
+
+	/**
+	 * Options containing serialized PHP objects: count plus
+	 * option names (capped), never values. WordPress
+	 * unserializes option values when reading them, so an
+	 * object stored by an unknown source is an
+	 * object-injection surface worth reviewing; many
+	 * plugins also store objects legitimately. Transient
+	 * rows are excluded (short-lived cache). Candidate
+	 * fetch is bounded; values are only pattern-checked
+	 * in memory and never displayed or logged.
+	 *
+	 * @return array<string,mixed>
+	 */
+	private function serialized_objects_check() {
+		global $wpdb;
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Prepared statement; names reported, values only pattern-checked.
+		$rows = $wpdb->get_results(
+			$wpdb->prepare(
+				'SELECT option_name, option_value FROM %i WHERE option_value LIKE %s AND option_name NOT LIKE %s AND option_name NOT LIKE %s LIMIT %d',
+				$this->table( 'options' ),
+				'%' . $wpdb->esc_like( 'O:' ) . '%',
+				$wpdb->esc_like( '_transient_' ) . '%',
+				$wpdb->esc_like( '_site_transient_' ) . '%',
+				200
+			)
+		);
+
+		$names      = array();
+		$candidates = is_array( $rows ) ? count( $rows ) : 0;
+		if ( is_array( $rows ) ) {
+			foreach ( $rows as $row ) {
+				if ( isset( $row->option_name, $row->option_value )
+					&& self::contains_serialized_object( (string) $row->option_value ) ) {
+					$names[] = (string) $row->option_name;
+				}
+			}
+		}
+
+		$count  = count( $names );
+		$capped = $candidates >= 200;
+
+		return array(
+			'label'       => __( 'Options with serialized objects', 'ab-security-shield' ),
+			'status'      => $count > 0 ? 'info' : 'ok',
+			'count'       => $count,
+			'display'     => ( $capped ? '≥' : '' ) . $count,
+			'explanation' => $count > 0
+				? sprintf(
+					/* translators: %s: option names, capped list. */
+					__( 'Options storing serialized PHP objects (names only, values are never shown; transients excluded): %1$s. Many plugins do this legitimately. Review any name you do not recognise: WordPress unserializes options when reading them, so an object planted by an attacker is an object-injection risk. Report only — options are never deleted here.%2$s', 'ab-security-shield' ),
+					implode( ', ', array_slice( $names, 0, 10 ) ) . ( $count > 10 ? ', …' : '' ),
+					$capped ? ' ' . __( 'The candidate scan hit its 200-row cap, so the real count may be higher.', 'ab-security-shield' ) : ''
+				)
+				: __( 'No persistent option stores a serialized PHP object (transients excluded).', 'ab-security-shield' ),
+			'cleanup'     => '',
+		);
+	}
+
+	/**
+	 * Whether a stored value contains a serialized object
+	 * marker (O:<length>:"ClassName") at a value boundary.
+	 * The value itself is never unserialized.
+	 *
+	 * @param string $value Stored option value.
+	 * @return bool
+	 */
+	public static function contains_serialized_object( $value ) {
+		return 1 === preg_match( '/(^|[;{])O:\d+:"[^"]+"/', (string) $value );
+	}
+
+	/**
+	 * Scheduled cron hooks that belong to neither WordPress
+	 * core, this plugin, nor any currently loaded code
+	 * (no registered callback). Leftovers from removed
+	 * plugins are common; an unknown hook can also be
+	 * persistence planted by an attacker. Names capped;
+	 * report only — hooks are never unscheduled here,
+	 * because a plugin that registers its callback lazily
+	 * would break.
+	 *
+	 * @return array<string,mixed>
+	 */
+	private function unknown_cron_hooks_check() {
+		$cron = function_exists( '_get_cron_array' ) ? _get_cron_array() : get_option( 'cron', array() );
+
+		$hooks = array();
+		if ( is_array( $cron ) ) {
+			foreach ( $cron as $timestamp => $scheduled ) {
+				if ( ! is_numeric( $timestamp ) || ! is_array( $scheduled ) ) {
+					continue;
+				}
+				foreach ( array_keys( $scheduled ) as $hook ) {
+					$hooks[] = (string) $hook;
+				}
+			}
+		}
+
+		$known = self::known_cron_hooks();
+		foreach ( array_unique( $hooks ) as $hook ) {
+			if ( function_exists( 'has_action' ) && has_action( $hook ) ) {
+				$known[] = $hook;
+			}
+		}
+
+		$unknown = self::unknown_cron_hooks( $hooks, $known );
+		$count   = count( $unknown );
+
+		return array(
+			'label'       => __( 'Unknown cron hooks', 'ab-security-shield' ),
+			'status'      => $count > 0 ? 'warning' : 'ok',
+			'count'       => $count,
+			'display'     => (string) $count,
+			'explanation' => $count > 0
+				? sprintf(
+					/* translators: %s: cron hook names, capped list. */
+					__( 'Scheduled hooks with no matching core, Security Shield or loaded-plugin callback: %s. These are usually leftovers from removed plugins, but an unknown hook can also be attacker persistence, so check each name. A plugin that registers its callback only when cron runs can also appear here. Report only — nothing is unscheduled automatically.', 'ab-security-shield' ),
+					implode( ', ', array_slice( $unknown, 0, 20 ) ) . ( $count > 20 ? ', …' : '' )
+				)
+				: __( 'Every scheduled cron hook belongs to WordPress core, Security Shield or a loaded plugin/theme.', 'ab-security-shield' ),
+			'cleanup'     => '',
+		);
+	}
+
+	/**
+	 * Cron hooks belonging to WordPress core or this plugin.
+	 *
+	 * @return string[]
+	 */
+	public static function known_cron_hooks() {
+		return array(
+			// WordPress core.
+			'wp_update_plugins',
+			'wp_update_themes',
+			'wp_update_core',
+			'wp_version_check',
+			'wp_maybe_auto_update',
+			'wp_scheduled_delete',
+			'wp_scheduled_auto_draft_delete',
+			'delete_expired_transients',
+			'wp_privacy_delete_old_export_files',
+			'wp_site_health_scheduled_check',
+			'recovery_mode_clean_expired_keys',
+			'wp_https_detection',
+			'publish_future_post',
+			'do_pings',
+			'wp_scheduled_split_terms',
+			'wp_batch_split_terms',
+			'update_network_counts',
+			'update_user_counts',
+			'wp_delete_temp_updater_backups',
+			// This plugin.
+			ActivityLog::CRON_HOOK,
+			FileIntegrity::CRON_HOOK,
+			FileIntegrity::CONTINUE_HOOK,
+			VulnerabilityCheck::CRON_HOOK,
+			WeeklyReport::CRON_HOOK,
+			MalwareScan::CRON_HOOK,
+			MalwareScan::CONTINUE_HOOK,
+		);
+	}
+
+	/**
+	 * Hooks from a scheduled list that are not known.
+	 * Pure helper for testing.
+	 *
+	 * @param string[] $hooks Scheduled hook names (duplicates allowed).
+	 * @param string[] $known Known hook names.
+	 * @return string[] Sorted unique unknown hooks.
+	 */
+	public static function unknown_cron_hooks( array $hooks, array $known ) {
+		$unknown = array_values( array_diff( array_unique( $hooks ), $known ) );
+		sort( $unknown );
+		return $unknown;
+	}
+
+	/**
+	 * Known site tables without a primary key, from
+	 * information_schema. Honestly undetermined when the
+	 * server does not provide it (for example SQLite).
+	 * Sibling installs sharing the database are excluded
+	 * the same way as the size check.
+	 *
+	 * @return array<string,mixed>
+	 */
+	private function tables_without_primary_key_check() {
+		global $wpdb;
+
+		$suppress = $wpdb->suppress_errors( true );
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Prepared statement; read-only schema report.
+		$rows = $wpdb->get_results(
+			$wpdb->prepare(
+				'SELECT t.table_name AS name, s.index_name AS pk FROM information_schema.TABLES AS t LEFT JOIN information_schema.STATISTICS AS s ON s.table_schema = t.table_schema AND s.table_name = t.table_name AND s.index_name = %s WHERE t.table_schema = DATABASE() AND t.table_name LIKE %s',
+				'PRIMARY',
+				$wpdb->esc_like( $wpdb->prefix ) . '%'
+			)
+		);
+		$wpdb->suppress_errors( $suppress );
+
+		$known   = $this->known_table_names();
+		$seen    = 0;
+		$without = array();
+		if ( is_array( $rows ) ) {
+			foreach ( $rows as $row ) {
+				if ( ! isset( $row->name ) || ! isset( $known[ $row->name ] ) ) {
+					continue;
+				}
+				++$seen;
+				if ( empty( $row->pk ) && ! in_array( $row->name, $without, true ) ) {
+					$without[] = (string) $row->name;
+				}
+			}
+		}
+
+		if ( 0 === $seen ) {
+			return array(
+				'label'       => __( 'Tables without a primary key', 'ab-security-shield' ),
+				'status'      => 'info',
+				'count'       => null,
+				'display'     => __( 'Could not determine', 'ab-security-shield' ),
+				'explanation' => __( 'Table schema details could not be read from this database server (for example SQLite), so no result is shown rather than a guessed one.', 'ab-security-shield' ),
+				'cleanup'     => '',
+			);
+		}
+
+		$count = count( $without );
+
+		return array(
+			'label'       => __( 'Tables without a primary key', 'ab-security-shield' ),
+			'status'      => $count > 0 ? 'warning' : 'ok',
+			'count'       => $count,
+			'display'     => (string) $count,
+			'explanation' => $count > 0
+				? sprintf(
+					/* translators: %s: table names, capped list. */
+					__( 'Known site tables with no primary key: %s. Core and WooCommerce tables all have one; a missing key usually means a plugin created the table badly, which hurts performance and replication. Report only — altering tables can lock them, so fix it via the owning plugin or a planned migration with a backup.', 'ab-security-shield' ),
+					implode( ', ', array_slice( $without, 0, 10 ) ) . ( $count > 10 ? ', …' : '' )
+				)
+				: __( 'Every known site table has a primary key.', 'ab-security-shield' ),
+			'cleanup'     => '',
+		);
 	}
 
 	/**

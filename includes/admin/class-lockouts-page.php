@@ -53,7 +53,7 @@ class LockoutsPage {
 				</div>
 			<?php endif; ?>
 
-			<p><?php echo esc_html__( 'Each lockout applies to one IP address plus one username, so an attacker cannot lock you out from a different IP. Unlocking removes the failure count for that pair.', 'ab-security-shield' ); ?></p>
+			<p><?php echo esc_html__( 'Most lockouts apply to one IP address plus one username, so an attacker cannot lock you out from a different IP. A row labelled "(all usernames from this IP)" is the per-IP limit: too many failures from that address across all usernames, so every login from it is locked. Unlocking removes the failure count for that row.', 'ab-security-shield' ); ?></p>
 
 			<?php if ( empty( $lockouts ) ) : ?>
 				<p><strong><?php echo esc_html__( 'No active lockouts.', 'ab-security-shield' ); ?></strong></p>
@@ -72,7 +72,7 @@ class LockoutsPage {
 						<?php foreach ( $lockouts as $lockout ) : ?>
 							<tr>
 								<td><code><?php echo esc_html( $lockout->ip_address ); ?></code></td>
-								<td><?php echo esc_html( $lockout->username ); ?></td>
+								<td><?php echo esc_html( LoginProtection::IP_LIMIT_USERNAME === $lockout->username ? __( '(all usernames from this IP)', 'ab-security-shield' ) : $lockout->username ); ?></td>
 								<td><?php echo esc_html( (string) (int) $lockout->attempts ); ?></td>
 								<td><?php echo esc_html( $this->format_time( $lockout->locked_until ) ); ?></td>
 								<td>

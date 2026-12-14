@@ -23,6 +23,18 @@
 			});
 		});
 
+		var riskySelects = document.querySelectorAll('.abss-risky-select');
+		riskySelects.forEach(function (select) {
+			var previous = select.value;
+			select.addEventListener('change', function () {
+				if (select.value === select.getAttribute('data-confirm-value') && !confirmChange(select)) {
+					select.value = previous;
+				} else {
+					previous = select.value;
+				}
+			});
+		});
+
 		var confirmButtons = document.querySelectorAll('.abss-confirm');
 		confirmButtons.forEach(function (button) {
 			button.addEventListener('click', function (event) {

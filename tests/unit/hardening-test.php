@@ -209,7 +209,7 @@ $sender = new Hardening(
 );
 $sender->send_security_headers();
 $sender->send_security_headers();
-check( 'headers sent once per request', 3 === count( $sent ) );
+check( 'headers sent once per request', 4 === count( $sent ) );
 check( 'header line format correct', in_array( 'X-Content-Type-Options: nosniff', $sent, true ) );
 
 // XML-RPC toggles.
@@ -239,6 +239,96 @@ Settings::update( array( 'hardening_disable_file_editor' => true ) );
 $hardening->maybe_remove_editor_menus();
 check( 'editor menus removed when toggle on', 2 === count( $GLOBALS['abss_test_removed_menus'] ) );
 Settings::update( array( 'hardening_disable_file_editor' => false ) );
+
+// --- Batch C: Permissions-Policy / COOP / CSP modes -------------------------
+$defaults = Settings::defaults();
+check( 'PP conservative by default', 'conservative' === $defaults['hardening_permissions_policy'] );
+check( 'COOP off by default (payment/OAuth popups)', 'off' === $defaults['hardening_coop'] );
+check( 'CSP off by default, never enforce', 'off' === $defaults['hardening_csp_mode'] );
+check( 'CSP admin enforcement off by default', false === $defaults['hardening_csp_enforce_admin'] );
+
+Settings::reset_defaults();
+$headers = Hardening::headers_to_send( Settings::all() );
+check( 'conservative PP sent by default', Hardening::PERMISSIONS_POLICY_CONSERVATIVE === $headers['Permissions-Policy'] );
+check(
+	'conservative PP cannot break payment/geolocation/fullscreen/autoplay',
+	false === strpos( $headers['Permissions-Policy'], 'payment' )
+	&& false === strpos( $headers['Permissions-Policy'], 'geolocation' )
+	&& false === strpos( $headers['Permissions-Policy'], 'fullscreen' )
+	&& false === strpos( $headers['Permissions-Policy'], 'autoplay' )
+);
+check( 'no COOP header by default', ! isset( $headers['Cross-Origin-Opener-Policy'] ) );
+check( 'no CSP header by default', ! isset( $headers['Content-Security-Policy'] ) && ! isset( $headers['Content-Security-Policy-Report-Only'] ) );
+
+// PP off / custom / invalid custom.
+Settings::update( array( 'hardening_permissions_policy' => 'off' ) );
+check( 'PP off sends no header', ! isset( Hardening::headers_to_send( Settings::all() )['Permissions-Policy'] ) );
+Settings::update(
+	array(
+		'hardening_permissions_policy'        => 'custom',
+		'hardening_permissions_policy_custom' => 'camera=(), payment=(self "https://pay.example.com")',
+	)
+);
+check(
+	'custom PP sent when valid',
+	'camera=(), payment=(self "https://pay.example.com")' === Hardening::headers_to_send( Settings::all() )['Permissions-Policy']
+);
+check( 'PP CRLF injection rejected/normalised', '' === Hardening::sanitize_permissions_policy( "camera=()\r\nSet-Cookie: evil" ) );
+check( 'PP garbage rejected', '' === Hardening::sanitize_permissions_policy( 'not a policy' ) );
+check( 'PP unquoted origin rejected', '' === Hardening::sanitize_permissions_policy( 'camera=(https://evil.example)' ) );
+check( 'PP over-length rejected', '' === Hardening::sanitize_permissions_policy( 'camera=(' . str_repeat( 'self ', 400 ) . ')' ) );
+Settings::update( array( 'hardening_permissions_policy_custom' => 'garbage!!' ) );
+check( 'invalid custom PP stores empty, sends nothing', '' === Settings::get( 'hardening_permissions_policy_custom' ) && ! isset( Hardening::headers_to_send( Settings::all() )['Permissions-Policy'] ) );
+
+// COOP values.
+foreach ( array( 'same-origin', 'same-origin-allow-popups', 'unsafe-none' ) as $coop ) {
+	Settings::update( array( 'hardening_coop' => $coop ) );
+	check( 'COOP ' . $coop . ' sent', $coop === Hardening::headers_to_send( Settings::all() )['Cross-Origin-Opener-Policy'] );
+}
+Settings::update( array( 'hardening_coop' => 'bogus' ) );
+check( 'invalid COOP falls back to off', 'off' === Settings::get( 'hardening_coop' ) );
+
+// CSP report-only uses the editable policy.
+Settings::update(
+	array(
+		'hardening_csp_mode'   => 'report-only',
+		'hardening_csp_policy' => "default-src 'self'; script-src 'self' https://cdn.example.com",
+	)
+);
+$headers = Hardening::headers_to_send( Settings::all() );
+check( 'report-only CSP uses custom policy', "default-src 'self'; script-src 'self' https://cdn.example.com" === $headers['Content-Security-Policy-Report-Only'] && ! isset( $headers['Content-Security-Policy'] ) );
+check( 'legacy boolean synced on report-only', true === Settings::get( 'hardening_csp_report_only' ) );
+
+// CSP enforce: front end only by default, admin/login report-only.
+Settings::update( array( 'hardening_csp_mode' => 'enforce' ) );
+$front = Hardening::headers_to_send( Settings::all(), 'frontend' );
+$admin = Hardening::headers_to_send( Settings::all(), 'admin' );
+$login = Hardening::headers_to_send( Settings::all(), 'login' );
+check( 'CSP enforced on front end', isset( $front['Content-Security-Policy'] ) && ! isset( $front['Content-Security-Policy-Report-Only'] ) );
+check( 'CSP report-only in wp-admin by default (no lockout)', isset( $admin['Content-Security-Policy-Report-Only'] ) && ! isset( $admin['Content-Security-Policy'] ) );
+check( 'CSP report-only on login by default', isset( $login['Content-Security-Policy-Report-Only'] ) && ! isset( $login['Content-Security-Policy'] ) );
+check( 'legacy boolean off in enforce mode', false === Settings::get( 'hardening_csp_report_only' ) );
+
+Settings::update( array( 'hardening_csp_enforce_admin' => true ) );
+$admin = Hardening::headers_to_send( Settings::all(), 'admin' );
+check( 'CSP enforced in wp-admin only when opted in', isset( $admin['Content-Security-Policy'] ) );
+Settings::update( array( 'hardening_csp_enforce_admin' => false ) );
+
+// CSP policy validation: CRLF collapsed, injection impossible, caps.
+$collapsed = Hardening::sanitize_csp_policy( "default-src 'self';\r\nscript-src 'self'" );
+check( 'CSP CRLF collapsed, no header injection', "default-src 'self'; script-src 'self'" === $collapsed && false === strpos( $collapsed, "\n" ) && false === strpos( $collapsed, "\r" ) );
+check( 'CSP control bytes rejected', '' === Hardening::sanitize_csp_policy( "default-src 'self'\x00" ) );
+check( 'CSP over-length rejected', '' === Hardening::sanitize_csp_policy( "default-src " . str_repeat( 'https://example.com ', 300 ) ) );
+check( 'CSP garbage rejected', '' === Hardening::sanitize_csp_policy( '!!! not a policy !!!' ) );
+Settings::update( array( 'hardening_csp_policy' => '' ) );
+check( 'blank CSP policy resets to starter', Hardening::STARTER_CSP_POLICY === Settings::get( 'hardening_csp_policy' ) );
+Settings::update( array( 'hardening_csp_mode' => 'bogus' ) );
+check( 'invalid CSP mode falls back to off', 'off' === Settings::get( 'hardening_csp_mode' ) );
+
+// Legacy stored settings migration: old checkbox on, no mode key.
+update_option( Settings::OPTION_NAME, array( 'hardening_csp_report_only' => true ) );
+check( 'legacy report-only checkbox migrates to mode', 'report-only' === Settings::get( 'hardening_csp_mode' ) );
+Settings::reset_defaults();
 
 echo $failures ? "\n{$failures} failure(s)\n" : "\nAll hardening tests passed.\n";
 exit( $failures ? 1 : 0 );

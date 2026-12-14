@@ -154,7 +154,6 @@ class DashboardPage {
 			'hardening_disable_xmlrpc',
 			'hardening_disable_file_editor',
 			'hardening_disable_app_passwords',
-			'hardening_csp_report_only',
 		);
 
 		$hardening_selected = 0;
@@ -162,6 +161,18 @@ class DashboardPage {
 			if ( ! empty( $settings[ $key ] ) ) {
 				++$hardening_selected;
 			}
+		}
+		// Enumerated header options count as selected when
+		// they send a header / policy.
+		$hardening_total = count( $hardening_keys ) + 3;
+		if ( isset( $settings['hardening_permissions_policy'] ) && 'off' !== $settings['hardening_permissions_policy'] ) {
+			++$hardening_selected;
+		}
+		if ( isset( $settings['hardening_coop'] ) && 'off' !== $settings['hardening_coop'] ) {
+			++$hardening_selected;
+		}
+		if ( isset( $settings['hardening_csp_mode'] ) && 'off' !== $settings['hardening_csp_mode'] ) {
+			++$hardening_selected;
 		}
 
 		$alerts_email = '' !== $settings['alerts_email']
@@ -217,7 +228,7 @@ class DashboardPage {
 					/* translators: 1: selected options, 2: total options. */
 					__( '%1$d of %2$d hardening options selected.', 'ab-security-shield' ),
 					$hardening_selected,
-					count( $hardening_keys )
+					$hardening_total
 				),
 			),
 			array(
@@ -254,7 +265,7 @@ class DashboardPage {
 				'active'      => true,
 				'phase'       => 4,
 				'section'     => 'log',
-				'description' => __( 'Records logins, user changes, plugin changes and other security events.', 'ab-security-shield' ),
+				'description' => __( 'Records logins, user changes, plugin changes and other security events, and correlates suspicious combinations into alerts.', 'ab-security-shield' ),
 				'detail'      => sprintf(
 					/* translators: 1: days log entries are kept, 2: total recorded events. */
 					__( 'Entries kept for %1$d days. Events recorded: %2$d.', 'ab-security-shield' ),
@@ -305,7 +316,7 @@ class DashboardPage {
 				'phase'       => 11,
 				'section'     => 'database',
 				'url'         => add_query_arg( array( 'page' => DatabasePage::SLUG ), admin_url( 'admin.php' ) ),
-				'description' => __( 'Read-only database health checks and conservative manual cleanup of expired transients, revisions, spam and orphaned meta. Never automatic.', 'ab-security-shield' ),
+				'description' => __( 'Read-only database health checks (including duplicate user emails, administrators, serialized-object options, unknown cron hooks and tables without a primary key), conservative manual cleanup, and settings export/import for recovery. Cleanup never automatic.', 'ab-security-shield' ),
 				'detail'      => $this->database_detail(),
 			),
 		);
@@ -416,13 +427,24 @@ class DashboardPage {
 
 		if ( 'complete' === $state['status'] ) {
 			$issues = (int) $state['counts']['modified'] + (int) $state['counts']['missing'] + (int) $state['counts']['unexpected'];
-			return sprintf(
+			$detail = sprintf(
 				/* translators: 1: scan schedule, 2: issue count, 3: files checked. */
-				__( 'Scheduled: %1$s. Last scan: %2$d issues in %3$d files. See File Integrity page.', 'ab-security-shield' ),
+				__( 'Scheduled: %1$s. Last scan: %2$d issues in %3$d files.', 'ab-security-shield' ),
 				$settings['file_integrity_schedule'],
 				$issues,
 				(int) $state['checked']
 			);
+			if ( isset( $state['baseline'] ) && is_array( $state['baseline'] ) ) {
+				$baseline_changed = (int) $state['baseline']['counts']['changed'] + (int) $state['baseline']['counts']['new'] + (int) $state['baseline']['counts']['missing'];
+				if ( $baseline_changed > 0 ) {
+					$detail .= ' ' . sprintf(
+						/* translators: %d: plugin/theme files changed since baseline. */
+						__( 'Baseline: %d plugin/theme file(s) changed since your snapshot.', 'ab-security-shield' ),
+						$baseline_changed
+					);
+				}
+			}
+			return $detail . ' ' . __( 'See File Integrity page.', 'ab-security-shield' );
 		}
 
 		if ( 'error' === $state['status'] ) {

@@ -147,5 +147,42 @@ check( 'QR finder pattern dark corner', true === $matrix[0][0] && true === $matr
 check( 'QR svg rendered', false !== strpos( QrCode::svg( 'HELLO' ), '<svg' ) );
 check( 'QR too-long text refused', null === QrCode::matrix( str_repeat( 'A', 300 ) ) && '' === QrCode::svg( str_repeat( 'A', 300 ) ) );
 
+// --- Batch A: atomic replay claim + recovery-code failure path -------------
+// Concurrent replay simulation: two claims for the same step, only
+// the first may win (single guarded UPDATE, affected-rows check).
+$now = 1700001000;
+$tf2 = new TwoFactor( $clock );
+$secret2 = $tf2->start_enrolment( 21 );
+$codes2 = $tf2->confirm_enrolment( 21, TwoFactor::totp( $secret2, $now ) );
+check( 'second enrolment confirmed', is_array( $codes2 ) );
+$now += 30;
+$code2 = TwoFactor::totp( $secret2, $now );
+check( 'first claim of step accepted', $tf2->verify_code( 21, $code2 ) );
+check( 'concurrent replay of same step rejected', ! $tf2->verify_code( 21, $code2 ) );
+check( 'third replay also rejected', ! $tf2->verify_code( 21, $code2 ) );
+$claim_queries = implode( "\n", $GLOBALS['wpdb']->queries );
+check( 'replay claim is one guarded UPDATE on usermeta',
+	false !== strpos( $claim_queries, 'UPDATE `wp_usermeta` SET meta_value =' )
+	&& false !== strpos( $claim_queries, '(meta_value + 0) <' ) );
+// Absent meta row: first claim inserts, replay rejected.
+unset( $GLOBALS['abss_test_user_meta'][21][ TwoFactor::META_LAST_STEP ] );
+$now += 30;
+$code3 = TwoFactor::totp( $secret2, $now );
+check( 'absent last-step row: first claim accepted via insert', $tf2->verify_code( 21, $code3 ) );
+check( 'absent-row claim replay rejected', ! $tf2->verify_code( 21, $code3 ) );
+
+// Recovery codes: random_bytes failure fails closed, no weak fallback.
+$tf_fail = new TwoFactor( $clock, static function () { throw new Exception( 'no randomness' ); } );
+$before_hashes = get_user_meta( 21, TwoFactor::META_RECOVERY, true );
+check( 'recovery regeneration fails when randomness unavailable', false === $tf_fail->issue_recovery_codes( 21 ) );
+check( 'existing recovery codes untouched on failure', $before_hashes === get_user_meta( 21, TwoFactor::META_RECOVERY, true ) );
+// Enrolment with failing randomness at confirm time does not enable 2FA.
+// (Pending secret created with working randomness, confirm with failing.)
+$secret3 = $tf2->start_enrolment( 22 );
+check( 'enrolment confirm fails closed without randomness',
+	false === $tf_fail->confirm_enrolment( 22, TwoFactor::totp( $secret3, $now ) )
+	&& ! $tf2->user_enrolled( 22 ) );
+
+
 echo $failures ? "\n{$failures} failure(s)\n" : "\nAll two-factor tests passed.\n";
 exit( $failures ? 1 : 0 );

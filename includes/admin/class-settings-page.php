@@ -12,6 +12,7 @@
 
 namespace ABSecurityShield\Admin;
 
+use ABSecurityShield\ClientIp;
 use ABSecurityShield\IpBlocking;
 use ABSecurityShield\Settings;
 use ABSecurityShield\WeeklyReport;
@@ -232,7 +233,15 @@ class SettingsPage {
 
 			case 'select':
 				?>
-				<select id="<?php echo esc_attr( $id ); ?>" name="<?php echo esc_attr( $name ); ?>">
+				<select
+					id="<?php echo esc_attr( $id ); ?>"
+					name="<?php echo esc_attr( $name ); ?>"
+					<?php if ( ! empty( $field['confirm_value'] ) && ! empty( $field['warning'] ) ) : ?>
+						class="abss-risky-select"
+						data-confirm-value="<?php echo esc_attr( $field['confirm_value'] ); ?>"
+						data-confirm="<?php echo esc_attr( $field['warning'] ); ?>"
+					<?php endif; ?>
+				>
 					<?php foreach ( $field['options'] as $option_value => $option_label ) : ?>
 						<option value="<?php echo esc_attr( $option_value ); ?>" <?php selected( $value, $option_value ); ?>>
 							<?php echo esc_html( $option_label ); ?>
@@ -247,7 +256,7 @@ class SettingsPage {
 				<textarea
 					id="<?php echo esc_attr( $id ); ?>"
 					name="<?php echo esc_attr( $name ); ?>"
-					rows="4"
+					rows="<?php echo esc_attr( (string) ( isset( $field['rows'] ) ? $field['rows'] : 4 ) ); ?>"
 					class="large-text code"
 				><?php echo esc_textarea( implode( "\n", (array) $value ) ); ?></textarea>
 				<?php
@@ -324,7 +333,7 @@ class SettingsPage {
 		return array(
 			'login'       => array(
 				'title' => __( 'Login protection', 'ab-security-shield' ),
-				'intro' => __( 'Active. Failed logins are counted per IP address plus username; allowlisted IPs are never locked out. Emergency bypass: define ABSS_DISABLE_LOGIN_PROTECTION as true in wp-config.php.', 'ab-security-shield' ),
+				'intro' => __( 'Active. Failed logins are counted per IP address plus username, and per IP address across all usernames (username-rotation attacks); allowlisted IPs are never locked out. Emergency bypass: define ABSS_DISABLE_LOGIN_PROTECTION as true in wp-config.php.', 'ab-security-shield' ),
 			),
 			'ip_blocking' => array(
 				'title' => __( 'Login IP & country blocking', 'ab-security-shield' ),
@@ -332,11 +341,11 @@ class SettingsPage {
 			),
 			'waf'         => array(
 				'title' => __( 'Web application firewall (WAF)', 'ab-security-shield' ),
-				'intro' => __( 'Inspects requests for known attack patterns (SQL injection, XSS, code/command execution, file inclusion, scanner user agents). It starts in monitor mode: matches are counted and logged, nothing is blocked. Review the activity log, then switch to block mode when you are confident there are no false positives. Honest limit: this in-plugin WAF inspects requests after WordPress loads — it is not a server-level firewall and cannot stop attacks that never reach WordPress. Administrators, allowlisted IPs, logged-in admin-ajax/admin-post (including Elementor editor saves), authenticated REST, and WooCommerce AJAX/Store API/checkout requests are never inspected. Emergency bypass: define ABSS_DISABLE_WAF as true in wp-config.php.', 'ab-security-shield' ),
+				'intro' => __( 'Inspects requests for known attack patterns (SQL injection, XSS, code/command execution, file inclusion, scanner user agents) in the URI, form parameters and raw JSON/XML bodies (REST, WooCommerce Store API, XML-RPC). It starts in monitor mode: matches are counted and logged, nothing is blocked. Review the activity log, then switch to block mode when you are confident there are no false positives. Honest limits: this in-plugin WAF inspects requests after WordPress loads — it is not a server-level firewall and cannot stop attacks that never reach WordPress; scanning is bounded, so a payload buried in the middle of a very large value or body can evade it. Administrators (unless you enable inspecting them below), allowlisted IPs and password/nonce fields are never inspected. Logged-in users including subscribers are inspected; Elementor editor saves by users who can edit posts, editor post-content fields, and WooCommerce checkout address/order-note fields get scoped field-level relief only. Emergency bypass: define ABSS_DISABLE_WAF as true in wp-config.php.', 'ab-security-shield' ),
 			),
 			'hardening'   => array(
 				'title' => __( 'Hardening', 'ab-security-shield' ),
-				'intro' => __( 'Active. Safe options are on by default; risky options are off and marked with a warning. Every toggle reverses on the next request after you switch it off.', 'ab-security-shield' ),
+				'intro' => __( 'Active. Safe options are on by default (including the conservative Permissions-Policy preset, which cannot break payment, geolocation, fullscreen or autoplay); risky options — XML-RPC, file editor, application passwords, Cross-Origin-Opener-Policy and Content Security Policy enforcement — are off and marked with a warning. Every toggle reverses on the next request after you switch it off. CSP recovery bypass: define ABSS_DISABLE_CSP as true in wp-config.php.', 'ab-security-shield' ),
 			),
 			'scans'       => array(
 				'title' => __( 'Scans', 'ab-security-shield' ),
@@ -344,7 +353,7 @@ class SettingsPage {
 			),
 			'alerts'      => array(
 				'title' => __( 'Email alerts', 'ab-security-shield' ),
-				'intro' => __( 'Active. Alerts cover login lockouts, file integrity issues, malware scan findings, known vulnerabilities and administrator logins from new IP addresses. Repeat alerts are throttled and capped daily; suppressed events are counted and summarised in the next alert. The weekly security report (on by default) summarises the last 7 days from data already stored on this site — it triggers no scans and contacts no external service. Send a test email or the report now from the dashboard.', 'ab-security-shield' ),
+				'intro' => __( 'Active. Alerts cover login lockouts, file integrity issues, malware scan findings, known vulnerabilities, administrator logins from new IP addresses and correlated suspicious activity. Repeat alerts are throttled and capped daily; suppressed events are counted and summarised in the next alert. The weekly security report (on by default) summarises the last 7 days from data already stored on this site — it triggers no scans and contacts no external service. Send a test email or the report now from the dashboard.', 'ab-security-shield' ),
 			),
 			'two_factor'  => array(
 				'title' => __( 'Two-factor authentication', 'ab-security-shield' ),
@@ -419,6 +428,15 @@ class SettingsPage {
 				'max'         => 1440,
 			),
 			array(
+				'key'         => 'login_ip_max_failures',
+				'section'     => 'login',
+				'type'        => 'number',
+				'label'       => __( 'Per-IP failure limit (all usernames)', 'ab-security-shield' ),
+				'description' => __( 'Failures from one IP address across all usernames within one hour before the whole IP is locked for the lockout duration. Catches username-rotation guessing that per-username lockouts miss. Default 20; set 0 to disable. A successful login does not reset this counter. Behind a shared/NAT address this can lock out other people at the same address — allowlist trusted addresses.', 'ab-security-shield' ),
+				'min'         => 0,
+				'max'         => 200,
+			),
+			array(
 				'key'         => 'login_allowlist',
 				'section'     => 'login',
 				'type'        => 'textarea',
@@ -452,7 +470,7 @@ class SettingsPage {
 				'type'           => 'checkbox',
 				'label'          => __( 'Country blocking', 'ab-security-shield' ),
 				'checkbox_label' => __( 'Block logins from the countries below', 'ab-security-shield' ),
-				'description'    => __( 'Country is read from the Cloudflare CF-IPCountry header when present (only trustworthy behind Cloudflare); otherwise the login IP is sent to ipapi.co over HTTPS and the result cached for 24 hours. If the country cannot be detected, the login is allowed. Add your own IP to the allowlist first.', 'ab-security-shield' ),
+				'description'    => __( 'Country is read from the Cloudflare CF-IPCountry header only when the connection really comes from a Cloudflare address (a spoofed header sent directly to this server is ignored); otherwise the login IP is sent to ipapi.co over HTTPS and the result cached for 24 hours. If the country cannot be detected, the login is allowed. Add your own IP to the allowlist first.', 'ab-security-shield' ),
 				'warning'        => __( 'Country blocking can lock out real admins who travel or use a VPN, and IP-to-country data is approximate. Make sure your current IP is on the allowlist before enabling.', 'ab-security-shield' ),
 			),
 			array(
@@ -467,6 +485,27 @@ class SettingsPage {
 						$cf_country
 					)
 					: __( 'Two-letter ISO country codes, comma separated (e.g. RU, CN). Only used when country blocking is on. Invalid codes are removed on save.', 'ab-security-shield' ),
+			),
+
+			array(
+				'key'         => 'trusted_proxy_mode',
+				'section'     => 'ip_blocking',
+				'type'        => 'select',
+				'label'       => __( 'Trusted proxy / real visitor IP', 'ab-security-shield' ),
+				'description' => __( 'Off (default): only the direct connection IP is trusted and forwarded headers are ignored — correct when visitors connect directly. Cloudflare: trust the CF-Connecting-IP header only when the connection really comes from a Cloudflare address. Custom proxy: trust X-Forwarded-For only via the proxy addresses listed below. This affects lockouts, IP/country blocking, the WAF allowlist, the activity log and alerts.', 'ab-security-shield' ),
+				'warning'     => __( 'Only enable a mode that matches your real setup. If visitors can reach this server directly while a proxy mode is on, they may be able to spoof their IP address to evade lockouts and blocking, or frame another address. When in doubt, leave this off.', 'ab-security-shield' ),
+				'options'     => array(
+					'off'        => __( 'Off — direct connection IP only (recommended default)', 'ab-security-shield' ),
+					'cloudflare' => __( 'Cloudflare (CF-Connecting-IP from Cloudflare addresses only)', 'ab-security-shield' ),
+					'custom'     => __( 'Custom proxy (X-Forwarded-For via listed proxies only)', 'ab-security-shield' ),
+				),
+			),
+			array(
+				'key'         => 'trusted_proxy_cidrs',
+				'section'     => 'ip_blocking',
+				'type'        => 'textarea',
+				'label'       => __( 'Trusted proxy addresses (custom mode)', 'ab-security-shield' ),
+				'description' => __( 'One proxy IP address or CIDR range per line (e.g. 10.0.0.0/8, 203.0.113.5). Only used in custom proxy mode: X-Forwarded-For is walked from the right, skipping these hops, and is ignored entirely unless the direct connection is one of them. Invalid entries are removed on save. Never list addresses visitors can connect from directly.', 'ab-security-shield' ),
 			),
 
 			// Web application firewall.
@@ -489,6 +528,15 @@ class SettingsPage {
 					'monitor' => __( 'Monitor only (recommended first)', 'ab-security-shield' ),
 					'block'   => __( 'Block matching requests', 'ab-security-shield' ),
 				),
+			),
+			array(
+				'key'            => 'waf_inspect_admins',
+				'section'        => 'waf',
+				'type'           => 'checkbox',
+				'label'          => __( 'Inspect administrators', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Also inspect requests from administrators', 'ab-security-shield' ),
+				'description'    => __( 'Off by default: administrators are never inspected or blocked, because admin workflows legitimately post code-like content. Editor post-content fields and Elementor saves keep their scoped relief either way.', 'ab-security-shield' ),
+				'warning'        => __( 'Inspecting administrators can block legitimate admin work in block mode (theme/plugin settings, custom code fields, imports). Test in monitor mode first. The ABSS_DISABLE_WAF bypass constant still disables inspection entirely.', 'ab-security-shield' ),
 			),
 			array(
 				'key'            => 'waf_rule_sqli',
@@ -585,6 +633,40 @@ class SettingsPage {
 				),
 			),
 
+			array(
+				'key'         => 'hardening_permissions_policy',
+				'section'     => 'hardening',
+				'type'        => 'select',
+				'label'       => __( 'Permissions-Policy header', 'ab-security-shield' ),
+				'description' => __( 'Applies when Security headers is on. The conservative preset (default) disables only device APIs a shop/blog does not use — camera, microphone, USB, motion sensors and Topics. It deliberately does not disable payment (express checkout), geolocation (store locators), fullscreen or autoplay (video/Elementor), so it cannot break WooCommerce or Elementor. Choose Off if a feature on your site needs camera/microphone access, or Custom to send your own validated value below.', 'ab-security-shield' ),
+				'options'     => array(
+					'conservative' => __( 'Conservative preset (recommended)', 'ab-security-shield' ),
+					'custom'       => __( 'Custom value below', 'ab-security-shield' ),
+					'off'          => __( 'Off', 'ab-security-shield' ),
+				),
+			),
+			array(
+				'key'         => 'hardening_permissions_policy_custom',
+				'section'     => 'hardening',
+				'type'        => 'text',
+				'label'       => __( 'Custom Permissions-Policy', 'ab-security-shield' ),
+				'description' => __( 'Only used when Permissions-Policy is set to Custom. Format: camera=(), microphone=(self), payment=(self "https://example.com"). Invalid values are discarded on save and no header is sent, rather than sending a broken header.', 'ab-security-shield' ),
+			),
+			array(
+				'key'         => 'hardening_coop',
+				'section'     => 'hardening',
+				'type'        => 'select',
+				'label'       => __( 'Cross-Origin-Opener-Policy header', 'ab-security-shield' ),
+				'description' => __( 'Applies when Security headers is on. Off by default. Same-origin isolation protects against cross-window attacks but breaks payment and sign-in popups that need to talk back to your page.', 'ab-security-shield' ),
+				'warning'     => __( 'same-origin can break PayPal/Stripe checkout popups and social-login (OAuth) popups. If you enable this, start with same-origin-allow-popups and test checkout and every login/payment popup before keeping it. unsafe-none explicitly disables opener isolation and is only useful to override a server-level header.', 'ab-security-shield' ),
+				'options'     => array(
+					'off'                      => __( 'Off (recommended default)', 'ab-security-shield' ),
+					'same-origin-allow-popups' => __( 'same-origin-allow-popups (test popups first)', 'ab-security-shield' ),
+					'same-origin'              => __( 'same-origin (strictest, breaks many popups)', 'ab-security-shield' ),
+					'unsafe-none'              => __( 'unsafe-none (explicitly no isolation)', 'ab-security-shield' ),
+				),
+			),
+
 			// Hardening — risky, off by default.
 			array(
 				'key'            => 'hardening_disable_xmlrpc',
@@ -614,15 +696,36 @@ class SettingsPage {
 				'warning'        => __( 'This breaks apps and integrations that sign in with an application password. Existing application passwords stop working.', 'ab-security-shield' ),
 			),
 			array(
-				'key'            => 'hardening_csp_report_only',
+				'key'           => 'hardening_csp_mode',
+				'section'       => 'hardening',
+				'type'          => 'select',
+				'label'         => __( 'Content Security Policy (CSP)', 'ab-security-shield' ),
+				'description'   => __( 'Off by default. Report-only sends the policy below in a way that blocks nothing: violations appear in the browser console so you can learn what enforcing would break. Enforce blocks anything the policy does not allow, on the front end only (wp-admin and login stay report-only unless you opt in below). Always run report-only first, browse the shop/checkout/Elementor pages with the console open, fix violations in the policy, and only then enforce. A wrong enforcing policy can break checkout, payment iframes, fonts, analytics and embedded videos.', 'ab-security-shield' ),
+				'warning'       => __( 'Enforcing a Content Security Policy can break your front end (checkout, payment iframes, Elementor, fonts, analytics) if the policy does not allow everything your site loads. Only enforce after testing in report-only mode and checking the browser console on key pages. Recovery: wp-admin stays reachable (enforcement is front-end only by default); if you also enforce in wp-admin and lock yourself out, define ABSS_DISABLE_CSP as true in wp-config.php to stop the header, then fix the policy.', 'ab-security-shield' ),
+				'confirm_value' => 'enforce',
+				'options'       => array(
+					'off'         => __( 'Off', 'ab-security-shield' ),
+					'report-only' => __( 'Report only (blocks nothing — test with this first)', 'ab-security-shield' ),
+					'enforce'     => __( 'Enforce on the front end (can break pages — test first)', 'ab-security-shield' ),
+				),
+			),
+			array(
+				'key'         => 'hardening_csp_policy',
+				'section'     => 'hardening',
+				'type'        => 'textarea',
+				'rows'        => 6,
+				'label'       => __( 'CSP policy', 'ab-security-shield' ),
+				'description' => __( 'The policy sent in report-only and enforce modes. The starter policy allows inline scripts/styles because WordPress, WooCommerce and Elementor need them; tighten it using report-only console violations (add the exact hosts your payment, font, analytics and embed providers need). Line breaks are collapsed, invalid or over-length policies reset to the starter policy on save, and header injection is impossible. Clearing this field also resets it to the starter policy.', 'ab-security-shield' ),
+			),
+			array(
+				'key'            => 'hardening_csp_enforce_admin',
 				'section'        => 'hardening',
 				'type'           => 'checkbox',
-				'label'          => __( 'Content Security Policy (report only)', 'ab-security-shield' ),
-				'checkbox_label' => __( 'Send a report-only CSP header', 'ab-security-shield' ),
-				'description'    => '',
-				'warning'        => __( 'Report-only mode does not block anything, but a wrong policy creates console noise and can confuse debugging. Never switch to enforcing without testing Elementor and WooCommerce pages first.', 'ab-security-shield' ),
+				'label'          => __( 'Enforce CSP in wp-admin and login', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Also enforce the CSP in wp-admin and on the login page', 'ab-security-shield' ),
+				'description'    => __( 'Off by default: in enforce mode wp-admin and login receive the policy as report-only, so a bad policy cannot lock you out of the settings needed to fix it. Only enable after the front end enforces cleanly and the admin console shows no violations.', 'ab-security-shield' ),
+				'warning'        => __( 'Enforcing CSP in wp-admin can break the admin (including Elementor editor) and the login page, and can lock you out of these settings. Recovery: define ABSS_DISABLE_CSP as true in wp-config.php via FTP/hosting file manager to stop the header, then fix the policy and remove the constant.', 'ab-security-shield' ),
 			),
-
 			// Scans.
 			array(
 				'key'            => 'file_integrity_enabled',
@@ -784,25 +887,27 @@ class SettingsPage {
 				'min'         => 7,
 				'max'         => 365,
 			),
+			array(
+				'key'            => 'activity_correlation_enabled',
+				'section'        => 'log',
+				'type'           => 'checkbox',
+				'label'          => __( 'Suspicious-activity correlation', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Detect suspicious event combinations', 'ab-security-shield' ),
+				'description'    => __( 'On by default. Watches recent log events for combinations that suggest an attack or takeover: failed logins + lockout + WAF hits from one IP, an admin login shortly after lockouts, a plugin install/activation together with a new/promoted administrator, and a settings change together with a new administrator. A match adds a Suspicious activity log entry and a throttled email alert (deduplicated per incident). It never blocks anything and needs the activity log switched on.', 'ab-security-shield' ),
+			),
 		);
 	}
 
 	/**
 	 * The admin's current IP address, for the allowlist hint.
 	 *
-	 * Uses REMOTE_ADDR only. Forwarded headers are not trusted
-	 * because they can be spoofed.
+	 * Same derivation as everywhere else (ClientIp): direct
+	 * connection IP by default, trusted-proxy aware when the
+	 * owner configured it.
 	 *
 	 * @return string Valid IP address, or empty string.
 	 */
 	private function current_ip() {
-		if ( ! isset( $_SERVER['REMOTE_ADDR'] ) ) {
-			return '';
-		}
-
-		// phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Value is validated as an IP address immediately below; anything else returns empty.
-		$ip = wp_unslash( $_SERVER['REMOTE_ADDR'] );
-
-		return is_string( $ip ) && false !== filter_var( $ip, FILTER_VALIDATE_IP ) ? $ip : '';
+		return ClientIp::current_ip();
 	}
 }

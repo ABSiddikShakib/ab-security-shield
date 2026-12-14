@@ -59,6 +59,7 @@ class EmailAlerts {
 		'malware_found',
 		'vulnerability_found',
 		'admin_login',
+		'suspicious_activity',
 	);
 
 	/**
@@ -158,7 +159,7 @@ class EmailAlerts {
 
 		$body = sprintf(
 			/* translators: 1: site name, 2: site URL. */
-			__( "This is a test alert from AB Security Shield on %1\$s (%2\$s).\n\nIf you received this, security alerts can reach this inbox. Real alerts cover login lockouts, file integrity issues, known vulnerabilities and administrator logins from new IP addresses, throttled so an attack cannot flood you.", 'ab-security-shield' ),
+			__( "This is a test alert from AB Security Shield on %1\$s (%2\$s).\n\nIf you received this, security alerts can reach this inbox. Real alerts cover login lockouts, file integrity issues, known vulnerabilities, administrator logins from new IP addresses and correlated suspicious activity, throttled so an attack cannot flood you.", 'ab-security-shield' ),
 			$this->site_name(),
 			home_url( '/' )
 		);
@@ -328,6 +329,7 @@ class EmailAlerts {
 			'malware_found'         => __( 'Malware scan findings', 'ab-security-shield' ),
 			'vulnerability_found'   => __( 'Known vulnerabilities found', 'ab-security-shield' ),
 			'admin_login'           => __( 'Administrator login from a new IP address', 'ab-security-shield' ),
+			'suspicious_activity'   => __( 'Suspicious activity detected', 'ab-security-shield' ),
 		);
 
 		$label = isset( $labels[ $event_type ] ) ? $labels[ $event_type ] : $event_type;
@@ -412,6 +414,7 @@ class EmailAlerts {
 			'malware_found'         => 'ab-security-shield-malware-scan',
 			'vulnerability_found'   => 'ab-security-shield-vulnerabilities',
 			'admin_login'           => 'ab-security-shield-activity-log',
+			'suspicious_activity'   => 'ab-security-shield-activity-log',
 		);
 
 		$page = isset( $pages[ $event_type ] ) ? $pages[ $event_type ] : 'ab-security-shield';

@@ -40,78 +40,134 @@ class Settings {
 	public static function defaults() {
 		return array(
 			// Login protection (Phase 2).
-			'login_protection_enabled'           => true,
-			'login_max_attempts'                 => 5,
-			'login_lockout_minutes'              => 15,
-			'login_allowlist'                    => array(),
+			'login_protection_enabled'            => true,
+			'login_max_attempts'                  => 5,
+			'login_lockout_minutes'               => 15,
+			'login_allowlist'                     => array(),
+			// Per-IP failure limit across ALL usernames
+			// (distributed / username-rotation brute force):
+			// this many failures from one IP within a fixed
+			// one-hour window locks the IP for the lockout
+			// duration. 0 disables the per-IP limit.
+			'login_ip_max_failures'               => 20,
+
+			// Trusted proxy / real visitor IP. Off by default:
+			// only REMOTE_ADDR is trusted and forwarded headers
+			// are ignored. 'cloudflare' trusts CF-Connecting-IP
+			// only when REMOTE_ADDR is in Cloudflare's published
+			// ranges; 'custom' trusts X-Forwarded-For only via
+			// the admin-listed proxy CIDRs below. Enabling a
+			// mode that does not match the real setup lets
+			// visitors spoof their IP (see settings warning).
+			'trusted_proxy_mode'                  => 'off',
+			'trusted_proxy_cidrs'                 => array(),
 
 			// Hardening (Phase 3).
-			'hardening_hide_wp_version'          => true,
-			'hardening_block_author_enumeration' => true,
-			'hardening_restrict_rest_users'      => true,
-			'hardening_strong_admin_passwords'   => true,
-			'hardening_security_headers'         => true,
-			'hardening_frame_options'            => 'sameorigin',
-			'hardening_disable_xmlrpc'           => false,
-			'hardening_disable_file_editor'      => false,
-			'hardening_disable_app_passwords'    => false,
-			'hardening_csp_report_only'          => false,
+			'hardening_hide_wp_version'           => true,
+			'hardening_block_author_enumeration'  => true,
+			'hardening_restrict_rest_users'       => true,
+			'hardening_strong_admin_passwords'    => true,
+			'hardening_security_headers'          => true,
+			'hardening_frame_options'             => 'sameorigin',
+			// Permissions-Policy: the conservative preset only
+			// disables device APIs a shop/blog does not use
+			// (camera, microphone, USB, motion sensors,
+			// Topics). It deliberately does NOT disable
+			// payment (express checkout), geolocation (store
+			// locators), fullscreen or autoplay (video /
+			// Elementor), so it cannot break WooCommerce or
+			// Elementor. 'custom' uses the value below after
+			// strict validation; 'off' sends no header.
+			'hardening_permissions_policy'        => 'conservative',
+			'hardening_permissions_policy_custom' => '',
+			// Cross-Origin-Opener-Policy defaults OFF:
+			// same-origin isolation breaks payment and OAuth
+			// popups (PayPal, Stripe, social login) that need
+			// window.opener communication. Owners who have
+			// tested their popups can opt in, starting with
+			// same-origin-allow-popups.
+			'hardening_coop'                      => 'off',
+			'hardening_disable_xmlrpc'            => false,
+			'hardening_disable_file_editor'       => false,
+			'hardening_disable_app_passwords'     => false,
+			// CSP mode: off (default) / report-only (blocks
+			// nothing) / enforce (front end only unless the
+			// admin toggle below is also on). Enforce is
+			// never a default. The policy is admin-editable
+			// and validated (no CRLF/header injection,
+			// length-capped); blank/invalid resets to the
+			// starter policy. The legacy boolean below is
+			// kept in sync for older stored settings.
+			'hardening_csp_mode'                  => 'off',
+			'hardening_csp_policy'                => Hardening::STARTER_CSP_POLICY,
+			'hardening_csp_enforce_admin'         => false,
+			'hardening_csp_report_only'           => false,
 
 			// File integrity (Phase 5).
-			'file_integrity_enabled'             => true,
-			'file_integrity_schedule'            => 'daily',
+			'file_integrity_enabled'              => true,
+			'file_integrity_schedule'             => 'daily',
 
 			// Vulnerability check (Phase 6). API key is supplied by the
 			// site owner, stored in the WordPress database, never in code.
-			'vulnerability_check_enabled'        => false,
-			'vulnerability_api_key'              => '',
+			'vulnerability_check_enabled'         => false,
+			'vulnerability_api_key'               => '',
 
 			// Activity log (Phase 4).
-			'activity_log_enabled'               => true,
-			'activity_log_retention_days'        => 30,
+			'activity_log_enabled'                => true,
+			'activity_log_retention_days'         => 30,
+			// Suspicious-activity correlation rules over
+			// recent log events. On by default: it only
+			// adds a log entry plus a throttled alert, it
+			// never blocks anything.
+			'activity_correlation_enabled'        => true,
 
 			// Email alerts (Phase 7).
-			'alerts_enabled'                     => true,
-			'alerts_email'                       => '',
-			'alerts_throttle_minutes'            => 60,
+			'alerts_enabled'                      => true,
+			'alerts_email'                        => '',
+			'alerts_throttle_minutes'             => 60,
 
 			// Weekly report (Phase 13). On by default like
 			// alerts; sent to the alerts recipient above.
-			'weekly_report_enabled'              => true,
-			'weekly_report_day'                  => 'mon',
+			'weekly_report_enabled'               => true,
+			'weekly_report_day'                   => 'mon',
 
 			// Login IP & country blocking (Phase 10). Country
 			// blocking is off by default: it can lock out real
 			// admins travelling or behind a VPN, and (without a
 			// Cloudflare country header) sends the login IP to
 			// ipapi.co. The blocklist is empty by default.
-			'ip_blocklist'                       => array(),
-			'country_block_enabled'              => false,
-			'blocked_countries'                  => array(),
+			'ip_blocklist'                        => array(),
+			'country_block_enabled'               => false,
+			'blocked_countries'                   => array(),
 
 			// Two-factor authentication (Phase 9). Off by default:
 			// enabling adds a code field to the login form.
-			'two_factor_enabled'                 => false,
-			'two_factor_require_admins'          => false,
+			'two_factor_enabled'                  => false,
+			'two_factor_require_admins'           => false,
 
 			// Web application firewall (Phase 16). On by default
 			// in MONITOR mode: matches are counted and logged,
 			// nothing is blocked until the owner switches to
 			// block mode after reviewing monitor results.
-			'waf_enabled'                        => true,
-			'waf_mode'                           => 'monitor',
-			'waf_rule_sqli'                      => true,
-			'waf_rule_xss'                       => true,
-			'waf_rule_rce'                       => true,
-			'waf_rule_lfi'                       => true,
-			'waf_rule_scanner'                   => true,
+			'waf_enabled'                         => true,
+			'waf_mode'                            => 'monitor',
+			'waf_rule_sqli'                       => true,
+			'waf_rule_xss'                        => true,
+			'waf_rule_rce'                        => true,
+			'waf_rule_lfi'                        => true,
+			'waf_rule_scanner'                    => true,
+			// Administrators are exempt from WAF inspection by
+			// default (editor/admin workflows legitimately post
+			// code-like content). Turning this on inspects
+			// administrators too; expect false positives.
+			'waf_inspect_admins'                  => false,
 
 			// Malware scan (Phase 19). Report-only; weekly by
 			// default. Plugin checksums contact WordPress.org
 			// with slug+version only; signatures are local.
-			'malware_scan_schedule'              => 'weekly',
-			'malware_checksums_enabled'          => true,
-			'malware_signatures_enabled'         => true,
+			'malware_scan_schedule'               => 'weekly',
+			'malware_checksums_enabled'           => true,
+			'malware_signatures_enabled'          => true,
 		);
 	}
 
@@ -127,7 +183,45 @@ class Settings {
 			$stored = array();
 		}
 
-		return self::sanitize( array_merge( self::defaults(), $stored ) );
+		return self::sanitize( array_merge( self::defaults(), self::migrate_legacy( $stored ) ) );
+	}
+
+	/**
+	 * Migrate pre-CSP-mode stored settings: a site that had
+	 * the old report-only checkbox on (and has no mode key
+	 * yet) keeps report-only instead of silently dropping
+	 * to off when defaults are merged in.
+	 *
+	 * @param array<string,mixed> $stored Stored settings.
+	 * @return array<string,mixed>
+	 */
+	private static function migrate_legacy( array $stored ) {
+		if ( ! isset( $stored['hardening_csp_mode'] ) && ! empty( $stored['hardening_csp_report_only'] ) ) {
+			$stored['hardening_csp_mode'] = 'report-only';
+		}
+
+		return $stored;
+	}
+
+	/**
+	 * Allowed values for every enumerated setting. Single
+	 * source of truth for sanitisation and for strict
+	 * settings-import validation.
+	 *
+	 * @return array<string,string[]>
+	 */
+	public static function enum_options() {
+		return array(
+			'trusted_proxy_mode'           => array( 'off', 'cloudflare', 'custom' ),
+			'hardening_frame_options'      => array( 'sameorigin', 'deny', 'off' ),
+			'hardening_permissions_policy' => array( 'off', 'conservative', 'custom' ),
+			'hardening_coop'               => array( 'off', 'same-origin', 'same-origin-allow-popups', 'unsafe-none' ),
+			'hardening_csp_mode'           => array( 'off', 'report-only', 'enforce' ),
+			'weekly_report_day'            => array( 'mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun' ),
+			'waf_mode'                     => array( 'monitor', 'block' ),
+			'malware_scan_schedule'        => array( 'off', 'daily', 'weekly' ),
+			'file_integrity_schedule'      => array( 'twicedaily', 'daily', 'weekly' ),
+		);
 	}
 
 	/**
@@ -152,6 +246,12 @@ class Settings {
 	 * @return bool Whether the option was updated.
 	 */
 	public static function update( array $values ) {
+		// Legacy CSP boolean writes map onto the mode when
+		// no mode is given, so older code still works.
+		if ( isset( $values['hardening_csp_report_only'] ) && ! isset( $values['hardening_csp_mode'] ) ) {
+			$values['hardening_csp_mode'] = $values['hardening_csp_report_only'] ? 'report-only' : 'off';
+		}
+
 		$merged = array_merge( self::all(), $values );
 
 		return update_option( self::OPTION_NAME, self::sanitize( $merged ), false );
@@ -172,7 +272,7 @@ class Settings {
 			return;
 		}
 
-		$merged = self::sanitize( array_merge( self::defaults(), $stored ) );
+		$merged = self::sanitize( array_merge( self::defaults(), self::migrate_legacy( $stored ) ) );
 
 		if ( $merged !== $stored ) {
 			update_option( self::OPTION_NAME, $merged, false );
@@ -210,10 +310,12 @@ class Settings {
 			'hardening_disable_xmlrpc',
 			'hardening_disable_file_editor',
 			'hardening_disable_app_passwords',
+			'hardening_csp_enforce_admin',
 			'hardening_csp_report_only',
 			'file_integrity_enabled',
 			'vulnerability_check_enabled',
 			'activity_log_enabled',
+			'activity_correlation_enabled',
 			'alerts_enabled',
 			'weekly_report_enabled',
 			'two_factor_enabled',
@@ -225,6 +327,7 @@ class Settings {
 			'waf_rule_rce',
 			'waf_rule_lfi',
 			'waf_rule_scanner',
+			'waf_inspect_admins',
 			'malware_checksums_enabled',
 			'malware_signatures_enabled',
 		);
@@ -236,6 +339,7 @@ class Settings {
 		}
 
 		$output['login_max_attempts']          = self::clamp_int( $input, 'login_max_attempts', 3, 20, $defaults );
+		$output['login_ip_max_failures']       = self::clamp_int( $input, 'login_ip_max_failures', 0, 200, $defaults );
 		$output['login_lockout_minutes']       = self::clamp_int( $input, 'login_lockout_minutes', 1, 1440, $defaults );
 		$output['activity_log_retention_days'] = self::clamp_int( $input, 'activity_log_retention_days', 7, 365, $defaults );
 		$output['alerts_throttle_minutes']     = self::clamp_int( $input, 'alerts_throttle_minutes', 5, 1440, $defaults );
@@ -248,44 +352,42 @@ class Settings {
 			isset( $input['ip_blocklist'] ) ? $input['ip_blocklist'] : array()
 		);
 
+		$output['trusted_proxy_cidrs'] = self::sanitize_ip_cidr_list(
+			isset( $input['trusted_proxy_cidrs'] ) ? $input['trusted_proxy_cidrs'] : array()
+		);
+
 		$output['blocked_countries'] = self::sanitize_country_list(
 			isset( $input['blocked_countries'] ) ? $input['blocked_countries'] : array()
 		);
 
-		$output['hardening_frame_options'] = self::sanitize_enum(
-			$input,
-			'hardening_frame_options',
-			array( 'sameorigin', 'deny', 'off' ),
-			$defaults
-		);
+		foreach ( self::enum_options() as $enum_key => $allowed ) {
+			$output[ $enum_key ] = self::sanitize_enum( $input, $enum_key, $allowed, $defaults );
+		}
 
-		$output['weekly_report_day'] = self::sanitize_enum(
-			$input,
-			'weekly_report_day',
-			array( 'mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun' ),
-			$defaults
-		);
+		// Legacy CSP checkbox: an input carrying only the old
+		// boolean (older export, direct update) still maps to
+		// report-only; when a mode is present the mode wins
+		// and the boolean is kept in sync with it.
+		if ( ! isset( $input['hardening_csp_mode'] ) && ! empty( $input['hardening_csp_report_only'] ) ) {
+			$output['hardening_csp_mode'] = 'report-only';
+		}
+		$output['hardening_csp_report_only'] = 'report-only' === $output['hardening_csp_mode'];
 
-		$output['waf_mode'] = self::sanitize_enum(
-			$input,
-			'waf_mode',
-			array( 'monitor', 'block' ),
-			$defaults
-		);
+		// Header policy values are validated by Hardening:
+		// whitespace (including any CRLF) is collapsed so
+		// header injection is impossible, control/non-ASCII
+		// characters and over-length values are rejected.
+		// An invalid custom Permissions-Policy stores as
+		// empty (no header); an invalid/blank CSP policy
+		// resets to the starter policy.
+		$output['hardening_permissions_policy_custom'] = isset( $input['hardening_permissions_policy_custom'] ) && is_string( $input['hardening_permissions_policy_custom'] )
+			? Hardening::sanitize_permissions_policy( $input['hardening_permissions_policy_custom'] )
+			: '';
 
-		$output['malware_scan_schedule'] = self::sanitize_enum(
-			$input,
-			'malware_scan_schedule',
-			array( 'off', 'daily', 'weekly' ),
-			$defaults
-		);
-
-		$output['file_integrity_schedule'] = self::sanitize_enum(
-			$input,
-			'file_integrity_schedule',
-			array( 'twicedaily', 'daily', 'weekly' ),
-			$defaults
-		);
+		$csp_policy                     = isset( $input['hardening_csp_policy'] ) && is_string( $input['hardening_csp_policy'] )
+			? Hardening::sanitize_csp_policy( $input['hardening_csp_policy'] )
+			: '';
+		$output['hardening_csp_policy'] = '' !== $csp_policy ? $csp_policy : Hardening::STARTER_CSP_POLICY;
 
 		$email                  = isset( $input['alerts_email'] ) && is_string( $input['alerts_email'] )
 			? sanitize_email( $input['alerts_email'] )
@@ -363,7 +465,9 @@ class Settings {
 			$candidate = trim( $candidate );
 
 			if ( '' !== $candidate && false !== filter_var( $candidate, FILTER_VALIDATE_IP ) ) {
-				$ips[] = $candidate;
+				// Canonical form, so 2001:0db8::1, 2001:DB8::1
+				// and ::ffff:203.0.113.10 match the visitor IP.
+				$ips[] = ClientIp::canonical_ip( $candidate );
 			}
 		}
 

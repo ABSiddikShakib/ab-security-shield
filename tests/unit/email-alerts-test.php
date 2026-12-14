@@ -153,5 +153,25 @@ $GLOBALS['abss_test_mail'] = array();
 check( 'test email sends', $alerts->send_test_email() );
 check( 'test email subject clear', false !== strpos( $GLOBALS['abss_test_mail'][0][1], 'test alert' ) );
 
+// Batch C: suspicious-activity correlation alerts through the same throttle.
+delete_option( EmailAlerts::STATE_OPTION );
+$GLOBALS['abss_test_mail'] = array();
+check(
+	'suspicious activity alerts',
+	$alerts->handle_event(
+		'suspicious_activity',
+		array(
+			'user_login'  => 'boss',
+			'ip_address'  => '198.51.100.90',
+			'description' => 'Suspicious activity: test correlation.',
+		)
+	)
+);
+check( 'suspicious alert subject clear', false !== strpos( $GLOBALS['abss_test_mail'][0][1], 'Suspicious activity' ) );
+check(
+	'suspicious repeat throttled',
+	! $alerts->handle_event( 'suspicious_activity', array( 'description' => 'again' ) )
+);
+
 echo $failures ? "\n{$failures} failure(s)\n" : "\nAll email alert tests passed.\n";
 exit( $failures ? 1 : 0 );

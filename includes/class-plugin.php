@@ -69,10 +69,15 @@ class Plugin {
 		if ( is_admin() ) {
 			add_action( 'admin_post_abss_run_file_scan', array( new Admin\FileIntegrityPage(), 'handle_run_scan' ) );
 			add_action( 'admin_post_abss_run_malware_scan', array( new Admin\MalwareScanPage(), 'handle_run_scan' ) );
+			add_action( 'admin_post_abss_baseline_create', array( new Admin\FileIntegrityPage(), 'handle_baseline_create' ) );
+			add_action( 'admin_post_abss_baseline_delete', array( new Admin\FileIntegrityPage(), 'handle_baseline_delete' ) );
+			add_action( 'admin_post_abss_baseline_compare', array( new Admin\FileIntegrityPage(), 'handle_baseline_compare' ) );
 			add_action( 'admin_post_abss_run_vuln_check', array( new Admin\VulnerabilityPage(), 'handle_run_check' ) );
 			add_action( 'admin_post_abss_send_test_alert', array( new EmailAlerts(), 'handle_test_email' ) );
 			add_action( 'admin_post_abss_send_weekly_report', array( new WeeklyReport(), 'handle_send_now' ) );
 			add_action( 'admin_post_abss_database_cleanup', array( new Admin\DatabasePage(), 'handle_cleanup' ) );
+			add_action( 'admin_post_abss_export_settings', array( new Admin\DatabasePage(), 'handle_export' ) );
+			add_action( 'admin_post_abss_import_settings', array( new Admin\DatabasePage(), 'handle_import' ) );
 		}
 
 		if ( is_admin() ) {

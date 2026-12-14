@@ -81,7 +81,7 @@ foreach ( $GLOBALS['abss_test_hooks']['admin_init'] as $callback ) {
 check( 'setting registered for abss_settings', 'abss_settings' === $GLOBALS['abss_test_registered']['option'] );
 check( 'setting not exposed in REST', false === $GLOBALS['abss_test_registered']['args']['show_in_rest'] );
 check( 'eight sections registered', 8 === count( $GLOBALS['abss_test_sections'] ) );
-check( 'all 40 fields registered', 40 === count( $GLOBALS['abss_test_fields'] ) );
+check( 'all 50 fields registered', 50 === count( $GLOBALS['abss_test_fields'] ) );
 
 // --- Form sanitisation ----------------------------------------------------
 $page = new SettingsPage();
@@ -134,7 +134,7 @@ check( 'dashboard shows no coming phases', false === strpos( $dashboard_html, 'C
 check( 'dashboard no longer says coming phase 4', false === strpos( $dashboard_html, 'Coming in Phase 4' ) );
 check( 'dashboard no longer says coming phase 5', false === strpos( $dashboard_html, 'Coming in Phase 5' ) );
 check( 'dashboard no longer says coming phase 3', false === strpos( $dashboard_html, 'Coming in Phase 3' ) );
-check( 'dashboard hardening count shown', false !== strpos( $dashboard_html, '5 of 9 hardening options selected' ) );
+check( 'dashboard hardening count shown', false !== strpos( $dashboard_html, '6 of 11 hardening options selected' ) );
 check( 'dashboard shows configured state', false !== strpos( $dashboard_html, 'Configured on' ) );
 check( 'dashboard has no security score', false === stripos( $dashboard_html, 'score' ) );
 check( 'dashboard links to settings sections', false !== strpos( $dashboard_html, '#abss-section-login' ) );
@@ -158,6 +158,14 @@ check( 'no boolean warning renders as Careful 1', false === strpos( $settings_ht
 check( 'section nav markup present', false !== strpos( $settings_html, 'class="abss-section-nav"' ) && false !== strpos( $settings_html, 'href="#abss-section-two_factor"' ) );
 $admin_css = file_get_contents( dirname( __DIR__, 2 ) . '/assets/css/admin.css' );
 check( 'section nav links have margin spacing fallback', false !== strpos( $admin_css, '.abss-wrap .abss-section-nav a' ) && false !== strpos( $admin_css, 'margin: 0 16px 4px 0' ) );
+
+// --- Batch C settings UI -----------------------------------------------------
+check( 'Permissions-Policy field shown', false !== strpos( $settings_html, 'Permissions-Policy header' ) );
+check( 'COOP field with popup warning shown', false !== strpos( $settings_html, 'Cross-Origin-Opener-Policy' ) && false !== strpos( $settings_html, 'PayPal/Stripe checkout popups' ) );
+check( 'CSP mode field with enforce warning shown', false !== strpos( $settings_html, 'Content Security Policy (CSP)' ) && false !== strpos( $settings_html, 'ABSS_DISABLE_CSP' ) );
+check( 'CSP enforce select carries confirm', false !== strpos( $settings_html, 'abss-risky-select' ) && false !== strpos( $settings_html, 'data-confirm-value="enforce"' ) );
+check( 'CSP policy textarea shows starter policy', false !== strpos( $settings_html, 'frame-ancestors' ) );
+check( 'correlation toggle shown', false !== strpos( $settings_html, 'Suspicious-activity correlation' ) );
 
 // --- Asset loading scope --------------------------------------------------
 $menu = new AdminMenu();

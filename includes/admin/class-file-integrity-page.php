@@ -142,8 +142,190 @@ class FileIntegrityPage {
 			?>
 
 			<p class="description"><?php echo esc_html__( 'WordPress.org publishes MD5 checksums. They reliably detect changed files, but MD5 is not cryptographic proof against a targeted attacker who can also replace the reference. Treat a clean scan as one signal, not a guarantee.', 'ab-security-shield' ); ?></p>
+
+			<?php $this->render_baseline( $integrity, $state ); ?>
 		</div>
 		<?php
+	}
+
+	/**
+	 * Render the plugin/theme integrity baseline section.
+	 *
+	 * @param FileIntegrity       $integrity Integrity instance.
+	 * @param array<string,mixed> $state     Scan state.
+	 * @return void
+	 */
+	private function render_baseline( FileIntegrity $integrity, array $state ) {
+		$summary = $integrity->baseline()->summary();
+		$result  = isset( $state['baseline'] ) && is_array( $state['baseline'] ) ? $state['baseline'] : null;
+		?>
+		<h2><?php echo esc_html__( 'Plugin/theme integrity baseline', 'ab-security-shield' ); ?></h2>
+		<p><?php echo esc_html__( 'A baseline is a hash snapshot of your plugin and theme files that you create yourself. Later comparisons report which files changed, appeared or disappeared since that snapshot — including after updates, which legitimately change files. A baseline is change detection only, NOT proof of cleanliness: if the site was already infected when you created it, the baseline simply records the infected files as normal. Create or replace it only when you believe the site is clean, ideally right after a verified-clean update or restore.', 'ab-security-shield' ); ?></p>
+
+		<?php if ( null === $summary ) : ?>
+			<div class="notice notice-info"><p><?php echo esc_html__( 'No baseline exists yet. Scheduled integrity scans will include a baseline comparison once you create one.', 'ab-security-shield' ); ?></p></div>
+		<?php else : ?>
+			<table class="widefat striped" style="max-width:720px;">
+				<tbody>
+					<tr>
+						<th scope="row"><?php echo esc_html__( 'Baseline created', 'ab-security-shield' ); ?></th>
+						<td><?php echo esc_html( $this->format_time( (int) $summary['created_at'] ) . ( '' !== $summary['created_by_login'] ? ' — ' . $summary['created_by_login'] : '' ) ); ?></td>
+					</tr>
+					<tr>
+						<th scope="row"><?php echo esc_html__( 'Files snapshotted', 'ab-security-shield' ); ?></th>
+						<td>
+							<?php echo esc_html( (string) (int) $summary['total_files'] ); ?>
+							<?php if ( $summary['truncated'] ) : ?>
+								<?php echo esc_html__( '(truncated at the 20,000-file cap — later components were not recorded)', 'ab-security-shield' ); ?>
+							<?php endif; ?>
+							<?php if ( $summary['skipped_large'] > 0 ) : ?>
+								<?php
+								/* translators: %d: skipped large file count. */
+								echo esc_html( sprintf( __( '(%d file(s) over 10 MB were skipped)', 'ab-security-shield' ), (int) $summary['skipped_large'] ) );
+								?>
+							<?php endif; ?>
+						</td>
+					</tr>
+					<tr>
+						<th scope="row"><?php echo esc_html__( 'Components', 'ab-security-shield' ); ?></th>
+						<td>
+							<?php
+							$parts = array();
+							foreach ( $summary['components'] as $component ) {
+								$parts[] = $component['type'] . ': ' . $component['slug'] . ' ' . $component['version'] . ' (' . $component['files'] . ')';
+							}
+							echo esc_html( implode( '; ', $parts ) );
+							?>
+						</td>
+					</tr>
+					<?php if ( null !== $result ) : ?>
+						<tr>
+							<th scope="row"><?php echo esc_html__( 'Last comparison', 'ab-security-shield' ); ?></th>
+							<td>
+								<?php
+								/* translators: 1: comparison time, 2: changed count, 3: new count, 4: missing count. */
+								echo esc_html( sprintf( __( '%1$s — %2$d changed, %3$d new, %4$d missing since the baseline.', 'ab-security-shield' ), $this->format_time( (int) $result['checked_at'] ), (int) $result['counts']['changed'], (int) $result['counts']['new'], (int) $result['counts']['missing'] ) );
+								?>
+							</td>
+						</tr>
+					<?php endif; ?>
+				</tbody>
+			</table>
+
+			<?php if ( null !== $result && ( $result['counts']['changed'] + $result['counts']['new'] + $result['counts']['missing'] ) > 0 ) : ?>
+				<table class="widefat striped" style="max-width:900px;margin-top:12px;">
+					<thead>
+						<tr>
+							<th scope="col"><?php echo esc_html__( 'Component', 'ab-security-shield' ); ?></th>
+							<th scope="col"><?php echo esc_html__( 'Version (baseline → now)', 'ab-security-shield' ); ?></th>
+							<th scope="col"><?php echo esc_html__( 'Changed / new / missing', 'ab-security-shield' ); ?></th>
+						</tr>
+					</thead>
+					<tbody>
+						<?php foreach ( $result['components'] as $component ) : ?>
+							<?php if ( 0 === $component['changed'] + $component['new'] + $component['missing'] && $component['version_before'] === $component['version_after'] ) : ?>
+								<?php continue; ?>
+							<?php endif; ?>
+							<tr>
+								<td><?php echo esc_html( $component['type'] . ': ' . $component['slug'] ); ?></td>
+								<td><?php echo esc_html( ( '' !== $component['version_before'] ? $component['version_before'] : '—' ) . ' → ' . ( '' !== $component['version_after'] ? $component['version_after'] : '—' ) ); ?></td>
+								<td><?php echo esc_html( (int) $component['changed'] . ' / ' . (int) $component['new'] . ' / ' . (int) $component['missing'] ); ?></td>
+							</tr>
+						<?php endforeach; ?>
+					</tbody>
+				</table>
+				<?php
+				$this->render_findings( __( 'Changed since baseline', 'ab-security-shield' ), $result['findings']['changed'], (int) $result['counts']['changed'] );
+				$this->render_findings( __( 'New since baseline', 'ab-security-shield' ), $result['findings']['new'], (int) $result['counts']['new'] );
+				$this->render_findings( __( 'Missing since baseline', 'ab-security-shield' ), $result['findings']['missing'], (int) $result['counts']['missing'] );
+				?>
+			<?php elseif ( null !== $result ) : ?>
+				<div class="notice notice-success"><p><?php echo esc_html__( 'No plugin/theme files have changed since the baseline. That means unchanged since the snapshot — not proof the snapshot itself was clean.', 'ab-security-shield' ); ?></p></div>
+			<?php endif; ?>
+		<?php endif; ?>
+
+		<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="margin-top:16px;display:inline-block;" onsubmit="return confirm('<?php echo esc_js( __( 'Create a new baseline snapshot of current plugin/theme files? Any existing baseline is replaced. Only do this when you believe the site is clean.', 'ab-security-shield' ) ); ?>');">
+			<input type="hidden" name="action" value="abss_baseline_create" />
+			<?php wp_nonce_field( 'abss_baseline_create' ); ?>
+			<?php submit_button( null === $summary ? __( 'Create baseline', 'ab-security-shield' ) : __( 'Replace baseline', 'ab-security-shield' ), 'secondary', 'submit', false ); ?>
+		</form>
+		<?php if ( null !== $summary ) : ?>
+			<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="margin-top:16px;display:inline-block;">
+				<input type="hidden" name="action" value="abss_baseline_compare" />
+				<?php wp_nonce_field( 'abss_baseline_compare' ); ?>
+				<?php submit_button( __( 'Compare against baseline now', 'ab-security-shield' ), 'secondary', 'submit', false ); ?>
+			</form>
+			<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="margin-top:16px;display:inline-block;" onsubmit="return confirm('<?php echo esc_js( __( 'Delete the integrity baseline? Change detection against this snapshot will stop.', 'ab-security-shield' ) ); ?>');">
+				<input type="hidden" name="action" value="abss_baseline_delete" />
+				<?php wp_nonce_field( 'abss_baseline_delete' ); ?>
+				<?php submit_button( __( 'Delete baseline', 'ab-security-shield' ), 'delete', 'submit', false ); ?>
+			</form>
+		<?php endif; ?>
+		<?php
+	}
+
+	/**
+	 * Handle baseline creation: capability, nonce, create, redirect.
+	 *
+	 * @return void
+	 */
+	public function handle_baseline_create() {
+		$this->guard_baseline_action( 'abss_baseline_create' );
+		( new FileIntegrity() )->baseline()->create();
+		$this->redirect_to_page();
+	}
+
+	/**
+	 * Handle baseline deletion: capability, nonce, delete, redirect.
+	 *
+	 * @return void
+	 */
+	public function handle_baseline_delete() {
+		$this->guard_baseline_action( 'abss_baseline_delete' );
+		( new FileIntegrity() )->baseline()->delete();
+		$this->redirect_to_page();
+	}
+
+	/**
+	 * Handle a manual baseline comparison.
+	 *
+	 * @return void
+	 */
+	public function handle_baseline_compare() {
+		$this->guard_baseline_action( 'abss_baseline_compare' );
+		( new FileIntegrity() )->record_baseline_compare();
+		$this->redirect_to_page();
+	}
+
+	/**
+	 * Capability + nonce guard for baseline actions.
+	 *
+	 * @param string $action Nonce action.
+	 * @return void
+	 */
+	private function guard_baseline_action( $action ) {
+		if ( ! current_user_can( AdminMenu::CAPABILITY ) ) {
+			wp_die( esc_html__( 'You do not have permission to do this.', 'ab-security-shield' ) );
+		}
+		check_admin_referer( $action );
+	}
+
+	/**
+	 * Redirect back to this page after an action.
+	 *
+	 * @return void
+	 */
+	private function redirect_to_page() {
+		wp_safe_redirect(
+			add_query_arg(
+				array(
+					'page'         => self::SLUG,
+					'abss-scanned' => '1',
+				),
+				admin_url( 'admin.php' )
+			)
+		);
+		exit;
 	}
 
 	/**

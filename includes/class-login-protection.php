@@ -4,8 +4,17 @@
  *
  * Lockouts are keyed by IP address + username, never username
  * alone, so an attacker cannot lock the real admin out from a
- * different IP. The IP comes from REMOTE_ADDR only; forwarded
- * headers are never trusted because they can be spoofed.
+ * different IP. A second, per-IP limit counts failures across
+ * ALL usernames (username-rotation / distributed guessing from
+ * one address): login_ip_max_failures failures (default 20)
+ * inside a fixed one-hour window locks the whole IP for the
+ * lockout duration. A successful login clears only that
+ * username's counter, never the per-IP counter — one valid
+ * credential must not erase evidence of an ongoing attack from
+ * the same address (shared/NAT addresses are what the allowlist
+ * is for). The visitor IP comes from ClientIp: REMOTE_ADDR
+ * only by default, forwarded headers only via an explicitly
+ * configured trusted proxy.
  *
  * Emergency bypass: define ABSS_DISABLE_LOGIN_PROTECTION as true
  * in wp-config.php and this module registers no auth hooks.
@@ -57,6 +66,21 @@ class LoginProtection {
 	 * Rows older than this many days are pruned on write.
 	 */
 	const RETENTION_DAYS = 7;
+
+	/**
+	 * Sentinel username for the per-IP (all usernames) counter
+	 * row in the attempts table. canonical_username() never
+	 * returns this value for a real submission, so a user cannot
+	 * collide with (or unlock) the per-IP row by name.
+	 */
+	const IP_LIMIT_USERNAME = '__abss_ip_limit__';
+
+	/**
+	 * Fixed window for the per-IP failure limit, in seconds.
+	 * The window starts at the first counted failure; failures
+	 * after it expires start a fresh window and count.
+	 */
+	const IP_LIMIT_WINDOW = HOUR_IN_SECONDS;
 
 	/**
 	 * Clock callback returning a Unix timestamp. Injectable for tests.
@@ -133,7 +157,7 @@ class LoginProtection {
 			return $user;
 		}
 
-		if ( $this->is_locked( $ip, $username ) ) {
+		if ( $this->is_locked( $ip, $username ) || $this->is_ip_locked( $ip ) ) {
 			return new WP_Error(
 				'abss_login_locked',
 				__( 'Too many failed login attempts. Please try again later.', 'ab-security-shield' )
@@ -186,9 +210,54 @@ class LoginProtection {
 		$settings  = Settings::all();
 		$max       = max( 1, (int) $settings['login_max_attempts'] );
 		$window    = max( 60, (int) $settings['login_lockout_minutes'] * 60 );
+		$lock_str  = gmdate( 'Y-m-d H:i:s', $now + ( (int) $settings['login_lockout_minutes'] * 60 ) );
+
+		// Per-username counter. Attempts during that pair's
+		// lockout are not counted, so the lockout cannot be
+		// extended (counted = false in that case).
+		$counted = $this->count_failure( $ip, $canonical, $max, $now, $window, $lock_str, $canonical );
+
+		// Per-IP counter across all usernames. Counted even
+		// when this username is already locked out — rotating
+		// usernames, or hammering one locked account, is
+		// exactly the pattern this limit exists for. Once the
+		// IP itself is locked, its row is excluded by the
+		// atomic update's WHERE clause, so the IP lockout
+		// cannot be extended either. 0 disables this limit.
+		$ip_max = (int) $settings['login_ip_max_failures'];
+		if ( $ip_max > 0 ) {
+			$this->count_failure(
+				$ip,
+				self::IP_LIMIT_USERNAME,
+				$ip_max,
+				$now,
+				self::IP_LIMIT_WINDOW,
+				$lock_str,
+				'(all usernames from this IP)'
+			);
+		}
+
+		$this->prune( $now );
+
+		return $counted;
+	}
+
+	/**
+	 * Count one failure against a counter row, atomically.
+	 *
+	 * @param string $ip        IP address.
+	 * @param string $row_key   Username, or IP_LIMIT_USERNAME.
+	 * @param int    $max       Failures that trigger a lockout.
+	 * @param int    $now       Current Unix timestamp.
+	 * @param int    $window    Counting window in seconds.
+	 * @param string $lock_str  Lockout expiry UTC datetime.
+	 * @param string $label     Name used in the lockout action/log.
+	 * @return bool Whether the failure was counted (false when
+	 *              the row is already locked out).
+	 */
+	private function count_failure( $ip, $row_key, $max, $now, $window, $lock_str, $label ) {
 		$now_str   = gmdate( 'Y-m-d H:i:s', $now );
 		$stale_str = gmdate( 'Y-m-d H:i:s', $now - $window );
-		$lock_str  = gmdate( 'Y-m-d H:i:s', $now + ( (int) $settings['login_lockout_minutes'] * 60 ) );
 
 		// Atomic increment: one UPDATE statement computes the new
 		// count in the database, so parallel failures cannot read
@@ -196,37 +265,35 @@ class LoginProtection {
 		// read-modify-write let a concurrent burst exceed the
 		// configured maximum). The WHERE clause excludes rows
 		// under an active lockout, so attempts during a lockout
-		// are not counted and cannot extend it. Failures spaced
-		// further apart than the lockout window start a fresh
-		// count. This UPDATE shape is portable across MySQL and
-		// SQLite; no vendor upsert syntax is used.
-		$updated = $this->atomic_increment( $ip, $canonical, $max, $now_str, $stale_str, $lock_str );
+		// are not counted and cannot extend it. A row whose
+		// window has expired starts a fresh count. This UPDATE
+		// shape is portable across MySQL and SQLite; no vendor
+		// upsert syntax is used.
+		$updated = $this->atomic_increment( $ip, $row_key, $max, $now_str, $stale_str, $lock_str );
 
 		if ( 0 === $updated ) {
-			$record = $this->get_record( $ip, $canonical );
+			$record = $this->get_record( $ip, $row_key );
 
 			if ( $record && $this->record_is_locked( $record, $now ) ) {
 				return false;
 			}
 
 			if ( ! $record ) {
-				// First failure for this pair. A concurrent first
+				// First failure for this row. A concurrent first
 				// failure may win the insert; the unique key then
 				// rejects ours and we retry the atomic update once.
-				if ( ! $this->insert_record( $ip, $canonical, $max, $now_str, $lock_str ) ) {
-					$updated = $this->atomic_increment( $ip, $canonical, $max, $now_str, $stale_str, $lock_str );
+				if ( ! $this->insert_record( $ip, $row_key, $max, $now_str, $lock_str ) ) {
+					$updated = $this->atomic_increment( $ip, $row_key, $max, $now_str, $stale_str, $lock_str );
 
 					if ( 0 === $updated ) {
-						$record = $this->get_record( $ip, $canonical );
-						return $record && $this->record_is_locked( $record, $now ) ? false : true;
+						$record = $this->get_record( $ip, $row_key );
+						return ! ( $record && $this->record_is_locked( $record, $now ) );
 					}
 				}
 			}
 		}
 
-		$this->prune( $now );
-
-		$record = $this->get_record( $ip, $canonical );
+		$record = $this->get_record( $ip, $row_key );
 
 		if ( $record && $this->record_is_locked( $record, $now )
 			&& (int) $record->attempts >= $max ) {
@@ -236,7 +303,10 @@ class LoginProtection {
 			// the request that reached the maximum sees this state
 			// with a fresh locked_until. Guard with a short
 			// transient so a same-second duplicate cannot re-fire.
-			$fire_key = 'abss_lockout_fired_' . hash( 'sha256', $ip . '|' . $canonical . '|' . $record->locked_until );
+			// The activity log and email alerts listen to this
+			// action, so per-IP lockouts are logged and alerted
+			// exactly like per-username ones.
+			$fire_key = 'abss_lockout_fired_' . hash( 'sha256', $ip . '|' . $row_key . '|' . $record->locked_until );
 
 			if ( false === get_transient( $fire_key ) ) {
 				set_transient( $fire_key, 1, HOUR_IN_SECONDS );
@@ -244,11 +314,13 @@ class LoginProtection {
 				/**
 				 * Fires when a new login lockout is created.
 				 *
-				 * @param string $ip        Locked IP address.
-				 * @param string $canonical Locked username.
-				 * @param int    $attempts  Failure count that triggered it.
+				 * @param string $ip       Locked IP address.
+				 * @param string $label    Locked username, or
+				 *                         '(all usernames from this IP)'
+				 *                         for a per-IP lockout.
+				 * @param int    $attempts Failure count that triggered it.
 				 */
-				do_action( 'abss_lockout_created', $ip, $canonical, (int) $record->attempts );
+				do_action( 'abss_lockout_created', $ip, $label, (int) $record->attempts );
 			}
 		}
 
@@ -256,7 +328,9 @@ class LoginProtection {
 	}
 
 	/**
-	 * Clear the failure count after a successful login.
+	 * Clear the username's failure count after a successful
+	 * login. The per-IP counter is deliberately NOT cleared:
+	 * see the file header.
 	 *
 	 * @param string $user_login Username that logged in.
 	 * @param mixed  $user       WP_User object (unused).
@@ -288,6 +362,22 @@ class LoginProtection {
 	}
 
 	/**
+	 * Whether this IP is locked out across all usernames.
+	 *
+	 * @param string $ip IP address.
+	 * @return bool
+	 */
+	public function is_ip_locked( $ip ) {
+		if ( (int) Settings::get( 'login_ip_max_failures', 20 ) <= 0 ) {
+			return false;
+		}
+
+		$record = $this->get_record( $ip, self::IP_LIMIT_USERNAME );
+
+		return null !== $record && $this->record_is_locked( $record, $this->now() );
+	}
+
+	/**
 	 * Remove a lockout/failure record (admin unlock, login success).
 	 *
 	 * @param string $ip       IP address.
@@ -297,12 +387,18 @@ class LoginProtection {
 	public function unlock( $ip, $username ) {
 		global $wpdb;
 
+		// The lockouts screen passes the raw sentinel for a
+		// per-IP row; canonical_username() would rewrite it.
+		$row_key = self::IP_LIMIT_USERNAME === $username
+			? self::IP_LIMIT_USERNAME
+			: self::canonical_username( $username );
+
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom plugin table; values are bound by $wpdb->delete().
 		$deleted = $wpdb->delete(
 			self::table_name(),
 			array(
 				'ip_address' => $ip,
-				'username'   => self::canonical_username( $username ),
+				'username'   => $row_key,
 			),
 			array( '%s', '%s' )
 		);
@@ -361,27 +457,39 @@ class LoginProtection {
 	public function is_allowlisted( $ip ) {
 		$allowlist = Settings::get( 'login_allowlist', array() );
 
-		return is_array( $allowlist ) && in_array( $ip, $allowlist, true );
+		if ( ! is_array( $allowlist ) ) {
+			return false;
+		}
+
+		// Compare canonical forms so IPv6 spelling variants and
+		// IPv4-mapped addresses match however they were typed.
+		$canonical = ClientIp::canonical_ip( (string) $ip );
+
+		if ( '' === $canonical ) {
+			return false;
+		}
+
+		foreach ( $allowlist as $entry ) {
+			if ( is_string( $entry ) && ClientIp::canonical_ip( $entry ) === $canonical ) {
+				return true;
+			}
+		}
+
+		return false;
 	}
 
 	/**
-	 * The visitor IP from REMOTE_ADDR only, validated.
+	 * The visitor IP address.
 	 *
-	 * Forwarded headers are deliberately ignored: without a trusted
-	 * proxy configuration they are attacker-controlled and would let
-	 * anyone bypass lockouts or frame another IP.
+	 * Delegates to ClientIp: REMOTE_ADDR only by default;
+	 * forwarded headers are trusted only when the owner has
+	 * configured a trusted proxy mode that matches the real
+	 * setup. Kept here because callers across the plugin use it.
 	 *
 	 * @return string Valid IPv4/IPv6 address, or empty string.
 	 */
 	public static function current_ip() {
-		if ( ! isset( $_SERVER['REMOTE_ADDR'] ) ) {
-			return '';
-		}
-
-		// phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Validated as an IP address immediately below; anything else returns empty.
-		$ip = wp_unslash( $_SERVER['REMOTE_ADDR'] );
-
-		return is_string( $ip ) && false !== filter_var( $ip, FILTER_VALIDATE_IP ) ? $ip : '';
+		return ClientIp::current_ip();
 	}
 
 	/**
@@ -407,10 +515,14 @@ class LoginProtection {
 		}
 
 		if ( $user && isset( $user->user_login ) ) {
-			return strtolower( (string) $user->user_login );
+			$login = strtolower( (string) $user->user_login );
+			return self::IP_LIMIT_USERNAME === $login ? $login . '-user' : $login;
 		}
 
-		return substr( strtolower( sanitize_text_field( $identifier ) ), 0, 191 );
+		$canonical = substr( strtolower( sanitize_text_field( $identifier ) ), 0, 191 );
+
+		// Never let a submission address the per-IP counter row.
+		return self::IP_LIMIT_USERNAME === $canonical ? $canonical . '-user' : $canonical;
 	}
 
 	/**
@@ -502,7 +614,11 @@ class LoginProtection {
 	 * @param string $canonical Canonical username.
 	 * @param int    $max       Maximum attempts before lockout.
 	 * @param string $now_str   Current UTC datetime.
-	 * @param string $stale_str Failures before this start a fresh count.
+	 * @param string $stale_str Windows started before this are expired:
+	 *                          the count and window restart. The
+	 *                          window is fixed from the first
+	 *                          failure (created_at), so a slow drip
+	 *                          cannot accumulate forever.
 	 * @param string $lock_str  Lockout expiry UTC datetime.
 	 * @return int
 	 */
@@ -514,18 +630,23 @@ class LoginProtection {
 		// values, SQLite uses pre-update values throughout.
 		// locked_until is therefore assigned FIRST, computed
 		// from the pre-update attempts (+1 for this failure);
-		// attempts is assigned after. With attempts first,
-		// MySQL would read the new count and add 1 again,
-		// locking one attempt early. CASE/UPDATE is portable.
+		// attempts is assigned after, and created_at (the
+		// window start both CASEs read) after that, so no
+		// assignment reads a value an earlier one changed.
+		// With attempts first, MySQL would read the new count
+		// and add 1 again, locking one attempt early.
+		// CASE/UPDATE is portable.
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom plugin table; prepared statement.
 		$updated = $wpdb->query(
 			$wpdb->prepare(
-				'UPDATE %i SET locked_until = CASE WHEN (CASE WHEN last_attempt_at < %s THEN 1 ELSE attempts + 1 END) >= %d THEN %s ELSE NULL END, attempts = CASE WHEN last_attempt_at < %s THEN 1 ELSE attempts + 1 END, last_attempt_at = %s WHERE ip_address = %s AND username = %s AND (locked_until IS NULL OR locked_until <= %s)',
+				'UPDATE %i SET locked_until = CASE WHEN (CASE WHEN created_at < %s THEN 1 ELSE attempts + 1 END) >= %d THEN %s ELSE NULL END, attempts = CASE WHEN created_at < %s THEN 1 ELSE attempts + 1 END, created_at = CASE WHEN created_at < %s THEN %s ELSE created_at END, last_attempt_at = %s WHERE ip_address = %s AND username = %s AND (locked_until IS NULL OR locked_until <= %s)',
 				self::table_name(),
 				$stale_str,
 				$max,
 				$lock_str,
 				$stale_str,
+				$stale_str,
+				$now_str,
 				$now_str,
 				$ip,
 				$canonical,

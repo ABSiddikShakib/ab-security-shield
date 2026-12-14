@@ -35,6 +35,10 @@ function esc_url( $url ) {
 	return htmlspecialchars( (string) $url, ENT_QUOTES, 'UTF-8' );
 }
 
+function esc_js( $text ) {
+	return addslashes( (string) $text );
+}
+
 function esc_textarea( $text ) {
 	return htmlspecialchars( (string) $text, ENT_QUOTES, 'UTF-8' );
 }
@@ -500,4 +504,12 @@ function wp_timezone() {
 		}
 	}
 	return new DateTimeZone( 'UTC' );
+}
+
+function has_action( $hook ) {
+	return ! empty( $GLOBALS['abss_test_hooks'][ $hook ] ) || ! empty( $GLOBALS['abss_test_filters'][ $hook ] );
+}
+
+function wp_json_encode( $data, $options = 0 ) {
+	return json_encode( $data, $options );
 }

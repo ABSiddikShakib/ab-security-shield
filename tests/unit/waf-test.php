@@ -48,6 +48,9 @@ function waf_request( $overrides = array() ) {
 			'ip'                 => '203.0.113.10',
 			'logged_in'          => false,
 			'can_manage_options' => false,
+			'can_edit_posts'     => false,
+			'raw_body'           => '',
+			'content_type'       => '',
 		),
 		$overrides
 	);
@@ -134,11 +137,12 @@ check( 'allowlisted IP exempt', null === waf_get( '1 UNION SELECT 1' ) );
 Settings::update( array( 'login_allowlist' => array() ) );
 
 check(
-	'logged-in admin-ajax exempt (Elementor save)',
+	'editor Elementor save on admin-ajax exempt',
 	null === $waf->evaluate( waf_request( array(
-		'uri'       => '/wp-admin/admin-ajax.php',
-		'method'    => 'POST',
-		'logged_in' => true,
+		'uri'            => '/wp-admin/admin-ajax.php',
+		'method'         => 'POST',
+		'logged_in'      => true,
+		'can_edit_posts' => true,
 		'post'      => array( 'action' => 'elementor_ajax', 'data' => '{"settings":"<script>custom code</script> eval(x)"}' ),
 	) ) )
 );
@@ -151,8 +155,8 @@ check(
 	) ) )
 );
 check(
-	'authenticated REST exempt',
-	null === $waf->evaluate( waf_request( array( 'uri' => '/wp-json/wp/v2/posts?search=<script>', 'logged_in' => true ) ) )
+	'authenticated (subscriber) REST inspected, no blanket exemption',
+	null !== $waf->evaluate( waf_request( array( 'uri' => '/wp-json/wp/v2/posts?search=<script>', 'logged_in' => true ) ) )
 );
 check(
 	'logged-out REST inspected',
@@ -212,12 +216,16 @@ Settings::update( array( 'waf_enabled' => true ) );
 
 // --- Bounds -------------------------------------------------------------------
 $params = array();
-for ( $i = 0; $i < 150; $i++ ) {
+for ( $i = 0; $i < 250; $i++ ) {
 	$params[ 'p' . $i ] = 'clean value ' . $i;
 }
-$params['p149'] = '1 UNION SELECT 1';
-check( 'params beyond scan bound not scanned', null === $waf->evaluate( waf_request( array( 'get' => $params ) ) ) );
-check( 'attack beyond value length bound not scanned', null === waf_get( str_repeat( 'a', 5000 ) . ' UNION SELECT 1' ) );
+$params['p249'] = '1 UNION SELECT 1';
+check( 'attack in last params scanned (first+last bound)', null !== $waf->evaluate( waf_request( array( 'get' => $params ) ) ) );
+$params['p249'] = 'clean';
+$params['p125'] = '1 UNION SELECT 1';
+check( 'attack buried in middle of >200 params not scanned (documented bound)', null === $waf->evaluate( waf_request( array( 'get' => $params ) ) ) );
+check( 'attack at end of long value scanned (head+tail)', null !== waf_get( str_repeat( 'a', 9000 ) . ' UNION SELECT 1' ) );
+check( 'attack buried in middle of huge value not scanned (documented bound)', null === waf_get( str_repeat( 'a', 5000 ) . ' UNION SELECT 1 ' . str_repeat( 'b', 5000 ) ) );
 
 // --- Monitor mode: count, log once per IP+rule, allow -------------------------
 $GLOBALS['abss_test_transient_store'] = array();
@@ -459,6 +467,253 @@ check(
 		'post'   => array( 'log' => 'admin', 'pwd' => "P@ss' UNION SELECT <script>" ),
 	) ) )
 );
+
+// --- Batch A (2.2.0): JSON/XML bodies, auth scope, rules, context -------
+function waf_body( $body, $content_type, $overrides = array() ) {
+	global $waf;
+	return $waf->evaluate( waf_request( array_merge(
+		array(
+			'uri'          => '/wp-json/wp/v2/posts',
+			'method'       => 'POST',
+			'raw_body'     => $body,
+			'content_type' => $content_type,
+		),
+		$overrides
+	) ) );
+}
+
+// JSON body inspection (REST / Store API shapes).
+check( 'JSON script title hit', null !== waf_body( '{"title":"<script>alert(1)</script>"}', 'application/json' ) );
+check( 'JSON union select hit', null !== waf_body( '{"search":"1 UNION SELECT password"}', 'application/json' ) );
+check( 'JSON clean body passes', null === waf_body( '{"title":"Hello world","content":"A nice post about unions and selection"}', 'application/json' ) );
+check( 'JSON sensitive password field skipped', null === waf_body( '{"username":"admin","password":"x UNION SELECT <script>eval(1)"}', 'application/json' ) );
+check( 'JSON nested sensitive field skipped, sibling inspected', null !== waf_body( '{"a":{"password":"clean"},"b":"<script>x</script>"}', 'application/json' ) );
+check( 'JSON unicode escape decoded', null !== waf_body( '{"q":"\u003cscript\u003ealert(1)"}', 'application/json' ) );
+check( 'malformed JSON raw fallback hit', null !== waf_body( '{"q": <script>alert(1)', 'application/json' ) );
+check( 'malformed JSON password assignment stripped', null === waf_body( '{"password":"UNION SELECT <script>","q":"hello"', 'application/json' ) );
+check( 'PUT JSON inspected', null !== waf_body( '{"title":"<script>x</script>"}', 'application/json', array( 'method' => 'PUT' ) ) );
+check( 'PATCH JSON inspected', null !== waf_body( '{"title":"1 UNION SELECT 1"}', 'application/json', array( 'method' => 'PATCH' ) ) );
+check( 'DELETE JSON inspected', null !== waf_body( '{"q":"../../etc/passwd"}', 'application/json', array( 'method' => 'DELETE' ) ) );
+check(
+	'Store API checkout JSON: billing company Smith; Cat Supplies passes',
+	null === waf_body(
+		'{"billing_address":{"first_name":"Jo","company":"Smith; Cat Supplies","address_1":"12 St Mary Road"},"customer_note":"Leave; cat-friendly building"}',
+		'application/json',
+		array( 'uri' => '/wp-json/wc/store/v1/checkout' )
+	)
+);
+check(
+	'Store API JSON non-checkout field attack hit',
+	null !== waf_body(
+		'{"billing_address":{"company":"Smith"},"evil":"1 UNION SELECT password"}',
+		'application/json',
+		array( 'uri' => '/wp-json/wc/store/v1/checkout' )
+	)
+);
+check(
+	'Store API JSON RCE in billing field still hit',
+	null !== waf_body(
+		'{"billing_address":{"company":"eval($_POST[x])"}}',
+		'application/json',
+		array( 'uri' => '/wp-json/wc/store/v1/checkout' )
+	)
+);
+
+// XML body inspection (XML-RPC shape), no parser / no XXE.
+$xmlrpc = '<?xml version="1.0"?><methodCall><methodName>wp.getPosts</methodName><params><param><value><string>1 UNION SELECT password</string></value></param></params></methodCall>';
+check( 'XML-RPC payload hit', null !== waf_body( $xmlrpc, 'text/xml', array( 'uri' => '/xmlrpc.php' ) ) );
+$xmlrpc_pw = '<?xml version="1.0"?><methodCall><methodName>wp.getPosts</methodName><params><param><value><struct><member><name>password</name><value><string>UNION SELECT &lt;script&gt;</string></value></member><member><name>username</name><value><string>admin</string></value></member></struct></value></param></params></methodCall>';
+check( 'XML-RPC password member skipped', null === waf_body( $xmlrpc_pw, 'text/xml', array( 'uri' => '/xmlrpc.php' ) ) );
+$xxe = '<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><foo>&xxe;</foo>';
+check( 'XXE doctype payload hit via text extraction', null !== waf_body( $xxe, 'application/xml', array( 'uri' => '/xmlrpc.php' ) ) );
+check( 'clean XML passes', null === waf_body( '<note><to>Jo</to><body>Meeting at 5; bring cat photos</body></note>', 'application/xml' ) );
+check( 'XML CDATA payload hit', null !== waf_body( '<x><![CDATA[<script>alert(1)</script>]]></x>', 'text/xml' ) );
+check( 'XML attribute payload hit', null !== waf_body( '<x href="javascript:alert(1)">y</x>', 'text/xml' ) );
+
+// Authenticated scope: subscriber/editor attack blocked, Gutenberg passes.
+check(
+	'subscriber REST JSON attack hit',
+	null !== waf_body( '{"title":"<script>alert(1)</script>"}', 'application/json', array( 'logged_in' => true ) )
+);
+check(
+	'editor REST non-content attack hit',
+	null !== waf_body( '{"meta":{"evil":"1 UNION SELECT password"}}', 'application/json', array( 'logged_in' => true, 'can_edit_posts' => true ) )
+);
+check(
+	'editor Gutenberg code block with script-like text passes',
+	null === waf_body(
+		'{"title":"How script tags work","content":"<!-- wp:code --><pre><code>&lt;script&gt;alert(1)&lt;/script&gt; eval(x) union select</code></pre><!-- /wp:code -->","status":"draft"}',
+		'application/json',
+		array( 'logged_in' => true, 'can_edit_posts' => true )
+	)
+);
+check(
+	'subscriber same content field attack hit (no edit capability)',
+	null !== waf_body(
+		'{"content":"<script>alert(1)</script>"}',
+		'application/json',
+		array( 'logged_in' => true )
+	)
+);
+check(
+	'subscriber elementor action on front page inspected',
+	null !== $waf->evaluate( waf_request( array(
+		'uri'       => '/',
+		'method'    => 'POST',
+		'logged_in' => true,
+		'post'      => array( 'action' => 'elementor_evil', 'q' => '1 UNION SELECT 1' ),
+	) ) )
+);
+check(
+	'subscriber elementor action on admin-ajax inspected (no edit cap)',
+	null !== $waf->evaluate( waf_request( array(
+		'uri'       => '/wp-admin/admin-ajax.php',
+		'method'    => 'POST',
+		'logged_in' => true,
+		'post'      => array( 'action' => 'elementor_ajax', 'q' => '1 UNION SELECT 1' ),
+	) ) )
+);
+check(
+	'editor elementor action off admin-ajax inspected',
+	null !== $waf->evaluate( waf_request( array(
+		'uri'            => '/',
+		'method'         => 'POST',
+		'logged_in'      => true,
+		'can_edit_posts' => true,
+		'post'           => array( 'action' => 'elementor_ajax', 'q' => '1 UNION SELECT 1' ),
+	) ) )
+);
+check(
+	'logged-in admin-ajax non-elementor inspected',
+	null !== $waf->evaluate( waf_request( array(
+		'uri'       => '/wp-admin/admin-ajax.php',
+		'method'    => 'POST',
+		'logged_in' => true,
+		'post'      => array( 'action' => 'some_plugin', 'q' => '<script>x</script>' ),
+	) ) )
+);
+
+// Administrator inspection setting.
+check( 'waf_inspect_admins off by default', false === Settings::defaults()['waf_inspect_admins'] );
+Settings::update( array( 'waf_inspect_admins' => true ) );
+check(
+	'admin inspected when waf_inspect_admins on',
+	null !== $waf->evaluate( waf_request( array(
+		'logged_in'          => true,
+		'can_manage_options' => true,
+		'can_edit_posts'     => true,
+		'get'                => array( 'q' => '<script>alert(1)</script>' ),
+	) ) )
+);
+check(
+	'admin Gutenberg content relief still applies when inspected',
+	null === waf_body(
+		'{"content":"<!-- wp:code --><pre><script>alert(1)</script></pre>","status":"draft"}',
+		'application/json',
+		array( 'logged_in' => true, 'can_manage_options' => true, 'can_edit_posts' => true )
+	)
+);
+Settings::update( array( 'waf_inspect_admins' => false ) );
+check(
+	'admin exempt again when setting off',
+	null === $waf->evaluate( waf_request( array(
+		'logged_in'          => true,
+		'can_manage_options' => true,
+		'get'                => array( 'q' => '<script>alert(1)</script>' ),
+	) ) )
+);
+
+// Rule variants (audit B3-B6).
+check( 'union/*x*/select hit', null !== waf_get( '1 union/*x*/select 1' ) );
+check( 'mysql conditional comment union hit', null !== waf_get( '1 /*!50000UNION*/ /*!50000SELECT*/ 1' ) );
+check( 'union distinct select hit', null !== waf_get( '1 union distinct select 1' ) );
+check( 'union(select hit', null !== waf_get( '1 UNION(SELECT 1)' ) );
+check( 'or 1 like 1 hit', null !== waf_get( '1 or 1 like 1' ) );
+check( 'or 1<2 hit', null !== waf_get( "' or 1<2 -- " ) );
+check( 'or true hit', null !== waf_get( "' or true-- -" ) );
+check( 'char tautology hit', null !== waf_get( "' or char(97)=char(97)-- -" ) );
+check( 'hex tautology hit', null !== waf_get( "' or 0x61=0x61-- -" ) );
+check( 'blind subquery hit', null !== waf_get( "' and (select substr(password,1,1) from wp_users)=char(36)-- -" ) );
+check( 'concat sqli hit', null !== waf_get( "1 union select concat(user_login,0x3a) from wp_users" ) );
+check( 'svg/onload hit', null !== waf_get( '<svg/onload=alert(1)>' ) );
+check( 'details/open/ontoggle hit', null !== waf_get( '<details/open/ontoggle=alert(1)>' ) );
+check( "tab in javascript: hit", null !== waf_get( "<a href=\"java\tscript:alert(1)\">x</a>" ) );
+check( 'semicolon-less entity script hit', null !== waf_get( '&#60script&#62alert(1)' ) );
+check( 'entity slash svg onload hit', null !== waf_get( '<svg&#47;onload=alert(1)>' ) );
+check( 'system($_GET[c]) hit', null !== waf_get( 'system($_GET[c])' ) );
+check( 'exec($_GET[c]) hit', null !== waf_get( 'exec($_GET[c])' ) );
+check( 'include var hit', null !== waf_get( 'include($_GET[f])' ) );
+check( 'unserialize hit', null !== waf_get( 'unserialize($_COOKIE[x])' ) );
+check( 'call_user_func hit', null !== waf_get( 'call_user_func($_GET[f],1)' ) );
+check( 'file_put_contents php hit', null !== waf_get( 'file_put_contents("x.php",$_POST[c])' ) );
+check( 'short echo tag hit', null !== waf_get( '<?=system($_GET[c])?>' ) );
+check( 'shell path id hit', null !== waf_get( 'x && /usr/bin/id' ) );
+check( 'shell php -r hit', null !== waf_get( 'x;php -r evil' ) );
+check( 'shell python hit', null !== waf_get( 'x;python3 -c evil' ) );
+check( '/etc/./passwd hit', null !== waf_get( '/etc/./passwd' ) );
+check( '.env path hit', null !== waf_get( '../.env' ) );
+check( '/.env uri hit', null !== $waf->evaluate( waf_request( array( 'uri' => '/.env' ) ) ) );
+check( '.git/config hit', null !== waf_get( '/.git/config' ) );
+check( '.htaccess traversal hit', null !== waf_get( '../.htaccess' ) );
+check( 'web.config hit', null !== waf_get( '../web.config' ) );
+check( 'compress.zlib wrapper hit', null !== waf_get( 'compress.zlib://evil' ) );
+check( 'ssh2 wrapper hit', null !== waf_get( 'ssh2.shell://evil' ) );
+
+// False-positive corpus.
+check( 'checkout company Smith; Cat Supplies passes in genuine context', null === $waf->evaluate( waf_request( array(
+	'uri'    => '/?wc-ajax=checkout',
+	'method' => 'POST',
+	'get'    => array( 'wc-ajax' => 'checkout' ),
+	'post'   => array( 'billing_company' => 'Smith; Cat Supplies', 'order_comments' => 'Please leave; cat-friendly building' ),
+) ) ) );
+check( 'Smith; Cat Supplies passes even without woo context', null === waf_get( 'Smith; Cat Supplies' ) );
+check( 'cat print prose passes', null === waf_get( 'Sizes S, M; cat print available' ) );
+check( 'hashtag prose passes', null === waf_get( "'Great plugin' #wordpress" ) );
+check( 'search wp-config.php phrase passes', null === $waf->evaluate( waf_request( array(
+	'uri' => '/?s=wp-config.php',
+	'get' => array( 's' => 'wp-config.php' ),
+) ) ) );
+check( 'search union select tutorial passes', null === $waf->evaluate( waf_request( array(
+	'uri' => '/?s=union+select+tutorial',
+	'get' => array( 's' => 'union select tutorial' ),
+) ) ) );
+check( 'wp-config slug passes', null === $waf->evaluate( waf_request( array( 'uri' => '/blog/fix-wp-config-php-errors/' ) ) ) );
+check( 'env tutorial prose passes', null === waf_get( 'How to use a .env file in WordPress' ) );
+
+// Context tightening (audit B7).
+check( 'wc-ajax on admin-ajax earns no billing relief', null !== $waf->evaluate( waf_request( array(
+	'uri'    => '/wp-admin/admin-ajax.php?wc-ajax=checkout',
+	'method' => 'POST',
+	'get'    => array( 'wc-ajax' => 'checkout' ),
+	'post'   => array( 'action' => 'some_plugin_action', 'billing_first_name' => '1 UNION SELECT password' ),
+) ) ) );
+check( 'uppercase wc-ajax action earns no relief', null !== $waf->evaluate( waf_request( array(
+	'uri'    => '/?wc-ajax=CHECKOUT',
+	'method' => 'POST',
+	'get'    => array( 'wc-ajax' => 'CHECKOUT' ),
+	'post'   => array( 'billing_first_name' => '1 UNION SELECT password' ),
+) ) ) );
+check( 'blog cart segment earns no relief', null !== $waf->evaluate( waf_request( array(
+	'uri'    => '/blog/cart/',
+	'method' => 'POST',
+	'post'   => array( 'billing_first_name' => '1 UNION SELECT password' ),
+) ) ) );
+check( 'rest_route traversal earns no relief', null !== $waf->evaluate( waf_request( array(
+	'uri'    => '/?rest_route=/wc/../wp/v2/users',
+	'method' => 'POST',
+	'get'    => array( 'rest_route' => '/wc/../wp/v2/users' ),
+	'post'   => array( 'billing_first_name' => '1 UNION SELECT password' ),
+) ) ) );
+check( 'genuine checkout billing SQLi relief is field-scoped (documented trade-off)', null === $waf->evaluate( waf_request( array(
+	'uri'    => '/?wc-ajax=checkout',
+	'method' => 'POST',
+	'get'    => array( 'wc-ajax' => 'checkout' ),
+	'post'   => array( 'billing_first_name' => "O'Brien" ),
+) ) ) );
+check( 'deep nesting depth 6 scanned', null !== $waf->evaluate( waf_request( array(
+	'method' => 'POST',
+	'post'   => array( 'x' => array( 'a' => array( 'b' => array( 'c' => array( 'd' => array( 'e' => '<script>x</script>' ) ) ) ) ) ),
+) ) ) );
 
 
 echo $failures ? "\n{$failures} failure(s)\n" : "\nAll WAF tests passed.\n";

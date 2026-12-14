@@ -247,5 +247,75 @@ check( 'max=5: not locked after 4th failure', ! $five->is_locked( '203.0.113.201
 $five->record_failure( 'five-user', new WP_Error( 'incorrect_password', 'nope' ) );
 check( 'max=5: locked on 5th failure', $five->is_locked( '203.0.113.201', 'five-user' ) );
 
+// --- Batch A: per-IP distributed brute-force limit -------------------------
+check( 'per-IP limit default 20', 20 === Settings::defaults()['login_ip_max_failures'] );
+Settings::update( array(
+	'login_protection_enabled' => true,
+	'login_max_attempts'       => 5,
+	'login_lockout_minutes'    => 15,
+	'login_ip_max_failures'    => 6,
+	'login_allowlist'          => array(),
+) );
+$_SERVER['REMOTE_ADDR'] = '203.0.113.210';
+$dist_now = time();
+$dist = new LoginProtection( static function () use ( &$dist_now ) { return $dist_now; } );
+// Username rotation: 6 different usernames, none hits per-user max 5.
+for ( $i = 1; $i <= 6; $i++ ) {
+	$dist->record_failure( 'rotated-user-' . $i, $bad_password );
+}
+check( 'username rotation locks the IP', $dist->is_ip_locked( '203.0.113.210' ) );
+check( 'rotated usernames individually not locked', ! $dist->is_locked( '203.0.113.210', 'rotated-user-1' ) );
+$result = $dist->check_authentication( $fake_user, 'brand-new-user', 'correct-password' );
+check( 'correct password rejected during per-IP lockout, generic message',
+	$result instanceof WP_Error && 'abss_login_locked' === $result->get_error_code()
+	&& false === stripos( $result->get_error_message(), 'rotated' ) );
+check( 'other IP unaffected by per-IP lockout', ! $dist->is_ip_locked( '203.0.113.211' ) );
+// Lockout action fired with the all-usernames label (log + alert path).
+$dist_actions = array_filter( $GLOBALS['abss_test_actions_fired'], static function ( $a ) {
+	return 'abss_lockout_created' === $a[0] && '(all usernames from this IP)' === $a[1][1];
+} );
+check( 'per-IP lockout fires lockout action for log/alert', count( $dist_actions ) >= 1 );
+// Success does not reset the per-IP counter.
+$dist->record_success( 'rotated-user-1', $fake_user );
+check( 'success does not clear per-IP lockout', $dist->is_ip_locked( '203.0.113.210' ) );
+// Admin unlock of the sentinel row works.
+check( 'admin unlock removes per-IP lockout', $dist->unlock( '203.0.113.210', LoginProtection::IP_LIMIT_USERNAME ) && ! $dist->is_ip_locked( '203.0.113.210' ) );
+// Sentinel name cannot be addressed by a submission.
+check( 'sentinel username canonicalised away', LoginProtection::IP_LIMIT_USERNAME !== LoginProtection::canonical_username( LoginProtection::IP_LIMIT_USERNAME ) );
+
+// Window expiry: failures older than the fixed 1-hour window restart.
+$_SERVER['REMOTE_ADDR'] = '203.0.113.212';
+for ( $i = 1; $i <= 5; $i++ ) {
+	$dist->record_failure( 'window-user-' . $i, $bad_password );
+}
+check( 'below per-IP limit inside window', ! $dist->is_ip_locked( '203.0.113.212' ) );
+$dist_now += 3601;
+$dist->record_failure( 'window-user-6', $bad_password );
+check( 'window expiry restarts per-IP count', ! $dist->is_ip_locked( '203.0.113.212' ) );
+for ( $i = 7; $i <= 11; $i++ ) {
+	$dist->record_failure( 'window-user-' . $i, $bad_password );
+}
+check( 'per-IP limit locks again in new window', $dist->is_ip_locked( '203.0.113.212' ) );
+
+// Allowlist exempt from per-IP limit.
+Settings::update( array( 'login_allowlist' => array( '203.0.113.213' ) ) );
+$_SERVER['REMOTE_ADDR'] = '203.0.113.213';
+for ( $i = 1; $i <= 10; $i++ ) {
+	$dist->record_failure( 'allow-user-' . $i, $bad_password );
+}
+check( 'allowlisted IP exempt from per-IP limit', ! $dist->is_ip_locked( '203.0.113.213' ) );
+Settings::update( array( 'login_allowlist' => array() ) );
+
+// Disabled per-IP limit (0) never locks the IP.
+Settings::update( array( 'login_ip_max_failures' => 0 ) );
+$_SERVER['REMOTE_ADDR'] = '203.0.113.214';
+for ( $i = 1; $i <= 10; $i++ ) {
+	$dist->record_failure( 'nolimit-user-' . $i, $bad_password );
+}
+check( 'per-IP limit disabled at 0', ! $dist->is_ip_locked( '203.0.113.214' ) );
+Settings::update( array( 'login_ip_max_failures' => 20 ) );
+$_SERVER['REMOTE_ADDR'] = '203.0.113.10';
+
+
 echo $failures ? "\n{$failures} failure(s)\n" : "\nAll login protection tests passed.\n";
 exit( $failures ? 1 : 0 );

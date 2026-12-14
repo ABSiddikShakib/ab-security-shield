@@ -7,8 +7,13 @@
  * is stored beyond the existing settings.
  *
  * Safe options default ON. Risky options (XML-RPC, file editor,
- * application passwords, CSP report-only) default OFF and carry
- * breakage warnings in the settings UI.
+ * application passwords, CSP, Cross-Origin-Opener-Policy)
+ * default OFF and carry breakage warnings in the settings UI.
+ * The conservative Permissions-Policy preset defaults ON
+ * because it excludes payment/geolocation/fullscreen/autoplay
+ * and so cannot break WooCommerce or Elementor. CSP enforce
+ * is front-end only unless admin enforcement is opted into;
+ * ABSS_DISABLE_CSP in wp-config.php is the recovery bypass.
  *
  * @package ABSecurityShield
  */
@@ -28,6 +33,36 @@ class Hardening {
 	 * Minimum administrator password length.
 	 */
 	const MIN_ADMIN_PASSWORD_LENGTH = 12;
+
+	/**
+	 * Starter Content Security Policy. Used for report-only
+	 * mode and as the editable starting point for enforce
+	 * mode. It is permissive (unsafe-inline) because
+	 * WordPress, WooCommerce and Elementor rely on inline
+	 * scripts/styles; tighten it from report-only console
+	 * violations before enforcing.
+	 */
+	const STARTER_CSP_POLICY = "default-src 'self'; img-src 'self' data: https:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'self'; frame-ancestors 'self'; base-uri 'self'; form-action 'self'";
+
+	/**
+	 * Conservative Permissions-Policy preset. Disables only
+	 * device APIs a shop/blog does not use. Deliberately
+	 * excludes payment (express checkout), geolocation
+	 * (store locators), fullscreen and autoplay (video /
+	 * Elementor) so the default cannot break WooCommerce
+	 * or Elementor.
+	 */
+	const PERMISSIONS_POLICY_CONSERVATIVE = 'accelerometer=(), camera=(), gyroscope=(), magnetometer=(), microphone=(), usb=(), browsing-topics=()';
+
+	/**
+	 * Maximum accepted CSP policy length in characters.
+	 */
+	const CSP_POLICY_MAX_LENGTH = 4096;
+
+	/**
+	 * Maximum accepted custom Permissions-Policy length.
+	 */
+	const PERMISSIONS_POLICY_MAX_LENGTH = 1024;
 
 	/**
 	 * Header sender callback. Injectable for tests.
@@ -384,37 +419,196 @@ class Hardening {
 	// ------------------------------------------------------------------
 
 	/**
+	 * Whether the CSP emergency bypass constant is set.
+	 *
+	 * Recovery path: if an enforcing policy breaks the site
+	 * (including wp-admin, when admin enforcement was opted
+	 * into), define ABSS_DISABLE_CSP as true in wp-config.php
+	 * to stop sending any CSP header, then fix the policy in
+	 * settings and remove the constant.
+	 *
+	 * @return bool
+	 */
+	public static function csp_is_bypassed() {
+		return defined( 'ABSS_DISABLE_CSP' ) && ABSS_DISABLE_CSP;
+	}
+
+	/**
+	 * Validate/normalise an admin-supplied CSP policy.
+	 *
+	 * All whitespace runs (including CR/LF, so header
+	 * injection is impossible) collapse to single spaces.
+	 * Control characters, non-ASCII bytes and values over
+	 * the length cap are rejected (empty string). Directive
+	 * names are not allowlisted: unknown directives are
+	 * ignored by browsers, and future directives must keep
+	 * working.
+	 *
+	 * @param string $policy Raw policy.
+	 * @return string Normalised policy, or '' when invalid.
+	 */
+	public static function sanitize_csp_policy( $policy ) {
+		$policy = self::normalize_header_value( (string) $policy, self::CSP_POLICY_MAX_LENGTH );
+
+		if ( '' === $policy ) {
+			return '';
+		}
+
+		// Must look like directives: at least one
+		// "name value" or bare-name directive separated
+		// by semicolons, names in kebab-case.
+		foreach ( explode( ';', $policy ) as $directive ) {
+			$directive = trim( $directive );
+			if ( '' === $directive ) {
+				continue;
+			}
+			if ( 1 !== preg_match( '/^[a-z][a-z0-9-]*(\s+\S+)*$/', $directive ) ) {
+				return '';
+			}
+		}
+
+		return $policy;
+	}
+
+	/**
+	 * Validate/normalise a custom Permissions-Policy value.
+	 *
+	 * Grammar: comma-separated name=(allowlist) items,
+	 * where allowlist tokens are *, self, src or a quoted
+	 * https origin. Anything else is rejected (empty
+	 * string, meaning no header is sent).
+	 *
+	 * @param string $value Raw value.
+	 * @return string Normalised value, or '' when invalid.
+	 */
+	public static function sanitize_permissions_policy( $value ) {
+		$value = self::normalize_header_value( (string) $value, self::PERMISSIONS_POLICY_MAX_LENGTH );
+
+		if ( '' === $value ) {
+			return '';
+		}
+
+		$items = array();
+		foreach ( explode( ',', $value ) as $item ) {
+			$item = trim( $item );
+			if ( 1 !== preg_match( '/^([a-z][a-z0-9-]*)=\(([^)]*)\)$/', $item, $matches ) ) {
+				return '';
+			}
+			$tokens = '' === trim( $matches[2] ) ? array() : preg_split( '/\s+/', trim( $matches[2] ) );
+			foreach ( $tokens as $token ) {
+				if ( ! in_array( $token, array( '*', 'self', 'src' ), true )
+					&& 1 !== preg_match( '#^"https://[A-Za-z0-9.-]+(:\d+)?"$#', $token ) ) {
+					return '';
+				}
+			}
+			$items[] = $matches[1] . '=(' . implode( ' ', $tokens ) . ')';
+		}
+
+		return implode( ', ', $items );
+	}
+
+	/**
+	 * Collapse whitespace and reject unsafe header bytes.
+	 *
+	 * @param string $value      Raw value.
+	 * @param int    $max_length Length cap in characters.
+	 * @return string Normalised value, or '' when invalid.
+	 */
+	private static function normalize_header_value( $value, $max_length ) {
+		// Printable ASCII only: no controls, no DEL, no
+		// non-ASCII. Whitespace (space, tab, CR, LF) is
+		// collapsed below, so it is allowed here.
+		if ( 1 === preg_match( '/[^\x09\x0A\x0D\x20-\x7E]/', $value ) ) {
+			return '';
+		}
+
+		$collapsed = preg_replace( '/\s+/', ' ', $value );
+		$value     = trim( null !== $collapsed ? $collapsed : '' );
+
+		if ( strlen( $value ) > $max_length ) {
+			return '';
+		}
+
+		return $value;
+	}
+
+	/**
 	 * Headers this plugin wants to send, from current settings.
 	 *
+	 * Permissions-Policy and Cross-Origin-Opener-Policy are
+	 * part of the security-headers master toggle. CSP is
+	 * independent of it (as the old report-only toggle was).
+	 *
+	 * CSP enforce applies to the front end only by default:
+	 * wp-admin and the login page receive the same policy as
+	 * report-only (visible in the console, blocks nothing),
+	 * because an enforcing policy that breaks wp-admin can
+	 * lock the owner out of the settings needed to fix it.
+	 * The hardening_csp_enforce_admin toggle opts admin and
+	 * login into enforcement too; ABSS_DISABLE_CSP in
+	 * wp-config.php is the recovery bypass either way.
+	 *
 	 * @param array<string,mixed> $settings Current settings.
+	 * @param string              $context  'frontend', 'admin' or 'login'.
 	 * @return array<string,string> Header name => value.
 	 */
-	public static function headers_to_send( array $settings ) {
+	public static function headers_to_send( array $settings, $context = 'frontend' ) {
 		$headers = array();
 
 		if ( ! empty( $settings['hardening_security_headers'] ) ) {
 			$headers['X-Content-Type-Options'] = 'nosniff';
 			$headers['Referrer-Policy']        = 'strict-origin-when-cross-origin';
 
-			if ( 'sameorigin' === $settings['hardening_frame_options'] ) {
+			if ( isset( $settings['hardening_frame_options'] ) && 'sameorigin' === $settings['hardening_frame_options'] ) {
 				$headers['X-Frame-Options'] = 'SAMEORIGIN';
-			} elseif ( 'deny' === $settings['hardening_frame_options'] ) {
+			} elseif ( isset( $settings['hardening_frame_options'] ) && 'deny' === $settings['hardening_frame_options'] ) {
 				$headers['X-Frame-Options'] = 'DENY';
+			}
+
+			$permissions_policy = isset( $settings['hardening_permissions_policy'] )
+				? (string) $settings['hardening_permissions_policy']
+				: 'conservative';
+			if ( 'conservative' === $permissions_policy ) {
+				$headers['Permissions-Policy'] = self::PERMISSIONS_POLICY_CONSERVATIVE;
+			} elseif ( 'custom' === $permissions_policy ) {
+				// Re-validate at send time: stored values
+				// could have been tampered with in the DB.
+				$custom = isset( $settings['hardening_permissions_policy_custom'] )
+					? self::sanitize_permissions_policy( (string) $settings['hardening_permissions_policy_custom'] )
+					: '';
+				if ( '' !== $custom ) {
+					$headers['Permissions-Policy'] = $custom;
+				}
+			}
+
+			$coop = isset( $settings['hardening_coop'] ) ? (string) $settings['hardening_coop'] : 'off';
+			if ( in_array( $coop, array( 'same-origin', 'same-origin-allow-popups', 'unsafe-none' ), true ) ) {
+				$headers['Cross-Origin-Opener-Policy'] = $coop;
 			}
 		}
 
-		if ( ! empty( $settings['hardening_csp_report_only'] ) ) {
+		$csp_mode = isset( $settings['hardening_csp_mode'] )
+			? (string) $settings['hardening_csp_mode']
+			: ( ! empty( $settings['hardening_csp_report_only'] ) ? 'report-only' : 'off' );
+
+		if ( ! self::csp_is_bypassed() && in_array( $csp_mode, array( 'report-only', 'enforce' ), true ) ) {
+			$policy = isset( $settings['hardening_csp_policy'] )
+				? self::sanitize_csp_policy( (string) $settings['hardening_csp_policy'] )
+				: '';
+			if ( '' === $policy ) {
+				$policy = self::STARTER_CSP_POLICY;
+			}
+
+			$enforce_here = 'enforce' === $csp_mode
+				&& ( 'frontend' === $context || ! empty( $settings['hardening_csp_enforce_admin'] ) );
+
 			/*
-			 * Starter report-only policy. It blocks nothing and has
-			 * no report endpoint in v1, so violations appear only in
-			 * the browser console — use them to learn what an
-			 * enforcing policy would break before ever enforcing.
+			 * Report-only blocks nothing and has no report
+			 * endpoint, so violations appear only in the
+			 * browser console — use them to learn what an
+			 * enforcing policy would break before enforcing.
 			 */
-			$headers['Content-Security-Policy-Report-Only'] =
-				"default-src 'self'; img-src 'self' data: https:; " .
-				"style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; " .
-				"font-src 'self' data:; connect-src 'self'; frame-ancestors 'self'; " .
-				"base-uri 'self'; form-action 'self'";
+			$headers[ $enforce_here ? 'Content-Security-Policy' : 'Content-Security-Policy-Report-Only' ] = $policy;
 		}
 
 		return $headers;
@@ -463,7 +657,7 @@ class Hardening {
 		}
 
 		$headers = self::filter_new_headers(
-			self::headers_to_send( Settings::all() ),
+			self::headers_to_send( Settings::all(), self::request_context() ),
 			headers_list()
 		);
 
@@ -472,6 +666,24 @@ class Hardening {
 		}
 
 		$this->headers_sent = true;
+	}
+
+	/**
+	 * Which surface this request belongs to, for CSP
+	 * enforce scoping. wp-login.php is not an admin screen
+	 * (is_admin() is false there), so it is detected by
+	 * page name; admin-ajax counts as admin.
+	 *
+	 * @return string 'frontend', 'admin' or 'login'.
+	 */
+	public static function request_context() {
+		if ( is_admin() ) {
+			return 'admin';
+		}
+
+		global $pagenow;
+
+		return 'wp-login.php' === $pagenow ? 'login' : 'frontend';
 	}
 
 	/**

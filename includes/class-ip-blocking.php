@@ -19,11 +19,12 @@
  * open: the login proceeds exactly as if this module were off.
  *
  * Country detection order:
- * 1. The CF-IPCountry header, when present and a valid code.
- *    Only trustworthy when the site is actually behind
- *    Cloudflare; on a directly reachable origin a visitor can
- *    spoof this header to evade country blocking (they cannot
- *    use it to block anyone else, and IP rules are unaffected).
+ * 1. The CF-IPCountry header, when present, a valid code, AND
+ *    the direct connection (REMOTE_ADDR) is inside Cloudflare's
+ *    published ranges (see ClientIp). A spoofed header sent
+ *    straight to the origin is ignored, so it can no longer be
+ *    used to evade country blocking; a site genuinely behind
+ *    Cloudflare keeps working with no extra configuration.
  * 2. An HTTPS lookup to ipapi.co (https://ipapi.co/{ip}/country/,
  *    plain-text ISO 3166-1 alpha-2 code). Only the visitor IP is
  *    sent, only when country blocking is enabled, no Cloudflare
@@ -280,16 +281,29 @@ class IpBlocking {
 	}
 
 	/**
-	 * Country from the CF-IPCountry header, when present/valid.
+	 * Country from the CF-IPCountry header, when present/valid
+	 * and the connection really comes from Cloudflare.
 	 *
 	 * Cloudflare sends a two-letter code, XX for unknown and T1
-	 * for Tor; only real codes are accepted. Trustworthy only
-	 * behind Cloudflare — see the file header.
+	 * for Tor; only real codes are accepted. The header is
+	 * honoured only when REMOTE_ADDR is in Cloudflare's
+	 * published ranges — otherwise any visitor could spoof it.
 	 *
 	 * @return string|null Country code, or null.
 	 */
 	public static function cloudflare_country() {
 		if ( ! isset( $_SERVER['HTTP_CF_IPCOUNTRY'] ) ) {
+			return null;
+		}
+
+		$remote = ClientIp::remote_addr(
+			isset( $_SERVER['REMOTE_ADDR'] )
+				// phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Validated as an IP address inside remote_addr().
+				? array( 'REMOTE_ADDR' => wp_unslash( $_SERVER['REMOTE_ADDR'] ) )
+				: array()
+		);
+
+		if ( '' === $remote || ! ClientIp::is_cloudflare_ip( $remote ) ) {
 			return null;
 		}
 

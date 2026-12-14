@@ -205,7 +205,16 @@ class TwoFactorProfile {
 			$this->redirect_profile( 'error' );
 		}
 
-		$this->render_recovery_codes( $two_factor->issue_recovery_codes( $user_id ) );
+		$codes = $two_factor->issue_recovery_codes( $user_id );
+
+		if ( false === $codes ) {
+			// Secure randomness unavailable: old codes are
+			// untouched; tell the user honestly via the error
+			// redirect instead of showing weak codes.
+			$this->redirect_profile( 'error' );
+		}
+
+		$this->render_recovery_codes( $codes );
 	}
 
 	/**

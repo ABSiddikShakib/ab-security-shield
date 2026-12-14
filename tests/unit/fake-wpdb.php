@@ -11,6 +11,7 @@
 class ABSS_Fake_WPDB {
 
 	public $prefix = 'wp_';
+	public $usermeta = 'wp_usermeta';
 	public $queries = array();
 	public $tables = array();
 	private $next_id = 1;
@@ -20,6 +21,7 @@ class ABSS_Fake_WPDB {
 	}
 
 	public $info_schema_rows = null;
+	public $info_schema_pk_rows = null;
 	private $suppress = false;
 
 	public function esc_like( $text ) {
@@ -110,8 +112,42 @@ class ABSS_Fake_WPDB {
 	public function get_results( $query ) {
 		$this->queries[] = $query;
 
+		if ( false !== strpos( $query, 'information_schema.STATISTICS' ) ) {
+			return $this->info_schema_pk_rows;
+		}
+
 		if ( false !== strpos( $query, 'information_schema' ) ) {
 			return $this->info_schema_rows;
+		}
+
+		// Administrators: users joined to capabilities usermeta.
+		if ( preg_match( "/meta_key = '([^']*capabilities)' AND m\.meta_value LIKE '([^']*)'/", $query, $m ) ) {
+			$admin_ids = array();
+			foreach ( $this->rows( $this->prefix . 'usermeta' ) as $meta ) {
+				if ( isset( $meta->meta_key, $meta->meta_value )
+					&& $meta->meta_key === $m[1]
+					&& $this->like_match( $m[2], $meta->meta_value ) ) {
+					$admin_ids[] = (int) $meta->user_id;
+				}
+			}
+			$admins = array_values(
+				array_filter(
+					$this->rows( $this->prefix . 'users' ),
+					static function ( $user ) use ( $admin_ids ) {
+						return isset( $user->ID ) && in_array( (int) $user->ID, $admin_ids, true );
+					}
+				)
+			);
+			usort(
+				$admins,
+				static function ( $a, $b ) {
+					return strcmp( (string) $a->user_login, (string) $b->user_login );
+				}
+			);
+			if ( preg_match( '/LIMIT (\d+)/', $query, $limit ) ) {
+				$admins = array_slice( $admins, 0, (int) $limit[1] );
+			}
+			return $admins;
 		}
 
 		$table = $this->table_from_query( $query );
@@ -138,6 +174,40 @@ class ABSS_Fake_WPDB {
 				);
 			}
 			return $grouped;
+		}
+
+		// Correlation fetch: event_type IN (...) within a time window.
+		if ( false === strpos( $query, 'GROUP BY' )
+			&& preg_match( "/event_type IN \(([^)]*)\) AND created_at >= '([^']*)' AND created_at <= '([^']*)'/", $query, $m ) ) {
+			preg_match_all( "/'([^']*)'/", $m[1], $type_matches );
+			$wanted = $type_matches[1];
+			$rows   = array_values(
+				array_filter(
+					$rows,
+					static function ( $row ) use ( $wanted, $m ) {
+						return isset( $row->event_type, $row->created_at )
+							&& in_array( $row->event_type, $wanted, true )
+							&& $row->created_at >= $m[2]
+							&& $row->created_at <= $m[3];
+					}
+				)
+			);
+			usort(
+				$rows,
+				static function ( $a, $b ) {
+					$by_time = strcmp( $b->created_at, $a->created_at );
+					return 0 !== $by_time ? $by_time : $b->id - $a->id;
+				}
+			);
+			if ( preg_match( '/LIMIT (\d+)/', $query, $limit ) ) {
+				$rows = array_slice( $rows, 0, (int) $limit[1] );
+			}
+			return $rows;
+		}
+
+		$core = $this->core_filter( $query, $table );
+		if ( null !== $core ) {
+			$rows = $core;
 		}
 
 		if ( false !== strpos( $query, 'LENGTH(option_value) AS size_bytes' ) ) {
@@ -203,6 +273,24 @@ class ABSS_Fake_WPDB {
 
 	public function get_var( $query ) {
 		$this->queries[] = $query;
+
+		// Duplicate user emails subquery.
+		if ( false !== strpos( $query, 'dup_emails' ) ) {
+			$seen = array();
+			$dup  = array();
+			foreach ( $this->rows( $this->prefix . 'users' ) as $user ) {
+				if ( ! isset( $user->user_email ) || '' === $user->user_email ) {
+					continue;
+				}
+				$email = strtolower( (string) $user->user_email );
+				if ( isset( $seen[ $email ] ) ) {
+					$dup[ $email ] = true;
+				}
+				$seen[ $email ] = true;
+			}
+			return (string) count( $dup );
+		}
+
 		$table = $this->table_from_query( $query );
 		$rows  = $this->rows( $table );
 
@@ -261,18 +349,46 @@ class ABSS_Fake_WPDB {
 		// Atomic login-attempt increment (single UPDATE with CASE).
 		// Simulates MySQL left-to-right assignment semantics:
 		// locked_until is assigned FIRST from pre-update attempts,
-		// then attempts. If production code reverts the order,
-		// this pattern stops matching and counting breaks loudly.
-		if ( preg_match( "/UPDATE `([a-z0-9_]+)` SET locked_until = CASE WHEN \(CASE WHEN last_attempt_at < '([^']*)' THEN 1 ELSE attempts \+ 1 END\) >= (\d+) THEN '([^']*)' ELSE NULL END, attempts = CASE WHEN last_attempt_at < '[^']*' THEN 1 ELSE attempts \+ 1 END, last_attempt_at = '([^']*)' WHERE ip_address = '([^']*)' AND username = '([^']*)' AND \(locked_until IS NULL OR locked_until <= '([^']*)'\)/", $query, $m ) ) {
+		// then attempts, then created_at (window start). If
+		// production code reverts the order, this pattern stops
+		// matching and counting breaks loudly.
+		if ( preg_match( "/UPDATE `([a-z0-9_]+)` SET locked_until = CASE WHEN \(CASE WHEN created_at < '([^']*)' THEN 1 ELSE attempts \+ 1 END\) >= (\d+) THEN '([^']*)' ELSE NULL END, attempts = CASE WHEN created_at < '[^']*' THEN 1 ELSE attempts \+ 1 END, created_at = CASE WHEN created_at < '[^']*' THEN '([^']*)' ELSE created_at END, last_attempt_at = '([^']*)' WHERE ip_address = '([^']*)' AND username = '([^']*)' AND \(locked_until IS NULL OR locked_until <= '([^']*)'\)/", $query, $m ) ) {
 			foreach ( $this->rows( $m[1] ) as $row ) {
-				if ( $row->ip_address === $m[6] && $row->username === $m[7]
-					&& ( empty( $row->locked_until ) || $row->locked_until <= $m[8] ) ) {
-					$new_attempts         = $row->last_attempt_at < $m[2] ? 1 : (int) $row->attempts + 1;
+				if ( $row->ip_address === $m[7] && $row->username === $m[8]
+					&& ( empty( $row->locked_until ) || $row->locked_until <= $m[9] ) ) {
+					$expired              = $row->created_at < $m[2];
+					$new_attempts         = $expired ? 1 : (int) $row->attempts + 1;
 					$row->locked_until    = $new_attempts >= (int) $m[3] ? $m[4] : null;
 					$row->attempts        = $new_attempts;
-					$row->last_attempt_at = $m[5];
+					if ( $expired ) {
+						$row->created_at = $m[5];
+					}
+					$row->last_attempt_at = $m[6];
 					return 1;
 				}
+			}
+			return 0;
+		}
+
+		// Atomic TOTP last-step claim on usermeta: UPDATE ... WHERE
+		// (meta_value + 0) < step. Backed by the same store as the
+		// get/update_user_meta stubs so tests see one truth.
+		if ( preg_match( "/UPDATE `wp_usermeta` SET meta_value = '(\d+)' WHERE user_id = (\d+) AND meta_key = '([^']*)' AND \(meta_value \+ 0\) < (\d+)/", $query, $m ) ) {
+			$user_id = (int) $m[2];
+			if ( isset( $GLOBALS['abss_test_user_meta'][ $user_id ][ $m[3] ] )
+				&& (int) $GLOBALS['abss_test_user_meta'][ $user_id ][ $m[3] ] < (int) $m[4] ) {
+				$GLOBALS['abss_test_user_meta'][ $user_id ][ $m[3] ] = (int) $m[1];
+				return 1;
+			}
+			return 0;
+		}
+
+		// TOTP last-step first claim: INSERT ... SELECT WHERE NOT EXISTS.
+		if ( preg_match( "/INSERT INTO `wp_usermeta` \(user_id, meta_key, meta_value\) SELECT (\d+), '([^']*)', '(\d+)' WHERE NOT EXISTS/", $query, $m ) ) {
+			$user_id = (int) $m[1];
+			if ( ! isset( $GLOBALS['abss_test_user_meta'][ $user_id ][ $m[2] ] ) ) {
+				$GLOBALS['abss_test_user_meta'][ $user_id ][ $m[2] ] = (int) $m[3];
+				return 1;
 			}
 			return 0;
 		}
@@ -494,6 +610,20 @@ class ABSS_Fake_WPDB {
 						return 'auto-draft' === $row->post_status
 							&& ( empty( $types ) || in_array( $row->post_type, $types, true ) )
 							&& $row->post_date_gmt < $m[2];
+					}
+				)
+			);
+		}
+
+		// Serialized-object option candidates.
+		if ( preg_match( "/option_value LIKE '([^']*)' AND option_name NOT LIKE '([^']*)' AND option_name NOT LIKE '([^']*)'/", $query, $m ) ) {
+			return array_values(
+				array_filter(
+					$rows,
+					function ( $row ) use ( $m ) {
+						return $this->like_match( $m[1], $row->option_value )
+							&& ! $this->like_match( $m[2], $row->option_name )
+							&& ! $this->like_match( $m[3], $row->option_name );
 					}
 				)
 			);

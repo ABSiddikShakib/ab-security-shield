@@ -449,6 +449,26 @@ class WeeklyReport {
 					(int) $state['counts']['unverifiable']
 				);
 			}
+
+			if ( isset( $state['baseline'] ) && is_array( $state['baseline'] ) ) {
+				$baseline_changed = (int) $state['baseline']['counts']['changed'] + (int) $state['baseline']['counts']['new'] + (int) $state['baseline']['counts']['missing'];
+				if ( $baseline_changed > 0 ) {
+					$lines[] = sprintf(
+						/* translators: 1: changed count, 2: new count, 3: missing count. */
+						__( 'Baseline comparison: %1$d changed, %2$d new and %3$d missing plugin/theme files since your baseline snapshot (updates also change files; a baseline is change detection, not proof of cleanliness).', 'ab-security-shield' ),
+						(int) $state['baseline']['counts']['changed'],
+						(int) $state['baseline']['counts']['new'],
+						(int) $state['baseline']['counts']['missing']
+					);
+					$actions[] = sprintf(
+						/* translators: %s: admin page URL. */
+						__( 'Review plugin/theme files changed since your integrity baseline: %s', 'ab-security-shield' ),
+						$this->admin_page_url( 'ab-security-shield-file-integrity' )
+					);
+				} else {
+					$lines[] = __( 'Baseline comparison: no plugin/theme files changed since your baseline snapshot.', 'ab-security-shield' );
+				}
+			}
 		} elseif ( 'error' === $state['status'] ) {
 			$lines[]   = __( 'The last scan could not verify core files (official checksums could not be downloaded). That is not a clean result.', 'ab-security-shield' );
 			$actions[] = sprintf(
@@ -491,6 +511,13 @@ class WeeklyReport {
 				(int) $counts['medium'],
 				(int) $counts['unverifiable']
 			);
+			if ( ! empty( $counts['partial_files'] ) ) {
+				$lines[] = sprintf(
+					/* translators: %d: partially scanned file count. */
+					__( '%d file(s) were only partially scanned (over 1 MB or NUL bytes; first and last 256 KB checked).', 'ab-security-shield' ),
+					(int) $counts['partial_files']
+				);
+			}
 			if ( (int) $counts['critical'] + (int) $counts['high'] > 0 ) {
 				$actions[] = sprintf(
 					/* translators: %s: admin page URL. */

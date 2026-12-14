@@ -135,7 +135,9 @@ $GLOBALS['abss_test_filter_values']['abss_country_for_ip'] = '';
 check( 'unknown country fails open', $blocking->check_authentication( $fake_user, 'admin', 'pw' ) === $fake_user );
 unset( $GLOBALS['abss_test_filter_values']['abss_country_for_ip'] );
 
-// Cloudflare header detection.
+// Cloudflare header detection: only honoured from a real
+// Cloudflare connection address (104.16.0.0/13 range).
+$_SERVER['REMOTE_ADDR']      = '104.16.0.5';
 $_SERVER['HTTP_CF_IPCOUNTRY'] = 'ru';
 check( 'CF header country detected', 'RU' === IpBlocking::cloudflare_country() );
 $result = $blocking->check_authentication( $fake_user, 'admin', 'pw' );
@@ -145,6 +147,12 @@ check( 'CF XX treated as unknown', null === IpBlocking::cloudflare_country() );
 $_SERVER['HTTP_CF_IPCOUNTRY'] = 'T1';
 check( 'CF T1 treated as unknown', null === IpBlocking::cloudflare_country() );
 unset( $_SERVER['HTTP_CF_IPCOUNTRY'] );
+// Spoofed CF header direct to origin is ignored.
+$_SERVER['REMOTE_ADDR']      = '198.51.100.55';
+$_SERVER['HTTP_CF_IPCOUNTRY'] = 'RU';
+check( 'spoofed CF country header from non-Cloudflare IP ignored', null === IpBlocking::cloudflare_country() );
+unset( $_SERVER['HTTP_CF_IPCOUNTRY'] );
+$_SERVER['REMOTE_ADDR'] = '203.0.113.10';
 
 // ipapi.co lookup: private IP never sent externally.
 $GLOBALS['abss_test_remote_calls'] = array();
@@ -229,7 +237,7 @@ Settings::update(
 		'blocked_countries'     => array( 'RU' ),
 	)
 );
-$_SERVER['REMOTE_ADDR']           = '198.51.100.100';
+$_SERVER['REMOTE_ADDR']           = '104.16.0.9';
 $_SERVER['HTTP_CF_IPCOUNTRY']     = 'RU';
 $GLOBALS['abss_test_remote_calls'] = array();
 $result = $blocking->check_authentication( $wrong, 'admin', 'wrong' );

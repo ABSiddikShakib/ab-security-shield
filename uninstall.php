@@ -16,6 +16,8 @@ delete_option( 'abss_version' );
 delete_option( 'abss_db_version' );
 delete_option( 'abss_file_integrity_state' );
 delete_option( 'abss_malware_scan_state' );
+delete_option( 'abss_malware_scan_lock' );
+delete_option( 'abss_integrity_baseline' );
 delete_option( 'abss_vulnerability_state' );
 delete_option( 'abss_alerts_state' );
 delete_option( 'abss_database_check' );

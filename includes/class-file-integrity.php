@@ -86,16 +86,73 @@ class FileIntegrity {
 	private $base_path;
 
 	/**
+	 * Integrity baseline (plugin/theme change detection).
+	 * Injectable for tests.
+	 *
+	 * @var IntegrityBaseline|null
+	 */
+	private $baseline;
+
+	/**
 	 * Constructor.
 	 *
-	 * @param callable|null $clock            Optional clock for tests.
-	 * @param callable|null $checksum_fetcher Optional fetcher for tests.
-	 * @param string|null   $base_path        Optional install path for tests.
+	 * @param callable|null          $clock            Optional clock for tests.
+	 * @param callable|null          $checksum_fetcher Optional fetcher for tests.
+	 * @param string|null            $base_path        Optional install path for tests.
+	 * @param IntegrityBaseline|null $baseline         Optional baseline for tests.
 	 */
-	public function __construct( $clock = null, $checksum_fetcher = null, $base_path = null ) {
+	public function __construct( $clock = null, $checksum_fetcher = null, $base_path = null, $baseline = null ) {
 		$this->clock            = $clock;
 		$this->checksum_fetcher = $checksum_fetcher;
 		$this->base_path        = null !== $base_path ? rtrim( $base_path, '/' ) . '/' : ABSPATH;
+		$this->baseline         = $baseline;
+	}
+
+	/**
+	 * The integrity baseline instance.
+	 *
+	 * @return IntegrityBaseline
+	 */
+	public function baseline() {
+		if ( null === $this->baseline ) {
+			$this->baseline = new IntegrityBaseline( $this->clock );
+		}
+		return $this->baseline;
+	}
+
+	/**
+	 * Run a baseline comparison now and store it in state.
+	 *
+	 * @return array<string,mixed>|null Null when no baseline.
+	 */
+	public function record_baseline_compare() {
+		$result = $this->baseline()->compare();
+		if ( null === $result ) {
+			return null;
+		}
+		$state             = $this->get_state();
+		$state['baseline'] = $result;
+		$this->save_state( $state );
+		return $result;
+	}
+
+	/**
+	 * Include a baseline comparison in a finishing scan when
+	 * a baseline exists. Baseline = change detection since
+	 * the snapshot, never proof of cleanliness.
+	 *
+	 * @param array<string,mixed> $state Scan state (by reference).
+	 * @return void
+	 */
+	private function attach_baseline_compare( array &$state ) {
+		try {
+			$result = $this->baseline()->compare();
+		} catch ( Throwable $e ) {
+			$result = null;
+		}
+		if ( null !== $result ) {
+			$state['baseline'] = $result;
+		}
 	}
 
 	/**
@@ -151,6 +208,7 @@ class FileIntegrity {
 			$state['status']       = 'error';
 			$state['last_attempt'] = $this->now();
 			$state['error']        = __( 'Could not download official checksums from WordPress.org. Nothing was verified in this run; the previous result below still stands.', 'ab-security-shield' );
+			$this->attach_baseline_compare( $state );
 			$this->save_state( $state );
 			$this->log_event(
 				'file_integrity_error',
@@ -187,6 +245,7 @@ class FileIntegrity {
 					'unverifiable' => array(),
 				),
 				'error'        => '',
+				'baseline'     => isset( $state['baseline'] ) ? $state['baseline'] : null,
 			);
 		}
 
@@ -234,6 +293,7 @@ class FileIntegrity {
 		$state['status']                 = 'complete';
 		$state['finished_at']            = $this->now();
 		$state['error']                  = '';
+		$this->attach_baseline_compare( $state );
 		$this->save_state( $state );
 
 		$issues = $state['counts']['modified'] + $state['counts']['missing'] + $state['counts']['unexpected'];
@@ -292,6 +352,7 @@ class FileIntegrity {
 				'unverifiable' => array(),
 			),
 			'error'        => '',
+			'baseline'     => null,
 		);
 
 		$stored = get_option( self::STATE_OPTION, array() );

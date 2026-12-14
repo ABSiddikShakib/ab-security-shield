@@ -33,6 +33,7 @@ foreach ( $GLOBALS['abss_test_hooks']['plugins_loaded'] as $callback ) {
 use ABSecurityShield\Settings;
 use ABSecurityShield\DatabaseCheck;
 use ABSecurityShield\Admin\DatabasePage;
+use ABSecurityShield\SettingsTransfer;
 
 Settings::ensure_defaults();
 
@@ -276,6 +277,151 @@ check(
 	1500 === $checks['db_size']['count']
 );
 $wpdb->info_schema_rows = null;
+
+// --- Batch C: stronger checks (prefix is site_ here) ------------------------
+// Duplicate emails (case-insensitive), administrators, serialized objects.
+$wpdb->tables['site_users'][] = (object) array( 'ID' => 2, 'user_login' => 'boss', 'user_email' => 'dup@example.com' );
+$wpdb->tables['site_users'][] = (object) array( 'ID' => 3, 'user_login' => 'second', 'user_email' => 'DUP@example.com' );
+$wpdb->tables['site_users'][] = (object) array( 'ID' => 4, 'user_login' => 'helper', 'user_email' => 'helper@example.com' );
+$wpdb->tables['site_usermeta'][] = (object) array( 'umeta_id' => 10, 'user_id' => 2, 'meta_key' => 'site_capabilities', 'meta_value' => 'a:1:{s:13:"administrator";b:1;}' );
+$wpdb->tables['site_usermeta'][] = (object) array( 'umeta_id' => 11, 'user_id' => 4, 'meta_key' => 'site_capabilities', 'meta_value' => 'a:1:{s:6:"editor";b:1;}' );
+$wpdb->tables['site_options'][] = (object) array( 'option_name' => 'mystery_object_option', 'option_value' => 'O:8:"stdClass":1:{s:3:"foo";s:6:"SECRET";}', 'autoload' => 'no' );
+$wpdb->tables['site_options'][] = (object) array( 'option_name' => '_transient_cached_object', 'option_value' => 'O:8:"stdClass":0:{}', 'autoload' => 'no' );
+$wpdb->tables['site_options'][] = (object) array( 'option_name' => 'plain_text_option', 'option_value' => 'Ratio O: not an object', 'autoload' => 'no' );
+
+update_option(
+	'cron',
+	array(
+		$now + 3600 => array(
+			'wp_update_plugins'  => array( 'k1' => array( 'schedule' => 'twicedaily', 'args' => array() ) ),
+			'abss_malware_scan'  => array( 'k2' => array( 'schedule' => 'weekly', 'args' => array() ) ),
+			'mystery_hook_xyz'   => array( 'k3' => array( 'schedule' => 'daily', 'args' => array() ) ),
+		),
+		'version'   => 2,
+	)
+);
+add_action( 'registered_plugin_hook', static function () {} );
+$cron_option = get_option( 'cron' );
+$cron_option[ $now + 7200 ] = array( 'registered_plugin_hook' => array( 'k4' => array( 'schedule' => 'daily', 'args' => array() ) ) );
+update_option( 'cron', $cron_option );
+
+$wpdb->info_schema_pk_rows = array(
+	(object) array( 'name' => 'site_posts', 'pk' => 'PRIMARY' ),
+	(object) array( 'name' => 'site_options', 'pk' => null ),
+	(object) array( 'name' => 'site_2_posts', 'pk' => null ),
+	(object) array( 'name' => 'site_wc_orders', 'pk' => 'PRIMARY' ),
+);
+
+$checks = $db->run_checks();
+check( 'duplicate user emails counted case-insensitively', 1 === $checks['duplicate_user_emails']['count'] && 'warning' === $checks['duplicate_user_emails']['status'] );
+check( 'duplicate emails never listed', false === strpos( $checks['duplicate_user_emails']['explanation'], 'dup@example.com' ) );
+check( 'administrators counted with usernames', 1 === $checks['administrators']['count'] && false !== strpos( $checks['administrators']['explanation'], 'boss' ) );
+check( 'non-admin not listed as administrator', false === strpos( $checks['administrators']['explanation'], 'helper' ) );
+check( 'serialized object options counted, transients excluded', 1 === $checks['serialized_objects']['count'] );
+check( 'serialized option named, value never shown', false !== strpos( $checks['serialized_objects']['explanation'], 'mystery_object_option' ) && false === strpos( $checks['serialized_objects']['explanation'], 'SECRET' ) );
+check( 'unknown cron hooks counted', 1 === $checks['unknown_cron_hooks']['count'] && false !== strpos( $checks['unknown_cron_hooks']['explanation'], 'mystery_hook_xyz' ) );
+check( 'known/registered cron hooks not flagged', false === strpos( $checks['unknown_cron_hooks']['explanation'], 'wp_update_plugins' ) && false === strpos( $checks['unknown_cron_hooks']['explanation'], 'registered_plugin_hook' ) );
+check( 'tables without PK counted, siblings excluded', 1 === $checks['tables_without_pk']['count'] && false !== strpos( $checks['tables_without_pk']['explanation'], 'site_options' ) && false === strpos( $checks['tables_without_pk']['explanation'], 'site_2_posts' ) );
+
+$wpdb->info_schema_pk_rows = null;
+$checks = $db->run_checks();
+check( 'tables without PK honest when undetermined', null === $checks['tables_without_pk']['count'] && 'Could not determine' === $checks['tables_without_pk']['display'] );
+
+check( 'serialized object detector hit', DatabaseCheck::contains_serialized_object( 'a:1:{s:1:"x";O:8:"stdClass":0:{}}' ) );
+check( 'serialized object detector miss on plain text', ! DatabaseCheck::contains_serialized_object( 'Ratio O: not an object' ) );
+check( 'unknown cron helper dedupes and sorts', array( 'a_hook', 'z_hook' ) === DatabaseCheck::unknown_cron_hooks( array( 'z_hook', 'known', 'a_hook', 'z_hook' ), array( 'known' ) ) );
+
+// --- Batch C: settings export/import ----------------------------------------
+Settings::update(
+	array(
+		'login_max_attempts'    => 9,
+		'vulnerability_api_key' => 'EXPORT-MUST-NOT-CONTAIN-THIS',
+	)
+);
+$transfer = new SettingsTransfer(
+	static function () use ( $now ) {
+		return $now;
+	}
+);
+$export_json = $transfer->export_json();
+$export      = json_decode( $export_json, true );
+check( 'export format identified', SettingsTransfer::FORMAT === $export['format'] );
+check( 'export contains settings', 9 === $export['settings']['login_max_attempts'] );
+check( 'export never contains api key value', false === strpos( $export_json, 'EXPORT-MUST-NOT-CONTAIN-THIS' ) );
+check( 'export omits api key setting entirely', ! array_key_exists( 'vulnerability_api_key', $export['settings'] ) );
+check( 'export includes scan state summary', isset( $export['scan_state']['file_integrity'], $export['scan_state']['malware_scan'] ) && array_key_exists( 'baseline', $export['scan_state'] ) );
+
+// Round-trip: change a setting, import restores it, API key preserved.
+Settings::update( array( 'login_max_attempts' => 5 ) );
+$validated = $transfer->validate_import( $export_json );
+check( 'import validates', $validated['ok'] );
+check( 'import preview lists the change', isset( $validated['changes']['login_max_attempts'] ) && 9 === $validated['changes']['login_max_attempts']['to'] );
+$applied = $transfer->apply_import( $export_json );
+check( 'import applies', $applied['ok'] && 9 === Settings::get( 'login_max_attempts' ) );
+check( 'import preserves current api key', 'EXPORT-MUST-NOT-CONTAIN-THIS' === Settings::get( 'vulnerability_api_key' ) );
+$log_rows      = isset( $wpdb->tables['site_abss_activity_log'] ) ? $wpdb->tables['site_abss_activity_log'] : array();
+$import_events = array_filter(
+	$log_rows,
+	static function ( $row ) {
+		return 'settings_imported' === $row->event_type;
+	}
+);
+check( 'import logged to activity log', count( $import_events ) >= 1 );
+
+// Strict rejection cases: nothing applied.
+$bad = $export;
+$bad['settings']['evil_key'] = true;
+check( 'import rejects unknown keys', ! $transfer->validate_import( json_encode( $bad ) )['ok'] );
+$bad = $export;
+$bad['settings']['vulnerability_api_key'] = 'smuggled';
+check( 'import rejects api key', ! $transfer->validate_import( json_encode( $bad ) )['ok'] );
+$bad = $export;
+$bad['settings']['login_max_attempts'] = 'nine';
+check( 'import rejects wrong type', ! $transfer->validate_import( json_encode( $bad ) )['ok'] );
+$bad = $export;
+$bad['settings']['hardening_csp_mode'] = 'enforce-everything';
+check( 'import rejects invalid enum', ! $transfer->validate_import( json_encode( $bad ) )['ok'] );
+check( 'import rejects non-JSON', ! $transfer->validate_import( 'not json' )['ok'] );
+check( 'import rejects wrong format', ! $transfer->validate_import( '{"format":"other","format_version":1,"settings":{}}' )['ok'] );
+check( 'import rejects oversized payload', ! $transfer->validate_import( str_repeat( 'x', SettingsTransfer::MAX_IMPORT_BYTES + 1 ) )['ok'] );
+check( 'rejected imports changed nothing', 9 === Settings::get( 'login_max_attempts' ) );
+
+// Import preview screen + handler guardrails.
+Settings::update( array( 'login_max_attempts' => 6 ) );
+ob_start();
+$page->render_import_preview( $export_json, $transfer->validate_import( $export_json ) );
+$preview_html = ob_get_clean();
+check( 'import preview shows change and confirm', false !== strpos( $preview_html, 'login_max_attempts' ) && false !== strpos( $preview_html, 'Confirm import' ) );
+check( 'import preview never shows api key', false === strpos( $preview_html, 'EXPORT-MUST-NOT-CONTAIN-THIS' ) );
+
+$_POST = array(
+	'abss_import_json' => $export_json,
+	'abss_import_step' => 'preview',
+);
+ob_start();
+$page->handle_import();
+$handler_html = ob_get_clean();
+check( 'import handler preview step renders, applies nothing', false !== strpos( $handler_html, 'Confirm import' ) && 6 === Settings::get( 'login_max_attempts' ) );
+check( 'import nonce verified in handler', 'abss_import_settings' === $GLOBALS['abss_test_nonce_verified'] );
+$_POST = array();
+
+$GLOBALS['abss_test_can'] = false;
+$threw = false;
+try {
+	$page->handle_export();
+} catch ( ABSS_Test_WP_Die $e ) {
+	$threw = true;
+}
+check( 'export handler requires capability', $threw );
+$threw = false;
+try {
+	$page->handle_import();
+} catch ( ABSS_Test_WP_Die $e ) {
+	$threw = true;
+}
+check( 'import handler requires capability', $threw );
+$GLOBALS['abss_test_can'] = true;
+Settings::update( array( 'vulnerability_api_key' => '' ) );
 
 echo $failures ? "\n{$failures} failure(s)\n" : "\nAll database check tests passed.\n";
 exit( $failures ? 1 : 0 );

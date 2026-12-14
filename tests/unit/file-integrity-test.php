@@ -38,6 +38,7 @@ foreach ( $GLOBALS['abss_test_hooks']['plugins_loaded'] as $callback ) {
 use ABSecurityShield\Settings;
 use ABSecurityShield\FileIntegrity;
 use ABSecurityShield\Admin\FileIntegrityPage;
+use ABSecurityShield\IntegrityBaseline;
 
 Settings::ensure_defaults();
 
@@ -235,6 +236,94 @@ try {
 }
 check( 'page denies non-admins', $denied );
 $GLOBALS['abss_test_can'] = true;
+
+
+// --- Batch B: plugin/theme integrity baseline ---
+$bl_base = sys_get_temp_dir() . '/abss-baseline-' . getmypid() . '/';
+foreach ( array( 'wp-content/plugins/my-plugin/lib', 'wp-content/themes/my-theme' ) as $dir ) {
+	mkdir( $bl_base . $dir, 0777, true );
+}
+file_put_contents( $bl_base . 'wp-content/plugins/my-plugin/my-plugin.php', "<?php // v1\n" );
+file_put_contents( $bl_base . 'wp-content/plugins/my-plugin/lib/helper.php', "<?php // helper\n" );
+file_put_contents( $bl_base . 'wp-content/themes/my-theme/functions.php', "<?php // theme\n" );
+file_put_contents( $bl_base . 'wp-content/themes/my-theme/style.css', "/* theme */\n" );
+
+$bl_inventory = static function () use ( $bl_base ) {
+	return array(
+		array( 'type' => 'plugin', 'slug' => 'my-plugin', 'version' => '1.0', 'dir' => $bl_base . 'wp-content/plugins/my-plugin/' ),
+		array( 'type' => 'theme', 'slug' => 'my-theme', 'version' => '2.0', 'dir' => $bl_base . 'wp-content/themes/my-theme/' ),
+	);
+};
+$baseline = new IntegrityBaseline(
+	static function () use ( &$now ) { return $now; },
+	$bl_inventory,
+	$bl_base . 'wp-content'
+);
+delete_option( IntegrityBaseline::OPTION_NAME );
+check( 'no baseline initially', ! $baseline->exists() && null === $baseline->compare() );
+
+$summary = $baseline->create();
+check( 'baseline created with file count', 4 === $summary['total_files'] && $baseline->exists() );
+check( 'baseline metadata has creator and versions', $summary['created_at'] === $now && '1.0' === $summary['components'][0]['version'] );
+$stored_baseline = get_option( IntegrityBaseline::OPTION_NAME );
+check( 'baseline manifest stores sha256:size', 1 === preg_match( '/^[a-f0-9]{64}:\d+$/', $stored_baseline['components']['plugin:my-plugin']['files']['my-plugin.php'] ) );
+
+$clean_compare = $baseline->compare();
+check( 'baseline compare clean when unchanged', 0 === $clean_compare['counts']['changed'] + $clean_compare['counts']['new'] + $clean_compare['counts']['missing'] );
+
+file_put_contents( $bl_base . 'wp-content/themes/my-theme/functions.php', "<?php // tampered\n" );
+file_put_contents( $bl_base . 'wp-content/plugins/my-plugin/evil.php', "<?php // new\n" );
+unlink( $bl_base . 'wp-content/plugins/my-plugin/lib/helper.php' );
+$dirty_compare = $baseline->compare();
+check( 'baseline detects changed file', 1 === $dirty_compare['counts']['changed'] && in_array( 'my-theme/functions.php', $dirty_compare['findings']['changed'], true ) );
+check( 'baseline detects new file', 1 === $dirty_compare['counts']['new'] && in_array( 'my-plugin/evil.php', $dirty_compare['findings']['new'], true ) );
+check( 'baseline detects missing file', 1 === $dirty_compare['counts']['missing'] && in_array( 'my-plugin/lib/helper.php', $dirty_compare['findings']['missing'], true ) );
+$bl_rows = array_column( $dirty_compare['components'], null, 'slug' );
+check( 'baseline per-component rows', 1 === $bl_rows['my-theme']['changed'] && 1 === $bl_rows['my-plugin']['new'] );
+
+// Pure manifest comparison incl. whole-component removal.
+$pure = IntegrityBaseline::compare_manifests(
+	array( 'plugin:a' => array( 'type' => 'plugin', 'slug' => 'a', 'version' => '1', 'files' => array( 'a.php' => 'h1:1' ) ) ),
+	array()
+);
+check( 'removed component counts missing', 1 === $pure['counts']['missing'] );
+
+// Scheduled/manual integrity scan includes baseline compare.
+$bl_integrity = new FileIntegrity(
+	static function () use ( &$now ) { return $now; },
+	static function () use ( $clean_checksums ) { return $clean_checksums; },
+	$base,
+	$baseline
+);
+$bl_state = $bl_integrity->scan();
+check( 'integrity scan attaches baseline compare', isset( $bl_state['baseline'] ) && 1 === $bl_state['baseline']['counts']['changed'] );
+$recorded = $bl_integrity->record_baseline_compare();
+check( 'manual baseline compare recorded', null !== $recorded && 1 === $recorded['counts']['new'] );
+
+// Baseline UI wording + forms.
+$html = capture( array( new FileIntegrityPage(), 'render' ) );
+check( 'baseline UI says not proof of cleanliness', false !== strpos( $html, 'NOT proof of cleanliness' ) );
+check( 'baseline UI has create/compare/delete nonce forms', false !== strpos( $html, 'abss_baseline_create' ) && false !== strpos( $html, 'abss_baseline_compare' ) && false !== strpos( $html, 'abss_baseline_delete' ) );
+check( 'baseline UI confirm prompts present', false !== strpos( $html, 'confirm(' ) );
+
+// Activity log events for baseline lifecycle.
+$bl_log = $GLOBALS['wpdb']->get_results( "SELECT * FROM `wp_abss_activity_log` WHERE event_type = 'baseline_created'" );
+check( 'baseline creation logged', count( $bl_log ) >= 1 );
+$bl_log = $GLOBALS['wpdb']->get_results( "SELECT * FROM `wp_abss_activity_log` WHERE event_type = 'baseline_changes'" );
+check( 'baseline changes logged', count( $bl_log ) >= 1 );
+
+check( 'baseline delete works', true === $baseline->delete() && ! $baseline->exists() );
+check( 'baseline delete when absent is false', false === $baseline->delete() );
+
+// Restore fixture files and clean baseline tree.
+$bl_iterator = new RecursiveIteratorIterator(
+	new RecursiveDirectoryIterator( rtrim( $bl_base, '/' ), FilesystemIterator::SKIP_DOTS ),
+	RecursiveIteratorIterator::CHILD_FIRST
+);
+foreach ( $bl_iterator as $item ) {
+	$item->isDir() ? rmdir( $item->getPathname() ) : unlink( $item->getPathname() );
+}
+rmdir( rtrim( $bl_base, '/' ) );
 
 // Cleanup fake install.
 foreach ( array( 'index.php', 'wp-config.php', 'wp-includes/version.php', 'wp-includes/missing.php', 'wp-admin/admin.php', 'wp-content/uploads/photo.php' ) as $file ) {

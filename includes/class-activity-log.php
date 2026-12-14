@@ -118,6 +118,11 @@ class ActivityLog {
 			'malware_scan_completed'        => __( 'Malware scan completed', 'ab-security-shield' ),
 			'malware_found'                 => __( 'Malware scan findings', 'ab-security-shield' ),
 			'malware_scan_error'            => __( 'Malware scan could not verify', 'ab-security-shield' ),
+			'baseline_created'              => __( 'Integrity baseline created', 'ab-security-shield' ),
+			'baseline_deleted'              => __( 'Integrity baseline deleted', 'ab-security-shield' ),
+			'baseline_changes'              => __( 'Integrity baseline changes found', 'ab-security-shield' ),
+			'suspicious_activity'           => __( 'Suspicious activity (correlated events)', 'ab-security-shield' ),
+			'settings_imported'             => __( 'Settings imported', 'ab-security-shield' ),
 		);
 	}
 
@@ -173,6 +178,11 @@ class ActivityLog {
 				'malware_scan_completed',
 				'malware_found',
 				'malware_scan_error',
+				'baseline_created',
+				'baseline_deleted',
+				'baseline_changes',
+				'suspicious_activity',
+				'settings_imported',
 			);
 		}
 
@@ -273,6 +283,19 @@ class ActivityLog {
 
 			$this->prune_on_write();
 			$this->fire_event( $event_type, $description, $context );
+
+			// Correlate recent events (suspicious-activity
+			// rules). Bounded and deduped inside; never
+			// blocks the recorded action.
+			( new ActivityCorrelation( $this->clock ) )->check_after_event(
+				$event_type,
+				array(
+					'user_id'    => $user_id,
+					'user_login' => $user_login,
+					'ip_address' => $ip,
+				),
+				(string) $description
+			);
 
 			return true;
 		} catch ( Throwable $e ) {

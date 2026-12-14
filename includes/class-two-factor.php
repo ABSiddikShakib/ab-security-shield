@@ -62,6 +62,14 @@ class TwoFactor {
 	private $clock;
 
 	/**
+	 * Random-bytes callback. Injectable for tests so the
+	 * failure path (no weak fallback) can be exercised.
+	 *
+	 * @var callable|null
+	 */
+	private $random_bytes;
+
+	/**
 	 * User ID authenticated via an application password during
 	 * this request, set only by core's
 	 * application_password_did_authenticate action.
@@ -73,10 +81,30 @@ class TwoFactor {
 	/**
 	 * Constructor.
 	 *
-	 * @param callable|null $clock Optional clock for tests.
+	 * @param callable|null $clock        Optional clock for tests.
+	 * @param callable|null $random_bytes Optional random source for tests.
 	 */
-	public function __construct( $clock = null ) {
-		$this->clock = $clock;
+	public function __construct( $clock = null, $random_bytes = null ) {
+		$this->clock        = $clock;
+		$this->random_bytes = $random_bytes;
+	}
+
+	/**
+	 * Cryptographically secure random bytes.
+	 *
+	 * Throws when no secure source is available; callers must
+	 * fail closed rather than fall back to predictable values.
+	 *
+	 * @param int $length Number of bytes.
+	 * @return string
+	 * @throws \Throwable When random_bytes() fails.
+	 */
+	private function secure_random_bytes( $length ) {
+		if ( null !== $this->random_bytes ) {
+			return call_user_func( $this->random_bytes, $length );
+		}
+
+		return random_bytes( $length );
 	}
 
 	/**
@@ -230,7 +258,7 @@ class TwoFactor {
 	 */
 	public function start_enrolment( $user_id ) {
 		try {
-			$secret    = self::base32_encode( random_bytes( 20 ) );
+			$secret    = self::base32_encode( $this->secure_random_bytes( 20 ) );
 			$encrypted = $this->encrypt( $secret );
 
 			if ( '' === $encrypted ) {
@@ -276,12 +304,22 @@ class TwoFactor {
 			return false;
 		}
 
+		// Generate recovery codes BEFORE enabling: if secure
+		// randomness is unavailable, enrolment fails honestly
+		// instead of enabling 2FA with predictable codes.
+		$generated = $this->generate_recovery_codes();
+
+		if ( false === $generated ) {
+			return false;
+		}
+
+		list( $codes, $hashes ) = $generated;
+
 		update_user_meta( $user_id, self::META_SECRET, $this->encrypt( $secret ) );
 		update_user_meta( $user_id, self::META_ENABLED, 1 );
+		update_user_meta( $user_id, self::META_RECOVERY, $hashes );
 		delete_user_meta( $user_id, self::META_PENDING );
 		delete_user_meta( $user_id, self::META_PENDING_UNTIL );
-
-		$codes = $this->issue_recovery_codes( $user_id );
 
 		$this->log_event( 'two_factor_enabled', $user_id );
 
@@ -323,17 +361,43 @@ class TwoFactor {
 	 * Generate fresh recovery codes, replacing any existing set.
 	 *
 	 * @param int $user_id User ID.
-	 * @return string[] Plain codes to show the user once.
+	 * @return string[]|false Plain codes to show the user once,
+	 *                        or false when secure randomness is
+	 *                        unavailable (existing codes are then
+	 *                        left untouched).
 	 */
 	public function issue_recovery_codes( $user_id ) {
+		$generated = $this->generate_recovery_codes();
+
+		if ( false === $generated ) {
+			return false;
+		}
+
+		list( $codes, $hashes ) = $generated;
+
+		update_user_meta( $user_id, self::META_RECOVERY, $hashes );
+
+		return $codes;
+	}
+
+	/**
+	 * Generate a recovery-code set without storing it.
+	 *
+	 * No weak fallback: if random_bytes() fails, this returns
+	 * false. A predictable recovery code (the old time-based
+	 * fallback) would be worse than no code at all.
+	 *
+	 * @return array{0:string[],1:string[]}|false Plain codes and hashes.
+	 */
+	private function generate_recovery_codes() {
 		$codes  = array();
 		$hashes = array();
 
 		for ( $i = 0; $i < self::RECOVERY_COUNT; $i++ ) {
 			try {
-				$raw = strtoupper( bin2hex( random_bytes( 5 ) ) );
+				$raw = strtoupper( bin2hex( $this->secure_random_bytes( 5 ) ) );
 			} catch ( Throwable $e ) {
-				$raw = strtoupper( substr( hash( 'sha256', uniqid( '', true ) ), 0, 10 ) );
+				return false;
 			}
 
 			$code     = substr( $raw, 0, 5 ) . '-' . substr( $raw, 5, 5 );
@@ -341,9 +405,7 @@ class TwoFactor {
 			$hashes[] = wp_hash_password( $code );
 		}
 
-		update_user_meta( $user_id, self::META_RECOVERY, $hashes );
-
-		return $codes;
+		return array( $codes, $hashes );
 	}
 
 	/**
@@ -475,21 +537,105 @@ class TwoFactor {
 			return false;
 		}
 
-		$step      = intdiv( $this->now(), 30 );
-		$last_step = (int) get_user_meta( $user_id, self::META_LAST_STEP, true );
+		$step = intdiv( $this->now(), 30 );
 
 		foreach ( array( $step - 1, $step, $step + 1 ) as $candidate ) {
-			if ( $candidate <= $last_step ) {
-				continue;
-			}
-
 			if ( hash_equals( self::totp( $secret, $candidate * 30 ), $code ) ) {
-				update_user_meta( $user_id, self::META_LAST_STEP, $candidate );
-				return true;
+				// The code is correct; claim its step atomically.
+				// Two concurrent requests with the same captured
+				// code cannot both win: only the UPDATE that
+				// moves last_step forward affects a row.
+				return $this->claim_last_step( $user_id, $candidate );
 			}
 		}
 
 		return false;
+	}
+
+	/**
+	 * Atomically claim a TOTP time step for replay protection.
+	 *
+	 * One prepared UPDATE on usermeta guarded by
+	 * (meta_value + 0) < step, checked by affected rows — the
+	 * read-then-write it replaces let two concurrent requests
+	 * both read the old step and both accept the same code.
+	 * When no meta row exists yet (legacy enrolment), an
+	 * INSERT ... SELECT ... WHERE NOT EXISTS creates it;
+	 * usermeta has no unique key on (user_id, meta_key), so
+	 * that first-claim race is narrowed to a single statement
+	 * rather than eliminated on MySQL — enrolment itself
+	 * claims a step, so in practice the row exists before any
+	 * login code is verified.
+	 *
+	 * @param int $user_id User ID.
+	 * @param int $step    Candidate time step.
+	 * @return bool Whether this request claimed the step.
+	 */
+	private function claim_last_step( $user_id, $step ) {
+		global $wpdb;
+
+		$user_id = (int) $user_id;
+		$step    = (int) $step;
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Core usermeta table; prepared statement, affected-rows check is the atomicity mechanism.
+		$updated = $wpdb->query(
+			$wpdb->prepare(
+				'UPDATE %i SET meta_value = %s WHERE user_id = %d AND meta_key = %s AND (meta_value + 0) < %d',
+				$wpdb->usermeta,
+				(string) $step,
+				$user_id,
+				self::META_LAST_STEP,
+				$step
+			)
+		);
+
+		if ( 1 === (int) $updated ) {
+			$this->forget_meta_cache( $user_id );
+			return true;
+		}
+
+		if ( false === $updated ) {
+			// Database error: fail closed, never accept a code
+			// whose replay claim could not be recorded.
+			return false;
+		}
+
+		// No row moved: either the step was already claimed
+		// (replay) or the row does not exist yet. Try to create
+		// it in one statement; affected rows decide.
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Core usermeta table; prepared statement, affected-rows check is the atomicity mechanism.
+		$inserted = $wpdb->query(
+			$wpdb->prepare(
+				'INSERT INTO %i (user_id, meta_key, meta_value) SELECT %d, %s, %s WHERE NOT EXISTS (SELECT 1 FROM %i WHERE user_id = %d AND meta_key = %s)',
+				$wpdb->usermeta,
+				$user_id,
+				self::META_LAST_STEP,
+				(string) $step,
+				$wpdb->usermeta,
+				$user_id,
+				self::META_LAST_STEP
+			)
+		);
+
+		if ( 1 === (int) $inserted ) {
+			$this->forget_meta_cache( $user_id );
+			return true;
+		}
+
+		return false;
+	}
+
+	/**
+	 * Drop the cached user-meta entry after a direct usermeta
+	 * write, so later reads in this request see the new step.
+	 *
+	 * @param int $user_id User ID.
+	 * @return void
+	 */
+	private function forget_meta_cache( $user_id ) {
+		if ( function_exists( 'wp_cache_delete' ) ) {
+			wp_cache_delete( (int) $user_id, 'user_meta' );
+		}
 	}
 
 	/**
@@ -531,7 +677,7 @@ class TwoFactor {
 		}
 
 		try {
-			$iv     = random_bytes( 12 );
+			$iv     = $this->secure_random_bytes( 12 );
 			$tag    = '';
 			$cipher = openssl_encrypt( $plain, 'aes-256-gcm', $this->encryption_key(), OPENSSL_RAW_DATA, $iv, $tag );
 
