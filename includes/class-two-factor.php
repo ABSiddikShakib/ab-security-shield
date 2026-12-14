@@ -12,9 +12,14 @@
  * Login flow: the code is entered on the normal login form next
  * to the password and verified in the authenticate filter after
  * core credential checks, so failed codes count toward login
- * lockouts. Application-password / HTTP basic-auth requests are
- * not challenged: those are separate revocable credentials, and
- * challenging them would break apps and XML-RPC clients.
+ * lockouts. Authentication that genuinely succeeded via an
+ * application password (core fires
+ * application_password_did_authenticate) is not challenged:
+ * those are separate revocable credentials. The mere presence
+ * of a Basic-auth header never exempts anyone — a stolen main
+ * password plus a bogus header must still face the code check,
+ * and XML-RPC with the main password is rejected for enrolled
+ * users (use an application password there instead).
  *
  * @package ABSecurityShield
  */
@@ -57,6 +62,15 @@ class TwoFactor {
 	private $clock;
 
 	/**
+	 * User ID authenticated via an application password during
+	 * this request, set only by core's
+	 * application_password_did_authenticate action.
+	 *
+	 * @var int
+	 */
+	private $app_password_user_id = 0;
+
+	/**
 	 * Constructor.
 	 *
 	 * @param callable|null $clock Optional clock for tests.
@@ -72,7 +86,9 @@ class TwoFactor {
 	 */
 	public function register() {
 		add_filter( 'authenticate', array( $this, 'verify_login' ), 50, 3 );
+		add_action( 'application_password_did_authenticate', array( $this, 'note_app_password_auth' ) );
 		add_action( 'login_form', array( $this, 'render_login_field' ) );
+		add_action( 'woocommerce_login_form', array( $this, 'render_woocommerce_login_field' ) );
 		add_action( 'admin_init', array( $this, 'enforce_admin_enrolment' ) );
 	}
 
@@ -109,7 +125,7 @@ class TwoFactor {
 			return $user;
 		}
 
-		if ( ! $this->user_enrolled( $user->ID ) || $this->is_basic_auth_request() ) {
+		if ( ! $this->user_enrolled( $user->ID ) || $this->app_password_user_id === (int) $user->ID ) {
 			return $user;
 		}
 
@@ -127,6 +143,20 @@ class TwoFactor {
 	}
 
 	/**
+	 * Record that core authenticated this request with an
+	 * application password. This is the ONLY exemption from the
+	 * code check; header presence alone proves nothing.
+	 *
+	 * @param WP_User $user Authenticated user.
+	 * @return void
+	 */
+	public function note_app_password_auth( $user ) {
+		if ( $user instanceof WP_User ) {
+			$this->app_password_user_id = (int) $user->ID;
+		}
+	}
+
+	/**
 	 * Code field on the login form. Shown to everyone when the
 	 * feature is on, so it never reveals who is enrolled.
 	 *
@@ -140,6 +170,25 @@ class TwoFactor {
 		<p>
 			<label for="abss_2fa_code"><?php echo esc_html__( 'Two-factor code (if enabled for your account)', 'ab-security-shield' ); ?></label>
 			<input type="text" name="abss_2fa_code" id="abss_2fa_code" class="input" autocomplete="one-time-code" inputmode="numeric" />
+		</p>
+		<?php
+	}
+
+	/**
+	 * Code field on the WooCommerce My Account / checkout login
+	 * form, so enrolled users can actually sign in there. Only
+	 * fires when WooCommerce renders its login form.
+	 *
+	 * @return void
+	 */
+	public function render_woocommerce_login_field() {
+		if ( ! $this->is_enabled() ) {
+			return;
+		}
+		?>
+		<p class="form-row form-row-wide">
+			<label for="abss_2fa_code"><?php echo esc_html__( 'Two-factor code (if enabled for your account)', 'ab-security-shield' ); ?></label>
+			<input type="text" name="abss_2fa_code" id="abss_2fa_code" class="input-text" autocomplete="one-time-code" inputmode="numeric" />
 		</p>
 		<?php
 	}
@@ -469,15 +518,6 @@ class TwoFactor {
 		return false;
 	}
 
-	/**
-	 * Whether this is an HTTP basic-auth request (application
-	 * passwords, XML-RPC), which 2FA deliberately does not gate.
-	 *
-	 * @return bool
-	 */
-	private function is_basic_auth_request() {
-		return array_key_exists( 'PHP_AUTH_PW', $_SERVER );
-	}
 
 	/**
 	 * Encrypt a secret for storage. Empty string on failure.

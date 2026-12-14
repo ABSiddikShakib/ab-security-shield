@@ -2,7 +2,7 @@
 
 Lightweight WordPress security plugin for small business and WooCommerce sites, by [AB Siddik Shakib](https://absiddikshakib.com/).
 
-> **Status: 1.1.1.** Tested on a local WordPress 7.2 install (including WooCommerce and Elementor) and with the official Plugin Check tool. As with any security plugin, test on staging first and keep a current backup.
+> **Status: 1.1.2.** Tested on a local WordPress 7.2 install (including WooCommerce and Elementor) and with the official Plugin Check tool. As with any security plugin, test on staging first and keep a current backup.
 
 ## Features
 

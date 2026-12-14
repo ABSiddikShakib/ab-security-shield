@@ -93,11 +93,42 @@ check( 'recovery code accepted', $user === $tf->verify_login( $user, 'victim', '
 check( 'recovery code single use', $tf->verify_login( $user, 'victim', 'pass' ) instanceof WP_Error );
 check( 'recovery count decremented', TwoFactor::RECOVERY_COUNT - 1 === $tf->recovery_remaining( 7 ) );
 
-// Basic-auth (application passwords) not challenged.
+// Activity log recorded enrolment changes.
+$rows = $GLOBALS['wpdb']->get_results( "SELECT * FROM `wp_abss_activity_log` WHERE event_type = 'two_factor_enabled'" );
+check( 'enrolment logged', 1 === count( $rows ) );
+
+// C1 regression: a bogus Basic-auth header must NOT exempt anyone.
 unset( $_POST['abss_2fa_code'] );
-$_SERVER['PHP_AUTH_PW'] = 'app-password';
-check( 'basic auth not challenged', $user === $tf->verify_login( $user, 'victim', 'pass' ) );
+$_SERVER['PHP_AUTH_PW'] = 'bogus-header-value';
+check( 'bogus basic header does not bypass 2FA', $tf->verify_login( $user, 'victim', 'pass' ) instanceof WP_Error );
 unset( $_SERVER['PHP_AUTH_PW'] );
+
+// Genuine application-password auth (core action) is exempt, per-user.
+$tf->note_app_password_auth( new WP_User( 999, 'other' ) );
+check( 'app-password auth for another user does not exempt', $tf->verify_login( $user, 'victim', 'pass' ) instanceof WP_Error );
+$tf->note_app_password_auth( $user );
+check( 'genuine app-password auth not challenged', $user === $tf->verify_login( $user, 'victim', 'pass' ) );
+
+// H2: WooCommerce login form hook registered and field renders.
+$woo_hooks = $GLOBALS['abss_test_hooks']['woocommerce_login_form'] ?? array();
+check( 'woocommerce_login_form hook registered', count( $woo_hooks ) >= 1 );
+ob_start();
+$tf->render_woocommerce_login_field();
+$woo_field = ob_get_clean();
+check( 'woocommerce field renders code input', false !== strpos( $woo_field, 'name="abss_2fa_code"' ) );
+
+// H1: failed 2FA codes count toward lockouts.
+$lp = new ABSecurityShield\LoginProtection( $clock );
+Settings::update( array( 'login_protection_enabled' => true, 'login_max_attempts' => 3, 'login_lockout_minutes' => 15 ) );
+$err = new WP_Error( 'abss_two_factor_failed', 'bad code' );
+check( 'failed 2FA counted 1', $lp->record_failure( 'victim', $err ) );
+check( 'failed 2FA counted 2', $lp->record_failure( 'victim', $err ) );
+check( 'not locked before limit', ! $lp->is_locked( '203.0.113.10', 'victim' ) );
+check( 'failed 2FA counted 3', $lp->record_failure( 'victim', $err ) );
+check( 'locked after repeated bad codes', $lp->is_locked( '203.0.113.10', 'victim' ) );
+$locked = $lp->check_authentication( $user, 'victim', 'pass' );
+check( 'correct credentials rejected while locked', $locked instanceof WP_Error && 'abss_login_locked' === $locked->get_error_code() );
+check( 'attempts during lockout not counted', ! $lp->record_failure( 'victim', $err ) );
 
 // Pending enrolment expiry.
 $tf->start_enrolment( 8 );
@@ -108,10 +139,6 @@ check( 'pending secret expires', '' === $tf->pending_secret( 8 ) );
 $tf->disable( 7 );
 check( 'disable wipes enrolment', ! $tf->user_enrolled( 7 ) && '' === (string) get_user_meta( 7, TwoFactor::META_SECRET, true ) );
 check( 'login untouched after disable', $user === $tf->verify_login( $user, 'victim', 'pass' ) );
-
-// Activity log recorded enrolment changes.
-$rows = $GLOBALS['wpdb']->get_results( "SELECT * FROM `wp_abss_activity_log` WHERE event_type = 'two_factor_enabled'" );
-check( 'enrolment logged', 1 === count( $rows ) );
 
 // QR code generation (decoded externally with zbar during development).
 $matrix = QrCode::matrix( 'otpauth://totp/Test%3Aadmin?secret=JBSWY3DPEHPK3PXP&issuer=Test' );

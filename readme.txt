@@ -4,7 +4,7 @@ Tags: security, login protection, hardening, file integrity, activity log
 Requires at least: 6.5
 Tested up to: 7.2
 Requires PHP: 8.1
-Stable tag: 1.1.1
+Stable tag: 1.1.2
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -76,7 +76,7 @@ It compares core files against the official MD5 checksums WordPress.org publishe
 
 = How does two-factor authentication work, and what if I lose my phone? =
 
-Enable it under Security Shield > Settings > Two-factor authentication, then each user enrols from their profile screen by scanning the QR code (generated locally; the secret is never sent to an external service) or adding the setup key to an authenticator app and confirming a code. At enrolment the user receives recovery codes (shown once, stored hashed, each works once) — save them somewhere safe. Sign-in then needs password plus the 6-digit code, entered on the login form. If a user loses both authenticator and recovery codes, another administrator can reset their two-factor from the user edit screen. Application passwords are not challenged, since they are separate revocable credentials.
+Enable it under Security Shield > Settings > Two-factor authentication, then each user enrols from their profile screen by scanning the QR code (generated locally; the secret is never sent to an external service) or adding the setup key to an authenticator app and confirming a code. At enrolment the user receives recovery codes (shown once, stored hashed, each works once) — save them somewhere safe. Sign-in then needs password plus the 6-digit code, entered on the WordPress login form or the WooCommerce My Account login form; failed codes count toward login lockouts. If a user loses both authenticator and recovery codes, another administrator can reset their two-factor from the user edit screen. Genuine application passwords are not challenged, since they are separate revocable credentials — use one for XML-RPC/apps; XML-RPC with the main account password is rejected for enrolled users.
 
 = Is database cleanup safe? What does it delete, and what will it never delete? =
 
@@ -103,6 +103,9 @@ The vulnerability check contacts the WPScan API (https://wpscan.com/api/v3/) whe
 Country blocking contacts the ipapi.co API (https://ipapi.co/) only when country blocking is enabled, a login is attempted, and no Cloudflare CF-IPCountry header is present. Only the visitor's IP address is sent, in the request URL over HTTPS, to https://ipapi.co/{ip}/country/ ; the plain-text two-letter country code returned is cached on this site for 24 hours. Private/reserved IP addresses are never sent. If the lookup fails, the login is allowed. ipapi.co privacy policy: https://ipapi.co/privacy/ Terms of service: https://ipapi.co/terms/
 
 == Upgrade Notice ==
+
+= 1.1.2 =
+Security fix — update promptly if you use two-factor authentication. Closes a two-factor bypass, makes failed codes count toward lockouts, and adds the code field to the WooCommerce login form.
 
 = 1.1.1 =
 Bug-fix release: corrects the "Require for administrators" warning text on the settings page (it showed "Careful: 1") and settings section nav spacing. No settings or behaviour changes.
@@ -132,6 +135,11 @@ Adds optional TOTP two-factor authentication (off by default). Test enrolment an
 QA build. Tested on local WordPress 7.2 and with Plugin Check.
 
 == Changelog ==
+
+= 1.1.2 =
+* Security fix (two-factor): the application-password exemption previously triggered on the mere presence of a Basic-auth header, so a stolen main password plus a bogus header could skip the code check. Exemption now requires core's application_password_did_authenticate signal for the same user; XML-RPC with the main password is rejected for enrolled users (use an application password).
+* Security fix: failed/missing two-factor codes now count toward login lockouts (previously unlimited code guessing for a password holder).
+* Fixed: two-factor code field now also appears on the WooCommerce My Account/checkout login form, so enrolled users can sign in there.
 
 = 1.1.1 =
 * Fixed settings page: the "Require for administrators" two-factor warning rendered as "Careful: 1" (a boolean was stored where warning text was expected, which also made the confirmation dialog show "1"); it now shows the real warning, and warning rendering ignores non-text values. Fixed settings section navigation links running together with no spacing in browsers/engines without flex-gap support (margin spacing added).

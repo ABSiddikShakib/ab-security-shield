@@ -44,6 +44,7 @@ class LoginProtection {
 		'invalid_email',
 		'incorrect_password',
 		'empty_password',
+		'abss_two_factor_failed',
 	);
 
 	/**
