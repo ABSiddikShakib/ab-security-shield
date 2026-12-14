@@ -52,6 +52,11 @@ class Plugin {
 		// Keep the stored version current across zip upgrades
 		// that never re-run the activation hook.
 		if ( ABSS_VERSION !== get_option( Settings::VERSION_OPTION ) ) {
+			// Existing installs upgrading get a dismissible
+			// setup-wizard banner once, never a forced
+			// redirect. Fresh installs are handled by the
+			// activator.
+			SetupWizard::maybe_initialize_for_upgrade( get_option( Settings::VERSION_OPTION ) );
 			Settings::ensure_defaults();
 			update_option( Settings::VERSION_OPTION, ABSS_VERSION, false );
 		}

@@ -1,0 +1,284 @@
+<?php
+/**
+ * Standalone test: setup wizard (2.3.9).
+ * Run: php tests/unit/setup-wizard-test.php
+ */
+
+error_reporting( E_ALL );
+
+define( 'ABSPATH', '/tmp/' );
+$_SERVER['REMOTE_ADDR'] = '203.0.113.99';
+
+require __DIR__ . '/wp-stubs.php';
+require __DIR__ . '/wp-admin-stubs.php';
+require __DIR__ . '/fake-wpdb.php';
+$GLOBALS['wpdb'] = new ABSS_Fake_WPDB();
+
+$failures = 0;
+
+function check( $label, $condition ) {
+	global $failures;
+	if ( $condition ) {
+		echo "PASS  {$label}\n";
+	} else {
+		$failures++;
+		echo "FAIL  {$label}\n";
+	}
+}
+
+function capture( $callback ) {
+	ob_start();
+	call_user_func( $callback );
+	return ob_get_clean();
+}
+
+// Bootstrap as WordPress would, then fire plugins_loaded.
+require dirname( __DIR__, 2 ) . '/ab-security-shield.php';
+foreach ( $GLOBALS['abss_test_hooks']['plugins_loaded'] as $callback ) {
+	$callback();
+}
+
+use ABSecurityShield\Settings;
+use ABSecurityShield\SetupWizard;
+use ABSecurityShield\Admin\AdminMenu;
+use ABSecurityShield\Admin\DashboardPage;
+use ABSecurityShield\Admin\SetupWizardPage;
+
+// --- Fresh vs existing initialisation ----------------------------------
+// Bootstrap already ran Plugin::run() with no stored version
+// or settings, so the wizard state exists as fresh/pending.
+$state = SetupWizard::get_state();
+check( 'fresh bootstrap creates pending wizard', 'pending' === $state['status'] && $state['fresh_install'] );
+check( 'banner shows before wizard run', SetupWizard::should_show_banner() );
+
+// Existing install upgrading: banner only, no redirect.
+delete_option( SetupWizard::OPTION_NAME );
+delete_transient( SetupWizard::REDIRECT_TRANSIENT );
+SetupWizard::maybe_initialize_for_upgrade( '2.3.8' );
+$state = SetupWizard::get_state();
+check( 'existing upgrade gets banner state', 'banner' === $state['status'] && ! $state['fresh_install'] );
+check( 'existing upgrade sets no redirect', false === get_transient( SetupWizard::REDIRECT_TRANSIENT ) );
+
+// Fresh activation: pending + one-time redirect transient.
+delete_option( SetupWizard::OPTION_NAME );
+SetupWizard::initialize_fresh();
+check( 'fresh activation pending', 'pending' === SetupWizard::get_state()['status'] );
+check( 'fresh activation sets redirect', false !== get_transient( SetupWizard::REDIRECT_TRANSIENT ) );
+SetupWizard::initialize_fresh();
+check( 're-activation does not reset state', 'pending' === SetupWizard::get_state()['status'] );
+
+// --- Menu + handlers registered -----------------------------------------
+foreach ( $GLOBALS['abss_test_hooks']['admin_menu'] as $callback ) {
+	call_user_func( $callback );
+}
+$slugs = array_column( $GLOBALS['abss_test_menus'], 'slug' );
+check( 'wizard page registered', in_array( 'ab-security-shield-setup', $slugs, true ) );
+check( 'wizard handler registered', isset( $GLOBALS['abss_test_hooks']['admin_post_abss_setup_wizard'] ) );
+check( 'wizard dismiss handler registered', isset( $GLOBALS['abss_test_hooks']['admin_post_abss_setup_wizard_dismiss'] ) );
+
+// --- Presets -------------------------------------------------------------
+Settings::ensure_defaults();
+Settings::update(
+	array(
+		'waf_mode'        => 'block',
+		'backup_schedule' => 'off',
+	)
+);
+$diff = SetupWizard::diff_bundle( SetupWizard::preset_bundle( 'woo' ) );
+$diff_keys = array_column( $diff, 'key' );
+check( 'woo preset diff lists waf_mode change', in_array( 'waf_mode', $diff_keys, true ) );
+check( 'woo preset diff lists backup schedule change', in_array( 'backup_schedule', $diff_keys, true ) );
+check( 'custom preset changes nothing', array() === SetupWizard::preset_bundle( 'custom' ) );
+check( 'unknown preset changes nothing', array() === SetupWizard::preset_bundle( 'evil' ) );
+check( 'preset never enables auto-update', ! isset( SetupWizard::preset_bundle( 'agency' )['vuln_auto_update_enabled'] ) );
+check( 'preset never sets central role', ! isset( SetupWizard::preset_bundle( 'agency' )['central_role'] ) );
+check( 'secret values never formatted', false === strpos( SetupWizard::format_value( 'bot_captcha_secret_key', 'supersecret' ), 'supersecret' ) );
+
+// --- Apply / skip / resume flow ------------------------------------------
+SetupWizard::start();
+$result = SetupWizard::apply_step( 'preset', array( 'preset' => 'woo' ) );
+check( 'preset step applies', $result['ok'] && 'login' === $result['next'] );
+check( 'preset applied waf monitor', 'monitor' === Settings::get( 'waf_mode' ) );
+check( 'preset applied daily backup', 'daily' === Settings::get( 'backup_schedule' ) );
+check( 'preset recorded in state', 'woo' === SetupWizard::get_state()['preset'] );
+check( 'resume point is next step', 'login' === SetupWizard::get_state()['current_step'] );
+
+$result = SetupWizard::apply_step(
+	'login',
+	array(
+		'login_protection_enabled' => '1',
+		'two_factor_enabled'       => '1',
+		'two_factor_require_admins' => '1',
+	)
+);
+check( 'login step applies 2FA', $result['ok'] && true === Settings::get( 'two_factor_enabled' ) );
+check( 'require admins kept with factor on', true === Settings::get( 'two_factor_require_admins' ) );
+
+// Require-admins without any factor is forced off with a note.
+$result = SetupWizard::apply_step(
+	'login',
+	array(
+		'login_protection_enabled'  => '1',
+		'two_factor_require_admins' => '1',
+	)
+);
+check( 'require admins forced off without factor', false === Settings::get( 'two_factor_require_admins' ) );
+$notes = array_filter(
+	$result['changes'],
+	static function ( $change ) {
+		return 'note' === $change['key'];
+	}
+);
+check( 'require admins note recorded', ! empty( $notes ) );
+
+$next = SetupWizard::skip_step( 'waf' );
+check( 'skip advances to bot', 'bot' === $next );
+check( 'skipped step recorded', 'skipped' === SetupWizard::get_state()['steps']['waf']['status'] );
+
+// Bot step: external provider keys stored, blank keeps saved.
+Settings::update( array( 'bot_captcha_secret_key' => 'saved-secret-123' ) );
+$result = SetupWizard::apply_step(
+	'bot',
+	array(
+		'bot_protection_enabled' => '1',
+		'bot_mode'               => 'monitor',
+		'bot_captcha_provider'   => 'turnstile',
+		'bot_captcha_site_key'   => 'site-key-12345',
+		'bot_captcha_secret_key' => '',
+	)
+);
+check( 'bot step applies provider', $result['ok'] && 'turnstile' === Settings::get( 'bot_captcha_provider' ) );
+check( 'blank secret keeps saved secret', 'saved-secret-123' === Settings::get( 'bot_captcha_secret_key' ) );
+$state_json = (string) wp_json_encode( SetupWizard::get_state() );
+check( 'secret never stored in wizard state', false === strpos( $state_json, 'saved-secret-123' ) );
+
+// Malware step queues one deduped scan.
+$result = SetupWizard::apply_step(
+	'malware',
+	array(
+		'malware_scan_schedule' => 'daily',
+		'run_scan_now'          => '1',
+	)
+);
+check( 'malware step applies schedule', 'daily' === Settings::get( 'malware_scan_schedule' ) );
+check( 'first scan queued', false !== wp_next_scheduled( 'abss_malware_scan_force' ) );
+check( 'second queue deduped', false === SetupWizard::queue_malware_scan() );
+
+$result = SetupWizard::apply_step(
+	'backup',
+	array(
+		'backup_schedule'     => 'weekly',
+		'backup_default_type' => 'full',
+		'backup_retention'    => '9',
+	)
+);
+check( 'backup step applies', $result['ok'] && 9 === Settings::get( 'backup_retention' ) );
+
+// Invalid email is rejected without advancing.
+$result = SetupWizard::apply_step(
+	'email',
+	array(
+		'alerts_email'   => 'not-an-email',
+		'alerts_enabled' => '1',
+	)
+);
+check( 'invalid email rejected', ! $result['ok'] && 'email' === $result['next'] );
+
+$GLOBALS['abss_test_mail'] = array();
+$result = SetupWizard::apply_step(
+	'email',
+	array(
+		'alerts_email'          => 'owner@example.com',
+		'alerts_enabled'        => '1',
+		'weekly_report_enabled' => '1',
+		'send_test_email'       => '1',
+	)
+);
+check( 'email step applies', $result['ok'] && 'owner@example.com' === Settings::get( 'alerts_email' ) );
+check( 'test email sent', ! empty( $GLOBALS['abss_test_mail'] ) );
+
+$result = SetupWizard::apply_step( 'central', array( 'central_role' => 'agent' ) );
+check( 'central step applies role', $result['ok'] && 'agent' === Settings::get( 'central_role' ) );
+check( 'central next is finish', 'finish' === $result['next'] );
+
+$result = SetupWizard::apply_step( 'finish', array() );
+check( 'finish completes wizard', $result['ok'] && '' === $result['next'] );
+check( 'state completed', 'completed' === SetupWizard::get_state()['status'] );
+check( 'banner hidden after completion', ! SetupWizard::should_show_banner() );
+
+// --- Skip-all + restart ----------------------------------------------------
+SetupWizard::start();
+SetupWizard::skip_all();
+check( 'skip all recorded', 'skipped' === SetupWizard::get_state()['status'] );
+SetupWizard::start();
+check( 'restart back to step one', 'preset' === SetupWizard::get_state()['current_step'] );
+check( 'restart resets step states', 'pending' === SetupWizard::get_state()['steps']['preset']['status'] );
+
+// --- Checklist --------------------------------------------------------------
+Settings::update(
+	array(
+		'waf_mode'        => 'monitor',
+		'bot_mode'        => 'monitor',
+		'backup_schedule' => 'off',
+	)
+);
+$items = SetupWizard::suggested_steps( 1 );
+$by_id = array();
+foreach ( $items as $item ) {
+	$by_id[ $item['id'] ] = $item;
+}
+check( 'checklist has wizard item', isset( $by_id['run_wizard'] ) );
+check( 'waf block todo in monitor', isset( $by_id['waf_block'] ) && ! $by_id['waf_block']['done'] );
+check( 'backup schedule todo when off', isset( $by_id['backup_schedule'] ) && ! $by_id['backup_schedule']['done'] );
+check( 'checklist links are direct', false !== strpos( $by_id['waf_block']['url'], 'abss-section-waf' ) );
+SetupWizard::dismiss_checklist_item( 'waf_block' );
+$items = SetupWizard::suggested_steps( 1 );
+foreach ( $items as $item ) {
+	if ( 'waf_block' === $item['id'] ) {
+		check( 'checklist dismissal stored', $item['dismissed'] );
+	}
+}
+
+// --- Rendering ---------------------------------------------------------------
+$html = capture(
+	static function () {
+		( new SetupWizardPage() )->render();
+	}
+);
+check( 'wizard renders step one', false !== strpos( $html, 'Site type' ) );
+check( 'wizard shows skip setup', false !== strpos( $html, 'Skip setup entirely' ) );
+check( 'wizard shows progress', false !== strpos( $html, 'Step 1 of 9' ) );
+check( 'wizard shows preset diff', false !== strpos( $html, 'Exactly what' ) );
+check( 'wizard shows where to click', false !== strpos( $html, 'Where to click later' ) );
+
+$_GET['abss-step'] = 'finish';
+$html = capture(
+	static function () {
+		( new SetupWizardPage() )->render();
+	}
+);
+check( 'finish renders summary', false !== strpos( $html, 'Suggested next steps' ) );
+unset( $_GET['abss-step'] );
+
+$html = capture(
+	static function () {
+		( new DashboardPage() )->render();
+	}
+);
+check( 'dashboard shows suggested steps card', false !== strpos( $html, 'Suggested next steps' ) );
+check( 'dashboard shows run wizard button', false !== strpos( $html, 'Run setup wizard' ) );
+
+// Banner render + dismiss.
+delete_option( SetupWizard::OPTION_NAME );
+SetupWizard::maybe_initialize_for_upgrade( '2.3.8' );
+$html = capture(
+	static function () {
+		( new SetupWizardPage() )->render_banner();
+	}
+);
+check( 'banner renders start button', false !== strpos( $html, 'Start setup' ) );
+SetupWizard::dismiss_banner();
+check( 'banner dismissal hides banner', ! SetupWizard::should_show_banner() );
+
+echo $failures ? "\n{$failures} FAILURE(S)\n" : "\nALL PASS\n";
+exit( $failures ? 1 : 0 );

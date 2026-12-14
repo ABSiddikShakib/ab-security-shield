@@ -208,6 +208,9 @@ class ActivityLog {
 			'backup_deleted'                => __( 'Backup deleted', 'ab-security-shield' ),
 			'backup_imported'               => __( 'Backup imported', 'ab-security-shield' ),
 			'backup_downloaded'             => __( 'Backup downloaded', 'ab-security-shield' ),
+			'setup_wizard_step'             => __( 'Setup wizard step applied', 'ab-security-shield' ),
+			'setup_wizard_completed'        => __( 'Setup wizard completed', 'ab-security-shield' ),
+			'setup_wizard_skipped'          => __( 'Setup wizard skipped', 'ab-security-shield' ),
 		);
 	}
 
@@ -324,6 +327,9 @@ class ActivityLog {
 				'backup_deleted',
 				'backup_imported',
 				'backup_downloaded',
+				'setup_wizard_step',
+				'setup_wizard_completed',
+				'setup_wizard_skipped',
 			);
 		}
 

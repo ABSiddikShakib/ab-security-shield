@@ -2,7 +2,7 @@
 
 Lightweight WordPress security plugin for small business and WooCommerce sites, by [AB Siddik Shakib](https://absiddikshakib.com/).
 
-> **Status: 2.3.8.** Tested on a local WordPress 7.2 install (including WooCommerce 11.3.2 and Elementor 4.4.3) and with the official Plugin Check tool. As with any security plugin, test on staging first and keep a current backup.
+> **Status: 2.3.9.** Tested on a local WordPress 7.2 install (including WooCommerce 11.3.2 and Elementor 4.4.3) and with the official Plugin Check tool. As with any security plugin, test on staging first and keep a current backup.
 
 ## Features
 
@@ -24,6 +24,7 @@ Lightweight WordPress security plugin for small business and WooCommerce sites, 
 - **Central management** — hub/agent roles (standalone by default): pair client sites with a one-time code, see health/version/counts for every site on one dashboard, hourly refresh, push settings profiles (secrets/central keys never pushed), trigger scans in bulk, transition email alerts. HMAC-signed requests, replay-protected, SSRF-guarded hub requests (public HTTPS; staging toggle for local sites), counts only leave client sites. A paired hub is highly privileged — protect it and revoke on agents when retired. `ABSS_DISABLE_CENTRAL` bypass.
 - **Opt-in auto-update of vulnerable plugins** (off by default) — WordPress.org fixing packages only, gated (exclude list, delay, major-jump/themes opt-in, maintenance hour), logged and emailed, no automatic rollback.
 - **Backup / restore** — manual + scheduled (daily/weekly, off by default) database/files/full backups (wp-content plugins/themes/uploads/mu-plugins; caches/symlinks/over-cap files skipped and reported) as hash-manifested zips in protected `wp-content/abss-backups/` storage, retention (default newest 5), optional passphrase encryption for manual backups (AES-256-GCM + PBKDF2; passphrase never stored, lost = unrecoverable), hash-verified download, verified import, and typed-confirmation restore with full archive/SQL validation, pre-restore safety backup and maintenance mode. Pre-auto-update backup on by default (update skipped if it fails). Limits: PHP time/memory/disk on large sites, same table prefix required, file restore never deletes newer files, wp-config/core not included, on-server storage is not off-site backup — download copies and keep host-level backups.
+- **Guided setup wizard + suggested next steps** — nine steps (site-type presets Blog/WooCommerce/Agency/Custom with exact change preview, login/2FA, WAF monitor-first, bot/CAPTCHA provider, malware scan + first scan, backup schedule/retention, email alerts + test, central role, finish summary); fresh installs open it after activation, existing installs get a dismissible banner once (never forced), every step skippable, progress resumes, re-runnable from the dashboard, changes via the validated settings path and activity-logged, secrets never in wizard state/logs. Dashboard checklist tracks enrol-2FA, monitor→block switches, first scan/backup and backup schedule with direct links and dismiss.
 - **Honest dashboard** — real configured state per module, no invented security score.
 
 ## Requirements
@@ -32,9 +33,9 @@ Lightweight WordPress security plugin for small business and WooCommerce sites, 
 - PHP 8.1+
 - Multisite: per-site settings/state, no network-admin UI; configure each site separately
 
-## Upgrade / rollback (2.3.8)
+## Upgrade / rollback (2.3.9)
 
-Security hardening release — update promptly. Updating preserves settings and needs no migration. Backup import/restore now refuses zip-bomb archives before extraction and only restores this site's prefixed tables (all-tables backups containing other tables need host tools to restore); central pairing/revoke are atomic; SSRF guard blocks more special IP ranges; multisite network deactivation/uninstall cleans every subsite; settings reads are cached per request; bot protection defaults to monitor on fresh installs only (saved mode kept). Rollback: restore the 2.3.7 plugin files (the fixed issues return; no data changes to undo).
+Adds the guided setup wizard and dashboard suggested-next-steps checklist. Updating preserves settings and needs no migration; existing installs see a dismissible setup banner once, fresh installs open the wizard after activation (Skip setup always available). Rollback: restore the 2.3.8 plugin files (wizard progress state is ignored by the older version).
 
 ## Installation
 

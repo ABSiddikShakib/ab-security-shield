@@ -61,6 +61,7 @@ $abss_uninstall_options = array(
 	'abss_vuln_auto_update_lock',
 	'abss_backup_state',
 	'abss_backup_lock',
+	'abss_setup_wizard',
 );
 
 $abss_uninstall_hooks = array(

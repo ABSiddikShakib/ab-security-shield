@@ -64,7 +64,8 @@ check( 'database submenu registered', 'ab-security-shield-database' === $menus[6
 check( 'sessions submenu registered', 'ab-security-shield-sessions' === $menus[7]['slug'] );
 check( 'central submenu registered', 'ab-security-shield-central' === $menus[8]['slug'] );
 check( 'backup submenu registered', 'ab-security-shield-backup' === $menus[9]['slug'] );
-check( 'settings submenu registered', 'ab-security-shield-settings' === $menus[10]['slug'] );
+check( 'setup wizard hidden page registered', 'ab-security-shield-setup' === $menus[10]['slug'] );
+check( 'settings submenu registered', 'ab-security-shield-settings' === $menus[11]['slug'] );
 check(
 	'all menus require manage_options',
 	array_reduce(

@@ -4,11 +4,11 @@ Tags: security, firewall, waf, login protection, hardening
 Requires at least: 6.5
 Tested up to: 7.2
 Requires PHP: 8.1
-Stable tag: 2.3.8
+Stable tag: 2.3.9
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
-Lightweight security: WAF, CAPTCHA, login protection, passkeys/TOTP, hardening, malware scan, central management, backup/restore.
+Lightweight security: guided setup wizard, WAF, CAPTCHA, login protection, passkeys/TOTP, hardening, malware scan, central management, backup/restore.
 
 == Description ==
 
@@ -21,6 +21,7 @@ AB Security Shield is a lightweight security plugin for small business and WooCo
 * **Scans (report only):** malware scan against WordPress.org plugin checksums plus local signatures, core file integrity, known-vulnerability alerts using your own WPScan token, and database health checks. Quarantine and cleanup are manual. Optional auto-update of vulnerable plugins is off by default.
 * **Backup / restore:** manual and scheduled database/files/full backups, optional passphrase encryption (AES-256-GCM), hash-verified restore with a pre-restore safety backup.
 * **Central management:** manage paired client sites from one hub (standalone by default); only counts and version numbers leave a client site, never secrets.
+* **Guided setup:** a nine-step setup wizard on fresh installs (site-type presets with an exact change preview, login/2FA, firewall, bot protection, scans, backup, email alerts, central management) — every step can be skipped, progress is saved, and the dashboard keeps a suggested-next-steps checklist with direct links. Existing installs get a dismissible banner once, never a forced redirect.
 * **Visibility:** hash-chained activity log, throttled email alerts, suspicious-activity correlation and a weekly email security report. Optional signed feeds/watchdog are off by default, no built-in endpoint.
 
 Honest limits: this is an in-plugin firewall, not a server-level firewall; scanning is bounded and cannot catch every payload; it never removes malware automatically. Test on staging first and keep a current backup. Multisite settings are per-site. See the FAQ for detail and lockout recovery.
@@ -29,7 +30,7 @@ Honest limits: this is an in-plugin firewall, not a server-level firewall; scann
 
 1. Upload the `ab-security-shield` folder to `/wp-content/plugins/`, or install the zip from Plugins > Add New > Upload Plugin.
 2. Activate the plugin.
-3. Open Security Shield in wp-admin, review the dashboard module checklist, and send a test alert email from Settings.
+3. Follow the setup wizard that opens after activation (or skip it — re-run any time from Security Shield > Dashboard > Run setup wizard), review the dashboard module checklist, and send a test alert email from Settings.
 4. Leave the WAF and bot protection in monitor mode first; review activity-log entries and bot counters before switching either to block mode.
 5. Test on staging before using on a live site, and keep a current backup. On multisite, configure each site separately.
 
@@ -42,6 +43,7 @@ Honest limits: this is an in-plugin firewall, not a server-level firewall; scann
 5. Central management: standalone by default; choose Hub or Agent and pair client sites with a one-time code. Only counts leave a client site.
 6. Backup / restore: manual database, files or full backups with optional passphrase encryption; scheduled backups are off by default.
 7. Vulnerabilities: core, plugins and themes checked against WPScan with your own API token; auto-update of vulnerable plugins is off by default.
+8. Setup wizard: nine guided steps with safe recommendations, exact preset change previews, skip on every step and a suggested-next-steps checklist.
 
 == Frequently Asked Questions ==
 
@@ -133,9 +135,9 @@ It is off by default. Enable the vulnerability check with your WPScan token, the
 
 Open Security Shield > Backup to create a manual backup (full, database-only or files-only; optionally passphrase-encrypted), download/delete stored backups, import a backup archive for verification, or restore one. Settings > Backup controls the schedule (off/daily/weekly), default type, retention (newest kept, default 5), per-file size cap, all-tables opt-in, the pre-auto-update safety backup and scheduled-result emails. Archives live in wp-content/abss-backups/ with deny-all protection; on nginx add a server deny rule for that path (shown on the Backup page). Restore requires typing RESTORE, verifies every hash and every SQL statement before changing anything, creates a pre-restore safety backup first (aborting if that fails), and enables maintenance mode while it runs. Database restore needs the same table prefix as the backup and only ever touches this site's prefixed tables (backups containing other tables, e.g. from the all-tables option, are refused — restore those with host tools); import refuses zip-bomb archives before extraction; file restore never deletes newer files and never touches wp-config.php/core (not included in backups). Limits: PHP time/memory/disk on large sites, no off-site storage built in (download copies yourself), scheduled backups are unencrypted, encrypted backups are unrecoverable without the passphrase, and a failed database restore can be partial (MySQL DDL commits immediately) — restore the safety backup to go back. Keep host-level backups too.
 
-= How do I upgrade to 2.3.8, and how do I roll back? =
+= How do I upgrade to 2.3.9, and how do I roll back? =
 
-Back up files and database first, then update the plugin zip as usual. 2.3.8 is a security hardening release — update promptly. Existing settings are preserved and no migration runs. Behaviour notes: backup import/restore now refuses oversized/hostile archives before extraction and only restores tables with this site's own prefix (a backup made with "All database tables" that contains other tables can no longer be restored by this plugin — use host tools for those); central pairing/revoke are race-safe, so a revoked hub secret cannot come back; feed/hub outbound requests refuse more special IP ranges (CGNAT, documentation, NAT64-embedded metadata and similar) even with the staging toggle on; network uninstall/deactivation now cleans every subsite; bot protection defaults to monitor mode only on fresh installs — your saved mode is kept. To roll back, restore the 2.3.7 plugin folder/zip from your backup; no data changes need undoing, but the fixed issues return.
+Back up files and database first, then update the plugin zip as usual. 2.3.9 adds the guided setup wizard and dashboard suggested-next-steps checklist; existing settings are preserved and no migration runs. Existing installs see a dismissible setup banner once (never a forced redirect); fresh installs open the wizard after activation, and Skip setup is always available. Wizard changes go through the same validated settings save as the Settings screen, presets never enable risky options, and CAPTCHA secrets are never stored in wizard state or logs. To roll back, restore the 2.3.8 plugin folder/zip from your backup; wizard progress state is ignored by the older version.
 
 == Privacy ==
 
@@ -162,6 +164,9 @@ Central management contacts only client sites the hub administrator paired (thei
 Bot protection CAPTCHA providers (only when the owner selects Turnstile, hCaptcha or reCAPTCHA and saves keys; the built-in question contacts nothing): the visitor browser loads the provider script (Cloudflare challenges.cloudflare.com, hCaptcha js.hcaptcha.com, or Google www.google.com/recaptcha) on covered forms when a CAPTCHA is shown, and this server sends the response token, the owner-configured secret key and the visitor IP address to the provider's siteverify endpoint (https://challenges.cloudflare.com/turnstile/v0/siteverify, https://api.hcaptcha.com/siteverify or https://www.google.com/recaptcha/api/siteverify) to verify it. The test-keys button sends a dummy token the same way. Provider privacy/terms: Cloudflare https://www.cloudflare.com/privacypolicy/ , hCaptcha https://www.hcaptcha.com/privacy , Google https://policies.google.com/privacy .
 
 == Upgrade Notice ==
+
+= 2.3.9 =
+Guided setup wizard with site-type presets, skip-any-step flow and a dashboard suggested-next-steps checklist. Existing installs get a dismissible banner once; settings preserved.
 
 = 2.3.8 =
 Security hardening — update promptly. Backup import guards, race-safe central pairing/revoke, wider SSRF blocking, multisite uninstall cleanup; bot protection defaults to monitor on fresh installs (saved mode kept). Settings preserved.
@@ -193,6 +198,10 @@ Atomic rate limits, signed rule/threat feeds (off, no built-in endpoint), watchd
 == Changelog ==
 
 Recent releases only; the full changelog for every version is on GitHub: https://github.com/ABSiddikShakib/ab-security-shield
+
+= 2.3.9 =
+* New: guided setup wizard (fresh installs open it after activation; existing installs get a dismissible banner once, never a forced redirect) — site-type presets (Blog/WooCommerce/Agency/Custom) with an exact settings-change preview, then login protection + 2FA/passkey suggestions, WAF monitor-first guidance, bot protection/CAPTCHA provider choice, malware scan schedule + first scan, backup schedule/retention, email alerts with test send, central management role, and a finish summary. Every step can be skipped, progress resumes, applied changes are activity-logged, and secrets are never stored in wizard state.
+* New: dashboard "Suggested next steps" checklist (run wizard, enrol 2FA, switch WAF/bot to block after monitor review, first scan/backup, backup schedule) with direct links and per-item dismiss.
 
 = 2.3.8 =
 * Security: backup import/restore refuses zip-bomb archives before extraction (entry/size/ratio/disk caps, capped streaming) and only restores this site's prefixed tables with literal-VALUES inserts; central pairing/revoke are atomic (no code reuse, revoked secrets cannot resurrect); SSRF guard blocks CGNAT/documentation/benchmarking/multicast/NAT64-embedded and other special ranges.

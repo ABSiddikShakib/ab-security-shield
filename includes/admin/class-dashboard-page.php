@@ -67,6 +67,18 @@ class DashboardPage {
 				</div>
 			<?php endif; ?>
 
+			<div class="abss-card abss-suggested-steps">
+				<h2><?php echo esc_html__( 'Suggested next steps', 'ab-security-shield' ); ?></h2>
+				<p><?php echo esc_html__( 'Guided suggestions based on how this site is configured right now. Each item links straight to where to click; dismiss any suggestion you do not want.', 'ab-security-shield' ); ?></p>
+				<?php SetupWizardPage::render_checklist( get_current_user_id() ); ?>
+				<p>
+					<a class="button button-primary" href="<?php echo esc_url( SetupWizardPage::url() ); ?>">
+						<?php echo esc_html__( 'Run setup wizard', 'ab-security-shield' ); ?>
+					</a>
+					<span class="description"><?php echo esc_html__( 'Nine guided steps (site type, login/2FA, firewall, bot protection, scans, backup, email, central management) — every step can be skipped.', 'ab-security-shield' ); ?></span>
+				</p>
+			</div>
+
 			<div class="abss-grid">
 				<?php foreach ( $items as $item ) : ?>
 					<div class="abss-card">

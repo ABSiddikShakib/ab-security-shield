@@ -85,3 +85,70 @@
 		grid-template-columns: 1fr;
 	}
 }
+
+.abss-suggested-steps {
+	margin: 16px 0;
+}
+
+.abss-checklist {
+	margin: 0 0 12px;
+}
+
+.abss-checklist li {
+	margin: 0 0 10px;
+}
+
+.abss-checklist-done {
+	color: #50575e;
+}
+
+.abss-wizard-progress {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 4px 14px;
+	margin: 12px 0 4px;
+	padding: 0;
+	list-style: none;
+}
+
+.abss-wizard-progress li {
+	margin: 0 14px 4px 0;
+}
+
+.abss-wizard-progress .abss-wizard-current a {
+	font-weight: 700;
+	text-decoration: underline;
+}
+
+.abss-wizard-card {
+	max-width: 860px;
+	margin: 16px 0;
+}
+
+.abss-wizard-option {
+	margin: 0 0 12px;
+}
+
+.abss-wizard-diff {
+	margin: 0 0 16px 24px;
+	max-width: 760px;
+}
+
+.abss-wizard-actions {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 8px;
+	margin-top: 20px;
+}
+
+.abss-wizard-actions .button {
+	margin-right: 8px;
+}
+
+.abss-wizard-changes {
+	margin: 0;
+}
+
+.abss-wizard-skipall {
+	margin-top: 16px;
+}

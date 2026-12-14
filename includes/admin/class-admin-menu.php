@@ -113,6 +113,13 @@ class AdminMenu {
 	private $backup_page;
 
 	/**
+	 * Setup wizard page object.
+	 *
+	 * @var SetupWizardPage
+	 */
+	private $setup_wizard_page;
+
+	/**
 	 * Page hooks returned by WordPress, used to load assets only
 	 * on this plugin's screens.
 	 *
@@ -135,6 +142,7 @@ class AdminMenu {
 		$this->sessions_page       = new SessionsPage();
 		$this->central_page        = new CentralPage();
 		$this->backup_page         = new BackupPage();
+		$this->setup_wizard_page   = new SetupWizardPage();
 	}
 
 	/**
@@ -171,6 +179,9 @@ class AdminMenu {
 		add_action( 'admin_post_abss_backup_delete', array( $this->backup_page, 'handle_delete' ) );
 		add_action( 'admin_post_abss_backup_download', array( $this->backup_page, 'handle_download' ) );
 		add_action( 'admin_post_abss_backup_import', array( $this->backup_page, 'handle_import' ) );
+		add_action( 'admin_post_abss_setup_wizard', array( $this->setup_wizard_page, 'handle' ) );
+		add_action( 'admin_post_abss_setup_wizard_dismiss', array( $this->setup_wizard_page, 'handle_dismiss' ) );
+		$this->setup_wizard_page->register();
 	}
 
 	/**
@@ -270,6 +281,17 @@ class AdminMenu {
 			array( $this->backup_page, 'render' )
 		);
 
+		// Hidden page: reachable from the banner, dashboard
+		// card and finish summary, not from the menu itself.
+		$setup_hook = add_submenu_page(
+			null,
+			__( 'Setup Wizard', 'ab-security-shield' ),
+			__( 'Setup Wizard', 'ab-security-shield' ),
+			self::CAPABILITY,
+			SetupWizardPage::SLUG,
+			array( $this->setup_wizard_page, 'render' )
+		);
+
 		$settings_hook = add_submenu_page(
 			self::DASHBOARD_SLUG,
 			__( 'Security Shield Settings', 'ab-security-shield' ),
@@ -290,7 +312,7 @@ class AdminMenu {
 			array( $this->dashboard_page, 'render' )
 		);
 
-		$this->page_hooks = array_filter( array( $dashboard_hook, $lockouts_hook, $activity_hook, $integrity_hook, $malware_hook, $vuln_hook, $database_hook, $sessions_hook, $central_hook, $backup_hook, $settings_hook ) );
+		$this->page_hooks = array_filter( array( $dashboard_hook, $lockouts_hook, $activity_hook, $integrity_hook, $malware_hook, $vuln_hook, $database_hook, $sessions_hook, $central_hook, $backup_hook, $settings_hook, $setup_hook ) );
 	}
 
 	/**
