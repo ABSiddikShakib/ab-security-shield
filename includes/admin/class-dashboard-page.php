@@ -1,0 +1,317 @@
+<?php
+/**
+ * Dashboard page: honest protection checklist.
+ *
+ * Login protection, hardening, activity log and file integrity
+ * are active;
+ * every other module shows
+ * its real configured state from Settings plus the phase it
+ * arrives in. Nothing claims protection is active before it is
+ * built, and there is deliberately no invented "security score".
+ *
+ * @package ABSecurityShield
+ */
+
+namespace ABSecurityShield\Admin;
+
+use ABSecurityShield\ActivityLog;
+use ABSecurityShield\FileIntegrity;
+use ABSecurityShield\EmailAlerts;
+use ABSecurityShield\VulnerabilityCheck;
+use ABSecurityShield\LoginProtection;
+use ABSecurityShield\Settings;
+
+defined( 'ABSPATH' ) || exit;
+
+/**
+ * Renders the dashboard checklist.
+ */
+class DashboardPage {
+
+	/**
+	 * Render the dashboard.
+	 *
+	 * @return void
+	 */
+	public function render() {
+		if ( ! current_user_can( AdminMenu::CAPABILITY ) ) {
+			wp_die( esc_html__( 'You do not have permission to view this page.', 'ab-security-shield' ) );
+		}
+
+		$settings = Settings::all();
+		$items    = $this->checklist_items( $settings );
+
+		?>
+		<div class="wrap abss-wrap">
+			<h1><?php echo esc_html__( 'AB Security Shield', 'ab-security-shield' ); ?></h1>
+
+			<div class="notice notice-warning">
+				<p>
+					<strong><?php echo esc_html__( 'Pre-release build — all modules are active: login protection, hardening, activity log, file integrity, vulnerability check, email alerts and two-factor authentication.', 'ab-security-shield' ); ?></strong>
+					<?php echo esc_html__( 'This dashboard shows how the plugin is configured. Each module switches on in its build phase, listed on its card. Do not rely on this build to protect a live site yet.', 'ab-security-shield' ); ?>
+				</p>
+			</div>
+
+			<div class="abss-grid">
+				<?php foreach ( $items as $item ) : ?>
+					<div class="abss-card">
+						<h2><?php echo esc_html( $item['label'] ); ?></h2>
+						<p class="abss-status">
+							<span class="abss-pill <?php echo $item['configured'] ? 'abss-pill-on' : 'abss-pill-off'; ?>">
+								<?php echo esc_html( $item['configured'] ? __( 'Configured on', 'ab-security-shield' ) : __( 'Configured off', 'ab-security-shield' ) ); ?>
+							</span>
+							<?php if ( ! empty( $item['active'] ) ) : ?>
+								<span class="abss-pill abss-pill-on">
+									<?php echo esc_html( $item['configured'] ? __( 'Active', 'ab-security-shield' ) : __( 'Switched off', 'ab-security-shield' ) ); ?>
+								</span>
+							<?php else : ?>
+								<span class="abss-pill abss-pill-phase">
+									<?php
+									/* translators: %d: build phase number. */
+									echo esc_html( sprintf( __( 'Coming in Phase %d', 'ab-security-shield' ), $item['phase'] ) );
+									?>
+								</span>
+							<?php endif; ?>
+						</p>
+						<p><?php echo esc_html( $item['description'] ); ?></p>
+						<p class="abss-detail"><?php echo esc_html( $item['detail'] ); ?></p>
+						<p>
+							<a href="<?php echo esc_url( $this->settings_url( $item['section'] ) ); ?>">
+								<?php echo esc_html__( 'Configure', 'ab-security-shield' ); ?>
+							</a>
+						</p>
+					</div>
+				<?php endforeach; ?>
+			</div>
+
+			<?php
+			// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only status flag after a nonce-verified test-email redirect; value only compared, never output.
+			$test_alert = isset( $_GET['abss-test-alert'] ) ? sanitize_text_field( wp_unslash( $_GET['abss-test-alert'] ) ) : '';
+			?>
+			<?php if ( 'sent' === $test_alert ) : ?>
+				<div class="notice notice-success is-dismissible">
+					<p><?php echo esc_html__( 'Test alert sent. Check the inbox (and spam folder) for the configured recipient.', 'ab-security-shield' ); ?></p>
+				</div>
+			<?php elseif ( 'failed' === $test_alert ) : ?>
+				<div class="notice notice-error is-dismissible">
+					<p><?php echo esc_html__( 'Test alert could not be sent. Check the recipient address and site mail delivery (an SMTP plugin is often needed).', 'ab-security-shield' ); ?></p>
+				</div>
+			<?php endif; ?>
+
+			<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
+				<input type="hidden" name="action" value="abss_send_test_alert" />
+				<?php wp_nonce_field( 'abss_send_test_alert' ); ?>
+				<?php submit_button( __( 'Send test alert email', 'ab-security-shield' ), 'secondary', 'submit', false ); ?>
+			</form>
+
+			<p class="abss-meta">
+				<?php
+				/* translators: 1: plugin version, 2: PHP version. */
+				echo esc_html( sprintf( __( 'Plugin version %1$s · PHP %2$s', 'ab-security-shield' ), ABSS_VERSION, PHP_VERSION ) );
+				?>
+			</p>
+		</div>
+		<?php
+	}
+
+	/**
+	 * Build the checklist from real settings values.
+	 *
+	 * @param array<string,mixed> $settings Current settings.
+	 * @return array<int,array<string,mixed>>
+	 */
+	private function checklist_items( array $settings ) {
+		$hardening_keys = array(
+			'hardening_hide_wp_version',
+			'hardening_block_author_enumeration',
+			'hardening_restrict_rest_users',
+			'hardening_strong_admin_passwords',
+			'hardening_security_headers',
+			'hardening_disable_xmlrpc',
+			'hardening_disable_file_editor',
+			'hardening_disable_app_passwords',
+			'hardening_csp_report_only',
+		);
+
+		$hardening_selected = 0;
+		foreach ( $hardening_keys as $key ) {
+			if ( ! empty( $settings[ $key ] ) ) {
+				++$hardening_selected;
+			}
+		}
+
+		$alerts_email = '' !== $settings['alerts_email']
+			? $settings['alerts_email']
+			: (string) get_option( 'admin_email', '' );
+
+		return array(
+			array(
+				'label'       => __( 'Login protection', 'ab-security-shield' ),
+				'configured'  => (bool) $settings['login_protection_enabled'] && ! LoginProtection::is_bypassed(),
+				'active'      => true,
+				'phase'       => 2,
+				'section'     => 'login',
+				'description' => __( 'Limits failed logins and locks out attackers, with an IP allowlist for trusted admins.', 'ab-security-shield' ),
+				'detail'      => LoginProtection::is_bypassed()
+					? __( 'Bypassed by the ABSS_DISABLE_LOGIN_PROTECTION constant in wp-config.php.', 'ab-security-shield' )
+					: sprintf(
+						/* translators: 1: maximum failed attempts, 2: lockout minutes, 3: current lockouts. */
+						__( 'Lockout after %1$d failed attempts for %2$d minutes. Current lockouts: %3$d.', 'ab-security-shield' ),
+						$settings['login_max_attempts'],
+						$settings['login_lockout_minutes'],
+						( new LoginProtection() )->count_current_lockouts()
+					),
+			),
+			array(
+				'label'       => __( 'Hardening', 'ab-security-shield' ),
+				'configured'  => $hardening_selected > 0,
+				'active'      => true,
+				'phase'       => 3,
+				'section'     => 'hardening',
+				'description' => __( 'Safe, reversible site hardening. Risky options stay off until you turn them on.', 'ab-security-shield' ),
+				'detail'      => sprintf(
+					/* translators: 1: selected options, 2: total options. */
+					__( '%1$d of %2$d hardening options selected.', 'ab-security-shield' ),
+					$hardening_selected,
+					count( $hardening_keys )
+				),
+			),
+			array(
+				'label'       => __( 'File integrity', 'ab-security-shield' ),
+				'configured'  => (bool) $settings['file_integrity_enabled'],
+				'active'      => true,
+				'phase'       => 5,
+				'section'     => 'scans',
+				'description' => __( 'Checks WordPress core files against official checksums and reports changed files.', 'ab-security-shield' ),
+				'detail'      => $this->file_integrity_detail( $settings ),
+			),
+			array(
+				'label'       => __( 'Vulnerability check', 'ab-security-shield' ),
+				'configured'  => (bool) $settings['vulnerability_check_enabled'] && '' !== $settings['vulnerability_api_key'],
+				'active'      => true,
+				'phase'       => 6,
+				'section'     => 'scans',
+				'description' => __( 'Warns about known vulnerable plugins and themes. Needs your own API key.', 'ab-security-shield' ),
+				'detail'      => $this->vulnerability_detail( $settings ),
+			),
+			array(
+				'label'       => __( 'Activity log', 'ab-security-shield' ),
+				'configured'  => (bool) $settings['activity_log_enabled'],
+				'active'      => true,
+				'phase'       => 4,
+				'section'     => 'log',
+				'description' => __( 'Records logins, user changes, plugin changes and other security events.', 'ab-security-shield' ),
+				'detail'      => sprintf(
+					/* translators: 1: days log entries are kept, 2: total recorded events. */
+					__( 'Entries kept for %1$d days. Events recorded: %2$d.', 'ab-security-shield' ),
+					$settings['activity_log_retention_days'],
+					( new ActivityLog() )->count_events()
+				),
+			),
+			array(
+				'label'       => __( 'Email alerts', 'ab-security-shield' ),
+				'configured'  => (bool) $settings['alerts_enabled'],
+				'active'      => true,
+				'phase'       => 7,
+				'section'     => 'alerts',
+				'description' => __( 'Emails you about serious events only, throttled so an attack cannot flood your inbox.', 'ab-security-shield' ),
+				'detail'      => sprintf(
+					/* translators: 1: alert recipient, 2: throttle minutes. */
+					__( 'Alerts go to %1$s, at most one per type every %2$d minutes, capped daily.', 'ab-security-shield' ),
+					$alerts_email,
+					(int) $settings['alerts_throttle_minutes']
+				),
+			),
+			array(
+				'label'       => __( 'Two-factor authentication', 'ab-security-shield' ),
+				'configured'  => (bool) $settings['two_factor_enabled'],
+				'active'      => true,
+				'phase'       => 9,
+				'section'     => 'two_factor',
+				'description' => __( 'Authenticator-app codes for enrolled users, entered on the login form. Enrol from your profile screen.', 'ab-security-shield' ),
+				'detail'      => $settings['two_factor_enabled']
+					? ( $settings['two_factor_require_admins']
+						? __( 'Required for administrators.', 'ab-security-shield' )
+						: __( 'Optional per user.', 'ab-security-shield' ) )
+					: __( 'Switched off. Enable it in settings, then enrol from your profile.', 'ab-security-shield' ),
+			),
+		);
+	}
+
+	/**
+	 * File integrity card detail: schedule plus last result.
+	 *
+	 * @param array<string,mixed> $settings Current settings.
+	 * @return string
+	 */
+	private function file_integrity_detail( array $settings ) {
+		$state = ( new FileIntegrity() )->get_state();
+
+		if ( 'complete' === $state['status'] ) {
+			$issues = (int) $state['counts']['modified'] + (int) $state['counts']['missing'] + (int) $state['counts']['unexpected'];
+			return sprintf(
+				/* translators: 1: scan schedule, 2: issue count, 3: files checked. */
+				__( 'Scheduled: %1$s. Last scan: %2$d issues in %3$d files. See File Integrity page.', 'ab-security-shield' ),
+				$settings['file_integrity_schedule'],
+				$issues,
+				(int) $state['checked']
+			);
+		}
+
+		if ( 'error' === $state['status'] ) {
+			return __( 'Last scan could not verify: official checksums could not be downloaded.', 'ab-security-shield' );
+		}
+
+		if ( 'running' === $state['status'] ) {
+			return __( 'Scan in progress. See File Integrity page.', 'ab-security-shield' );
+		}
+
+		return sprintf(
+			/* translators: %s: scan schedule, e.g. daily. */
+			__( 'Scheduled: %s. No scan has run yet.', 'ab-security-shield' ),
+			$settings['file_integrity_schedule']
+		);
+	}
+
+	/**
+	 * Vulnerability card detail from the last check state.
+	 *
+	 * @param array<string,mixed> $settings Current settings.
+	 * @return string
+	 */
+	private function vulnerability_detail( array $settings ) {
+		if ( '' === $settings['vulnerability_api_key'] ) {
+			return __( 'No WPScan API token saved yet.', 'ab-security-shield' );
+		}
+
+		if ( ! $settings['vulnerability_check_enabled'] ) {
+			return __( 'API token saved (never shown), but the check is switched off.', 'ab-security-shield' );
+		}
+
+		$state = ( new VulnerabilityCheck() )->get_state();
+
+		if ( 'never' === $state['status'] || 0 === (int) $state['last_run'] ) {
+			return __( 'No check has run yet. See Vulnerabilities page.', 'ab-security-shield' );
+		}
+
+		return sprintf(
+			/* translators: 1: vulnerable count, 2: not-checked count. */
+			__( 'Last check: %1$d vulnerable, %2$d not checked. See Vulnerabilities page.', 'ab-security-shield' ),
+			(int) $state['counts']['vulnerable'],
+			(int) $state['counts']['unknown'] + (int) $state['counts']['deferred']
+		);
+	}
+
+	/**
+	 * URL of a settings section.
+	 *
+	 * @param string $section Section key.
+	 * @return string
+	 */
+	private function settings_url( $section ) {
+		return add_query_arg(
+			array( 'page' => AdminMenu::SETTINGS_SLUG ),
+			admin_url( 'admin.php' )
+		) . '#abss-section-' . $section;
+	}
+}

@@ -1,0 +1,580 @@
+<?php
+/**
+ * Login protection: failed-login counting and lockouts.
+ *
+ * Lockouts are keyed by IP address + username, never username
+ * alone, so an attacker cannot lock the real admin out from a
+ * different IP. The IP comes from REMOTE_ADDR only; forwarded
+ * headers are never trusted because they can be spoofed.
+ *
+ * Emergency bypass: define ABSS_DISABLE_LOGIN_PROTECTION as true
+ * in wp-config.php and this module registers no auth hooks.
+ *
+ * @package ABSecurityShield
+ */
+
+namespace ABSecurityShield;
+
+use WP_Error;
+
+defined( 'ABSPATH' ) || exit;
+
+/**
+ * Counts failed logins and enforces lockouts.
+ */
+class LoginProtection {
+
+	/**
+	 * Current database schema version for the login attempts table.
+	 */
+	const DB_VERSION = 1;
+
+	/**
+	 * Option storing the installed schema version.
+	 */
+	const DB_VERSION_OPTION = 'abss_db_version';
+
+	/**
+	 * Error codes that count toward a lockout.
+	 *
+	 * @var string[]
+	 */
+	const COUNTABLE_ERRORS = array(
+		'invalid_username',
+		'invalid_email',
+		'incorrect_password',
+		'empty_password',
+	);
+
+	/**
+	 * Hard cap on stored rows, so rotating-IP attacks cannot grow
+	 * the table without bound. Oldest unlocked rows go first.
+	 */
+	const MAX_ROWS = 5000;
+
+	/**
+	 * Rows older than this many days are pruned on write.
+	 */
+	const RETENTION_DAYS = 7;
+
+	/**
+	 * Clock callback returning a Unix timestamp. Injectable for tests.
+	 *
+	 * @var callable|null
+	 */
+	private $clock;
+
+	/**
+	 * Constructor.
+	 *
+	 * @param callable|null $clock Optional clock for tests.
+	 */
+	public function __construct( $clock = null ) {
+		$this->clock = $clock;
+	}
+
+	/**
+	 * Register auth hooks, unless the emergency bypass is set.
+	 *
+	 * The authenticate filter runs at priority 30, after core
+	 * credential checks (priority 20): returning an error earlier
+	 * would be overridden by core returning the user on a correct
+	 * password. At 30 a lockout rejects even correct passwords.
+	 *
+	 * @return void
+	 */
+	public function register() {
+		self::ensure_table_if_needed();
+
+		if ( self::is_bypassed() ) {
+			return;
+		}
+
+		add_filter( 'authenticate', array( $this, 'check_authentication' ), 30, 3 );
+		add_action( 'wp_login_failed', array( $this, 'record_failure' ), 10, 2 );
+		add_action( 'wp_login', array( $this, 'record_success' ), 10, 2 );
+	}
+
+	/**
+	 * Whether the emergency bypass constant is set.
+	 *
+	 * @return bool
+	 */
+	public static function is_bypassed() {
+		return defined( 'ABSS_DISABLE_LOGIN_PROTECTION' ) && ABSS_DISABLE_LOGIN_PROTECTION;
+	}
+
+	/**
+	 * Whether login protection is switched on in settings.
+	 *
+	 * @return bool
+	 */
+	public function is_enabled() {
+		return ! self::is_bypassed() && (bool) Settings::get( 'login_protection_enabled', true );
+	}
+
+	/**
+	 * Authenticate filter: enforce lockouts and generic errors.
+	 *
+	 * @param mixed  $user     WP_User, WP_Error or null from earlier handlers.
+	 * @param string $username Submitted username or email.
+	 * @param string $password Submitted password (never logged or stored).
+	 * @return mixed WP_User on success, WP_Error on failure/lockout.
+	 */
+	public function check_authentication( $user, $username, $password ) { // phpcs:ignore Generic.CodeAnalysis.UnusedFunctionParameter.FoundAfterLastUsed -- Password is part of the authenticate filter signature; it is deliberately never read, logged or stored.
+		if ( ! $this->is_enabled() || ! is_string( $username ) || '' === trim( $username ) ) {
+			return $user;
+		}
+
+		$ip = self::current_ip();
+
+		if ( '' === $ip || $this->is_allowlisted( $ip ) ) {
+			return $user;
+		}
+
+		if ( $this->is_locked( $ip, $username ) ) {
+			return new WP_Error(
+				'abss_login_locked',
+				__( 'Too many failed login attempts. Please try again later.', 'ab-security-shield' )
+			);
+		}
+
+		// Generic credential errors: never reveal whether the
+		// username exists. The error code is preserved for counting.
+		if ( $user instanceof WP_Error ) {
+			$code = $user->get_error_code();
+
+			if ( in_array( $code, array( 'invalid_username', 'invalid_email', 'incorrect_password' ), true ) ) {
+				return new WP_Error(
+					$code,
+					__( 'Invalid username or password.', 'ab-security-shield' )
+				);
+			}
+		}
+
+		return $user;
+	}
+
+	/**
+	 * Record a failed login (wp_login_failed action).
+	 *
+	 * Attempts during an active lockout are not counted, so an
+	 * attacker cannot keep extending someone else's lockout.
+	 *
+	 * @param string $username Submitted username or email.
+	 * @param mixed  $error    WP_Error from the failed authentication.
+	 * @return bool Whether the failure was counted.
+	 */
+	public function record_failure( $username, $error = null ) {
+		if ( ! $this->is_enabled() || ! is_string( $username ) || '' === trim( $username ) ) {
+			return false;
+		}
+
+		if ( $error instanceof WP_Error && ! in_array( $error->get_error_code(), self::COUNTABLE_ERRORS, true ) ) {
+			return false;
+		}
+
+		$ip = self::current_ip();
+
+		if ( '' === $ip || $this->is_allowlisted( $ip ) ) {
+			return false;
+		}
+
+		$canonical = self::canonical_username( $username );
+		$now       = $this->now();
+		$record    = $this->get_record( $ip, $canonical );
+		$settings  = Settings::all();
+
+		if ( $record && $this->record_is_locked( $record, $now ) ) {
+			return false;
+		}
+
+		$attempts = 1;
+
+		if ( $record ) {
+			$last_attempt = strtotime( $record->last_attempt_at . ' UTC' );
+			$window       = max( 60, (int) $settings['login_lockout_minutes'] * 60 );
+
+			// Failures spaced further apart than the lockout window
+			// start a fresh count instead of accumulating forever.
+			if ( false !== $last_attempt && ( $now - $last_attempt ) <= $window ) {
+				$attempts = (int) $record->attempts + 1;
+			}
+		}
+
+		$locked_until = null;
+
+		if ( $attempts >= (int) $settings['login_max_attempts'] ) {
+			$locked_until = gmdate( 'Y-m-d H:i:s', $now + ( (int) $settings['login_lockout_minutes'] * 60 ) );
+		}
+
+		$this->save_record( $ip, $canonical, $attempts, $locked_until, $now, null === $record );
+		$this->prune( $now );
+
+		if ( null !== $locked_until ) {
+			/**
+			 * Fires when a new login lockout is created.
+			 *
+			 * @param string $ip        Locked IP address.
+			 * @param string $canonical Locked username.
+			 * @param int    $attempts  Failure count that triggered it.
+			 */
+			do_action( 'abss_lockout_created', $ip, $canonical, $attempts );
+		}
+
+		return true;
+	}
+
+	/**
+	 * Clear the failure count after a successful login.
+	 *
+	 * @param string $user_login Username that logged in.
+	 * @param mixed  $user       WP_User object (unused).
+	 * @return void
+	 */
+	public function record_success( $user_login, $user = null ) { // phpcs:ignore Generic.CodeAnalysis.UnusedFunctionParameter.FoundAfterLastUsed -- WP_User is part of the wp_login action signature.
+		if ( self::is_bypassed() || ! is_string( $user_login ) || '' === $user_login ) {
+			return;
+		}
+
+		$ip = self::current_ip();
+
+		if ( '' !== $ip ) {
+			$this->unlock( $ip, $user_login );
+		}
+	}
+
+	/**
+	 * Whether this IP + username is currently locked out.
+	 *
+	 * @param string $ip       IP address.
+	 * @param string $username Submitted username or email.
+	 * @return bool
+	 */
+	public function is_locked( $ip, $username ) {
+		$record = $this->get_record( $ip, self::canonical_username( $username ) );
+
+		return null !== $record && $this->record_is_locked( $record, $this->now() );
+	}
+
+	/**
+	 * Remove a lockout/failure record (admin unlock, login success).
+	 *
+	 * @param string $ip       IP address.
+	 * @param string $username Username or email.
+	 * @return bool Whether a row was deleted.
+	 */
+	public function unlock( $ip, $username ) {
+		global $wpdb;
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom plugin table; values are bound by $wpdb->delete().
+		$deleted = $wpdb->delete(
+			self::table_name(),
+			array(
+				'ip_address' => $ip,
+				'username'   => self::canonical_username( $username ),
+			),
+			array( '%s', '%s' )
+		);
+
+		return false !== $deleted && $deleted > 0;
+	}
+
+	/**
+	 * Currently locked rows, soonest expiry first.
+	 *
+	 * @param int $limit Maximum rows to return.
+	 * @return array<int,object>
+	 */
+	public function current_lockouts( $limit = 100 ) {
+		global $wpdb;
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom plugin table; prepared statement.
+		$rows = $wpdb->get_results(
+			$wpdb->prepare(
+				'SELECT ip_address, username, attempts, locked_until, last_attempt_at FROM %i WHERE locked_until > %s ORDER BY locked_until ASC LIMIT %d',
+				self::table_name(),
+				gmdate( 'Y-m-d H:i:s', $this->now() ),
+				max( 1, min( 500, (int) $limit ) )
+			)
+		);
+
+		return is_array( $rows ) ? $rows : array();
+	}
+
+	/**
+	 * Number of currently locked IP + username pairs.
+	 *
+	 * @return int
+	 */
+	public function count_current_lockouts() {
+		global $wpdb;
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom plugin table; prepared statement.
+		$count = $wpdb->get_var(
+			$wpdb->prepare(
+				'SELECT COUNT(*) FROM %i WHERE locked_until > %s',
+				self::table_name(),
+				gmdate( 'Y-m-d H:i:s', $this->now() )
+			)
+		);
+
+		return (int) $count;
+	}
+
+	/**
+	 * Whether an IP is on the admin allowlist.
+	 *
+	 * @param string $ip IP address.
+	 * @return bool
+	 */
+	public function is_allowlisted( $ip ) {
+		$allowlist = Settings::get( 'login_allowlist', array() );
+
+		return is_array( $allowlist ) && in_array( $ip, $allowlist, true );
+	}
+
+	/**
+	 * The visitor IP from REMOTE_ADDR only, validated.
+	 *
+	 * Forwarded headers are deliberately ignored: without a trusted
+	 * proxy configuration they are attacker-controlled and would let
+	 * anyone bypass lockouts or frame another IP.
+	 *
+	 * @return string Valid IPv4/IPv6 address, or empty string.
+	 */
+	public static function current_ip() {
+		if ( ! isset( $_SERVER['REMOTE_ADDR'] ) ) {
+			return '';
+		}
+
+		// phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Validated as an IP address immediately below; anything else returns empty.
+		$ip = wp_unslash( $_SERVER['REMOTE_ADDR'] );
+
+		return is_string( $ip ) && false !== filter_var( $ip, FILTER_VALIDATE_IP ) ? $ip : '';
+	}
+
+	/**
+	 * Normalise a submitted identifier so alternating username/email
+	 * or letter case cannot bypass the counter.
+	 *
+	 * Existing accounts resolve to their canonical user_login.
+	 * Unknown identifiers are lowercased and length-capped.
+	 *
+	 * @param string $identifier Submitted username or email.
+	 * @return string
+	 */
+	public static function canonical_username( $identifier ) {
+		$identifier = trim( (string) $identifier );
+		$user       = false;
+
+		if ( is_email( $identifier ) ) {
+			$user = get_user_by( 'email', $identifier );
+		}
+
+		if ( ! $user ) {
+			$user = get_user_by( 'login', $identifier );
+		}
+
+		if ( $user && isset( $user->user_login ) ) {
+			return strtolower( (string) $user->user_login );
+		}
+
+		return substr( strtolower( sanitize_text_field( $identifier ) ), 0, 191 );
+	}
+
+	/**
+	 * Login attempts table name.
+	 *
+	 * @return string
+	 */
+	public static function table_name() {
+		global $wpdb;
+
+		return $wpdb->prefix . 'abss_login_attempts';
+	}
+
+	/**
+	 * Create/upgrade the table when the schema version is behind.
+	 * Runs on activation and after plugin updates without reactivation.
+	 *
+	 * @return void
+	 */
+	public static function ensure_table_if_needed() {
+		if ( (int) get_option( self::DB_VERSION_OPTION, 0 ) >= self::DB_VERSION ) {
+			return;
+		}
+
+		self::create_table();
+		update_option( self::DB_VERSION_OPTION, self::DB_VERSION, false );
+	}
+
+	/**
+	 * Create the login attempts table via dbDelta.
+	 *
+	 * @return void
+	 */
+	public static function create_table() {
+		global $wpdb;
+
+		if ( ! function_exists( 'dbDelta' ) && file_exists( ABSPATH . 'wp-admin/includes/upgrade.php' ) ) {
+			require_once ABSPATH . 'wp-admin/includes/upgrade.php';
+		}
+
+		$table   = self::table_name();
+		$charset = $wpdb->get_charset_collate();
+
+		$sql = "CREATE TABLE {$table} (
+			id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+			ip_address varchar(45) NOT NULL,
+			username varchar(191) NOT NULL,
+			attempts int(10) unsigned NOT NULL DEFAULT 0,
+			locked_until datetime DEFAULT NULL,
+			last_attempt_at datetime NOT NULL,
+			created_at datetime NOT NULL,
+			PRIMARY KEY  (id),
+			UNIQUE KEY ip_username (ip_address, username),
+			KEY locked_until (locked_until),
+			KEY last_attempt_at (last_attempt_at)
+		) {$charset};";
+
+		dbDelta( $sql );
+	}
+
+	/**
+	 * Fetch one record by IP + canonical username.
+	 *
+	 * @param string $ip        IP address.
+	 * @param string $canonical Canonical username.
+	 * @return object|null
+	 */
+	private function get_record( $ip, $canonical ) {
+		global $wpdb;
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom plugin table; prepared statement.
+		$row = $wpdb->get_row(
+			$wpdb->prepare(
+				'SELECT ip_address, username, attempts, locked_until, last_attempt_at FROM %i WHERE ip_address = %s AND username = %s',
+				self::table_name(),
+				$ip,
+				$canonical
+			)
+		);
+
+		return $row ? $row : null;
+	}
+
+	/**
+	 * Insert or update a record.
+	 *
+	 * @param string      $ip           IP address.
+	 * @param string      $canonical    Canonical username.
+	 * @param int         $attempts     Failure count.
+	 * @param string|null $locked_until UTC datetime or null.
+	 * @param int         $now          Current Unix timestamp.
+	 * @param bool        $is_new       Whether to insert a new row.
+	 * @return void
+	 */
+	private function save_record( $ip, $canonical, $attempts, $locked_until, $now, $is_new ) {
+		global $wpdb;
+
+		$data = array(
+			'attempts'        => $attempts,
+			'locked_until'    => $locked_until,
+			'last_attempt_at' => gmdate( 'Y-m-d H:i:s', $now ),
+		);
+
+		if ( $is_new ) {
+			$data['ip_address'] = $ip;
+			$data['username']   = $canonical;
+			$data['created_at'] = gmdate( 'Y-m-d H:i:s', $now );
+
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- Custom plugin table; values bound by $wpdb->insert().
+			$wpdb->insert(
+				self::table_name(),
+				$data,
+				array( '%d', '%s', '%s', '%s', '%s', '%s' )
+			);
+			return;
+		}
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom plugin table; values bound by $wpdb->update().
+		$wpdb->update(
+			self::table_name(),
+			$data,
+			array(
+				'ip_address' => $ip,
+				'username'   => $canonical,
+			),
+			array( '%d', '%s', '%s' ),
+			array( '%s', '%s' )
+		);
+	}
+
+	/**
+	 * Delete stale rows and enforce the row cap. Runs on write,
+	 * in bounded batches, so the table cannot grow without limit.
+	 *
+	 * @param int $now Current Unix timestamp.
+	 * @return void
+	 */
+	private function prune( $now ) {
+		global $wpdb;
+
+		$stale_before = gmdate( 'Y-m-d H:i:s', $now - ( self::RETENTION_DAYS * DAY_IN_SECONDS ) );
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom plugin table; prepared statement.
+		$wpdb->query(
+			$wpdb->prepare(
+				'DELETE FROM %i WHERE last_attempt_at < %s LIMIT 500',
+				self::table_name(),
+				$stale_before
+			)
+		);
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom plugin table; prepared statement.
+		$total = (int) $wpdb->get_var(
+			$wpdb->prepare( 'SELECT COUNT(*) FROM %i', self::table_name() )
+		);
+
+		if ( $total > self::MAX_ROWS ) {
+			$excess = min( 500, $total - self::MAX_ROWS );
+
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom plugin table; prepared statement. Currently locked rows are never pruned by the cap.
+			$wpdb->query(
+				$wpdb->prepare(
+					'DELETE FROM %i WHERE locked_until IS NULL OR locked_until < %s ORDER BY last_attempt_at ASC LIMIT %d',
+					self::table_name(),
+					gmdate( 'Y-m-d H:i:s', $now ),
+					$excess
+				)
+			);
+		}
+	}
+
+	/**
+	 * Whether a record's lockout is still active.
+	 *
+	 * @param object $record Database row.
+	 * @param int    $now    Current Unix timestamp.
+	 * @return bool
+	 */
+	private function record_is_locked( $record, $now ) {
+		if ( empty( $record->locked_until ) ) {
+			return false;
+		}
+
+		$locked_until = strtotime( $record->locked_until . ' UTC' );
+
+		return false !== $locked_until && $locked_until > $now;
+	}
+
+	/**
+	 * Current Unix timestamp (injectable clock for tests).
+	 *
+	 * @return int
+	 */
+	private function now() {
+		return null !== $this->clock ? (int) call_user_func( $this->clock ) : time();
+	}
+}

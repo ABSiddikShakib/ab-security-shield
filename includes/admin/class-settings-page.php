@@ -1,0 +1,617 @@
+<?php
+/**
+ * Settings page, built on the WordPress Settings API.
+ *
+ * Saving goes through options.php, which verifies the nonce and
+ * capability, then calls sanitize_settings() below. That wrapper
+ * handles form-specific behaviour (unchecked checkboxes, masked
+ * API key) before Settings::sanitize() validates every value.
+ *
+ * @package ABSecurityShield
+ */
+
+namespace ABSecurityShield\Admin;
+
+use ABSecurityShield\Settings;
+
+defined( 'ABSPATH' ) || exit;
+
+/**
+ * Registers and renders the settings screen.
+ */
+class SettingsPage {
+
+	/**
+	 * Settings API group name.
+	 */
+	const GROUP = 'abss_settings_group';
+
+	/**
+	 * Register the setting, sections and fields.
+	 *
+	 * @return void
+	 */
+	public function register_settings() {
+		register_setting(
+			self::GROUP,
+			Settings::OPTION_NAME,
+			array(
+				'type'              => 'array',
+				'sanitize_callback' => array( $this, 'sanitize_settings' ),
+				'default'           => Settings::defaults(),
+				'show_in_rest'      => false,
+			)
+		);
+
+		foreach ( $this->sections() as $section_key => $section ) {
+			add_settings_section(
+				'abss_' . $section_key,
+				$section['title'],
+				function () use ( $section_key, $section ) {
+					echo '<div id="abss-section-' . esc_attr( $section_key ) . '" class="abss-section-anchor"></div>';
+					echo '<p>' . esc_html( $section['intro'] ) . '</p>';
+				},
+				AdminMenu::SETTINGS_SLUG
+			);
+		}
+
+		foreach ( $this->fields() as $field ) {
+			add_settings_field(
+				'abss_field_' . $field['key'],
+				$field['label'],
+				array( $this, 'render_field' ),
+				AdminMenu::SETTINGS_SLUG,
+				'abss_' . $field['section'],
+				array(
+					'field'     => $field,
+					'label_for' => 'abss-field-' . $field['key'],
+				)
+			);
+		}
+	}
+
+	/**
+	 * Sanitise submitted settings.
+	 *
+	 * Form submissions carry a marker field. For those, unchecked
+	 * checkboxes (absent from the submission) mean OFF, and a blank
+	 * API key field means "keep the saved key" unless the clear
+	 * checkbox is ticked. Non-form writes (reset, upgrades) go
+	 * straight to Settings::sanitize(), so resetting really does
+	 * clear the API key.
+	 *
+	 * @param mixed $input Submitted settings.
+	 * @return array<string,mixed> Sanitised settings.
+	 */
+	public function sanitize_settings( $input ) {
+		if ( ! is_array( $input ) ) {
+			return Settings::all();
+		}
+
+		$is_form = ! empty( $input['_abss_form'] );
+		unset( $input['_abss_form'] );
+
+		if ( ! $is_form ) {
+			return Settings::sanitize( $input );
+		}
+
+		foreach ( $this->boolean_keys() as $key ) {
+			$input[ $key ] = ! empty( $input[ $key ] );
+		}
+
+		$clear_key = ! empty( $input['clear_vulnerability_api_key'] );
+		unset( $input['clear_vulnerability_api_key'] );
+
+		$submitted_key = isset( $input['vulnerability_api_key'] ) && is_string( $input['vulnerability_api_key'] )
+			? trim( $input['vulnerability_api_key'] )
+			: '';
+
+		if ( $clear_key ) {
+			$input['vulnerability_api_key'] = '';
+		} elseif ( '' === $submitted_key ) {
+			$input['vulnerability_api_key'] = (string) Settings::get( 'vulnerability_api_key', '' );
+		}
+
+		return Settings::sanitize( $input );
+	}
+
+	/**
+	 * Render the settings page.
+	 *
+	 * @return void
+	 */
+	public function render() {
+		if ( ! current_user_can( AdminMenu::CAPABILITY ) ) {
+			wp_die( esc_html__( 'You do not have permission to view this page.', 'ab-security-shield' ) );
+		}
+
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only status flag after a nonce-verified reset redirect; value is only compared, never output.
+		$just_reset = isset( $_GET['abss-reset'] ) && '1' === sanitize_text_field( wp_unslash( $_GET['abss-reset'] ) );
+
+		?>
+		<div class="wrap abss-wrap">
+			<h1><?php echo esc_html__( 'Security Shield Settings', 'ab-security-shield' ); ?></h1>
+
+			<?php settings_errors(); ?>
+
+			<?php if ( $just_reset ) : ?>
+				<div class="notice notice-success is-dismissible">
+					<p><?php echo esc_html__( 'Settings reset to safe defaults. The saved API key was cleared.', 'ab-security-shield' ); ?></p>
+				</div>
+			<?php endif; ?>
+
+			<nav class="abss-section-nav" aria-label="<?php echo esc_attr__( 'Settings sections', 'ab-security-shield' ); ?>">
+				<?php foreach ( $this->sections() as $section_key => $section ) : ?>
+					<a href="#abss-section-<?php echo esc_attr( $section_key ); ?>"><?php echo esc_html( $section['title'] ); ?></a>
+				<?php endforeach; ?>
+			</nav>
+
+			<form method="post" action="options.php">
+				<?php
+				settings_fields( self::GROUP );
+				?>
+				<input type="hidden" name="<?php echo esc_attr( Settings::OPTION_NAME ); ?>[_abss_form]" value="1" />
+				<?php
+				do_settings_sections( AdminMenu::SETTINGS_SLUG );
+				submit_button( __( 'Save settings', 'ab-security-shield' ) );
+				?>
+			</form>
+
+			<hr />
+
+			<h2><?php echo esc_html__( 'Reset', 'ab-security-shield' ); ?></h2>
+			<p><?php echo esc_html__( 'Restore every setting to the safe defaults. This also clears the saved vulnerability API key and the IP allowlist.', 'ab-security-shield' ); ?></p>
+			<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
+				<input type="hidden" name="action" value="abss_reset_settings" />
+				<?php wp_nonce_field( 'abss_reset_settings' ); ?>
+				<?php
+				submit_button(
+					__( 'Reset to safe defaults', 'ab-security-shield' ),
+					'secondary abss-confirm',
+					'submit',
+					true,
+					array(
+						'data-confirm' => __( 'Reset all Security Shield settings to safe defaults? The saved API key and IP allowlist will be cleared.', 'ab-security-shield' ),
+					)
+				);
+				?>
+			</form>
+		</div>
+		<?php
+	}
+
+	/**
+	 * Render one settings field.
+	 *
+	 * @param array<string,mixed> $args Field arguments from add_settings_field().
+	 * @return void
+	 */
+	public function render_field( $args ) {
+		$field    = $args['field'];
+		$settings = Settings::all();
+		$value    = isset( $settings[ $field['key'] ] ) ? $settings[ $field['key'] ] : null;
+		$id       = 'abss-field-' . $field['key'];
+		$name     = Settings::OPTION_NAME . '[' . $field['key'] . ']';
+
+		switch ( $field['type'] ) {
+			case 'checkbox':
+				?>
+				<label for="<?php echo esc_attr( $id ); ?>">
+					<input
+						type="checkbox"
+						id="<?php echo esc_attr( $id ); ?>"
+						name="<?php echo esc_attr( $name ); ?>"
+						value="1"
+						<?php checked( (bool) $value ); ?>
+						<?php if ( ! empty( $field['warning'] ) ) : ?>
+							class="abss-risky-toggle"
+							data-confirm="<?php echo esc_attr( $field['warning'] ); ?>"
+						<?php endif; ?>
+					/>
+					<?php echo esc_html( $field['checkbox_label'] ); ?>
+				</label>
+				<?php
+				break;
+
+			case 'number':
+				?>
+				<input
+					type="number"
+					id="<?php echo esc_attr( $id ); ?>"
+					name="<?php echo esc_attr( $name ); ?>"
+					value="<?php echo esc_attr( (string) $value ); ?>"
+					min="<?php echo esc_attr( (string) $field['min'] ); ?>"
+					max="<?php echo esc_attr( (string) $field['max'] ); ?>"
+					step="1"
+					class="small-text"
+				/>
+				<?php
+				break;
+
+			case 'select':
+				?>
+				<select id="<?php echo esc_attr( $id ); ?>" name="<?php echo esc_attr( $name ); ?>">
+					<?php foreach ( $field['options'] as $option_value => $option_label ) : ?>
+						<option value="<?php echo esc_attr( $option_value ); ?>" <?php selected( $value, $option_value ); ?>>
+							<?php echo esc_html( $option_label ); ?>
+						</option>
+					<?php endforeach; ?>
+				</select>
+				<?php
+				break;
+
+			case 'textarea':
+				?>
+				<textarea
+					id="<?php echo esc_attr( $id ); ?>"
+					name="<?php echo esc_attr( $name ); ?>"
+					rows="4"
+					class="large-text code"
+				><?php echo esc_textarea( implode( "\n", (array) $value ) ); ?></textarea>
+				<?php
+				break;
+
+			case 'email':
+				?>
+				<input
+					type="email"
+					id="<?php echo esc_attr( $id ); ?>"
+					name="<?php echo esc_attr( $name ); ?>"
+					value="<?php echo esc_attr( (string) $value ); ?>"
+					class="regular-text"
+					autocomplete="email"
+				/>
+				<?php
+				break;
+
+			case 'api_key':
+				$key_saved = '' !== (string) $value;
+				?>
+				<input
+					type="password"
+					id="<?php echo esc_attr( $id ); ?>"
+					name="<?php echo esc_attr( $name ); ?>"
+					value=""
+					class="regular-text"
+					autocomplete="off"
+					placeholder="<?php echo esc_attr( $key_saved ? __( 'Saved — leave blank to keep it', 'ab-security-shield' ) : __( 'Paste your API key', 'ab-security-shield' ) ); ?>"
+				/>
+				<?php if ( $key_saved ) : ?>
+					<label for="abss-field-clear-api-key">
+						<input
+							type="checkbox"
+							id="abss-field-clear-api-key"
+							name="<?php echo esc_attr( Settings::OPTION_NAME ); ?>[clear_vulnerability_api_key]"
+							value="1"
+						/>
+						<?php echo esc_html__( 'Remove the saved key', 'ab-security-shield' ); ?>
+					</label>
+				<?php endif; ?>
+				<?php
+				break;
+		}
+
+		if ( ! empty( $field['description'] ) ) {
+			echo '<p class="description">' . esc_html( $field['description'] ) . '</p>';
+		}
+
+		if ( ! empty( $field['warning'] ) ) {
+			echo '<p class="description abss-warning"><strong>' . esc_html__( 'Careful:', 'ab-security-shield' ) . '</strong> ' . esc_html( $field['warning'] ) . '</p>';
+		}
+	}
+
+	/**
+	 * Settings sections.
+	 *
+	 * @return array<string,array<string,string>>
+	 */
+	private function sections() {
+		return array(
+			'login'      => array(
+				'title' => __( 'Login protection', 'ab-security-shield' ),
+				'intro' => __( 'Active. Failed logins are counted per IP address plus username; allowlisted IPs are never locked out. Emergency bypass: define ABSS_DISABLE_LOGIN_PROTECTION as true in wp-config.php.', 'ab-security-shield' ),
+			),
+			'hardening'  => array(
+				'title' => __( 'Hardening', 'ab-security-shield' ),
+				'intro' => __( 'Active. Safe options are on by default; risky options are off and marked with a warning. Every toggle reverses on the next request after you switch it off.', 'ab-security-shield' ),
+			),
+			'scans'      => array(
+				'title' => __( 'Scans', 'ab-security-shield' ),
+				'intro' => __( 'File integrity and the vulnerability check are active. The vulnerability check uses your own WPScan API token: the free plan allows 25 requests per day for non-commercial use, so checks rotate through components. Business/client sites need a paid WPScan plan — check their terms.', 'ab-security-shield' ),
+			),
+			'alerts'     => array(
+				'title' => __( 'Email alerts', 'ab-security-shield' ),
+				'intro' => __( 'Active. Alerts cover login lockouts, file integrity issues, known vulnerabilities and administrator logins from new IP addresses. Repeat alerts are throttled and capped daily; suppressed events are counted and summarised in the next alert. Send a test email from the dashboard.', 'ab-security-shield' ),
+			),
+			'two_factor' => array(
+				'title' => __( 'Two-factor authentication', 'ab-security-shield' ),
+				'intro' => __( 'Authenticator-app (TOTP) codes entered on the login form. Users enrol from their profile screen; recovery codes are issued at enrolment. Application passwords are not challenged. Off by default.', 'ab-security-shield' ),
+			),
+			'log'        => array(
+				'title' => __( 'Activity log', 'ab-security-shield' ),
+				'intro' => __( 'Active. Passwords, tokens, cookies and API keys are never logged. Entries older than the retention period are deleted daily.', 'ab-security-shield' ),
+			),
+		);
+	}
+
+	/**
+	 * All boolean setting keys shown as checkboxes on this page.
+	 *
+	 * @return string[]
+	 */
+	private function boolean_keys() {
+		$keys = array();
+
+		foreach ( $this->fields() as $field ) {
+			if ( 'checkbox' === $field['type'] ) {
+				$keys[] = $field['key'];
+			}
+		}
+
+		return $keys;
+	}
+
+	/**
+	 * Field definitions.
+	 *
+	 * @return array<int,array<string,mixed>>
+	 */
+	private function fields() {
+		$current_ip = $this->current_ip();
+
+		return array(
+			// Login.
+			array(
+				'key'            => 'login_protection_enabled',
+				'section'        => 'login',
+				'type'           => 'checkbox',
+				'label'          => __( 'Login protection', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Limit failed login attempts', 'ab-security-shield' ),
+				'description'    => '',
+			),
+			array(
+				'key'         => 'login_max_attempts',
+				'section'     => 'login',
+				'type'        => 'number',
+				'label'       => __( 'Maximum failed attempts', 'ab-security-shield' ),
+				'description' => __( 'Failed logins allowed before lockout (3–20).', 'ab-security-shield' ),
+				'min'         => 3,
+				'max'         => 20,
+			),
+			array(
+				'key'         => 'login_lockout_minutes',
+				'section'     => 'login',
+				'type'        => 'number',
+				'label'       => __( 'Lockout duration (minutes)', 'ab-security-shield' ),
+				'description' => __( 'How long a lockout lasts (1–1440 minutes).', 'ab-security-shield' ),
+				'min'         => 1,
+				'max'         => 1440,
+			),
+			array(
+				'key'         => 'login_allowlist',
+				'section'     => 'login',
+				'type'        => 'textarea',
+				'label'       => __( 'IP allowlist', 'ab-security-shield' ),
+				'description' => '' !== $current_ip
+					? sprintf(
+						/* translators: %s: the admin's current IP address. */
+						__( 'One IP address per line. Allowlisted IPs are never locked out. Your current IP appears to be %s — add it before relying on lockouts.', 'ab-security-shield' ),
+						$current_ip
+					)
+					: __( 'One IP address per line. Allowlisted IPs are never locked out.', 'ab-security-shield' ),
+			),
+
+			// Hardening — safe defaults.
+			array(
+				'key'            => 'hardening_hide_wp_version',
+				'section'        => 'hardening',
+				'type'           => 'checkbox',
+				'label'          => __( 'Hide WordPress version', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Remove version numbers where WordPress exposes them', 'ab-security-shield' ),
+				'description'    => '',
+			),
+			array(
+				'key'            => 'hardening_block_author_enumeration',
+				'section'        => 'hardening',
+				'type'           => 'checkbox',
+				'label'          => __( 'Block author enumeration', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Stop visitors listing usernames via author URLs', 'ab-security-shield' ),
+				'description'    => '',
+			),
+			array(
+				'key'            => 'hardening_restrict_rest_users',
+				'section'        => 'hardening',
+				'type'           => 'checkbox',
+				'label'          => __( 'Restrict REST user listing', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Hide the REST API user list from logged-out visitors', 'ab-security-shield' ),
+				'description'    => __( 'Check WooCommerce and other plugins still work after enabling in Phase 3.', 'ab-security-shield' ),
+			),
+			array(
+				'key'            => 'hardening_strong_admin_passwords',
+				'section'        => 'hardening',
+				'type'           => 'checkbox',
+				'label'          => __( 'Strong admin passwords', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Require strong passwords for administrator accounts', 'ab-security-shield' ),
+				'description'    => '',
+			),
+			array(
+				'key'            => 'hardening_security_headers',
+				'section'        => 'hardening',
+				'type'           => 'checkbox',
+				'label'          => __( 'Security headers', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Send safe security headers (nosniff, referrer policy, frame options)', 'ab-security-shield' ),
+				'description'    => '',
+			),
+			array(
+				'key'         => 'hardening_frame_options',
+				'section'     => 'hardening',
+				'type'        => 'select',
+				'label'       => __( 'Frame options', 'ab-security-shield' ),
+				'description' => __( 'Applies when Security headers is on. Choose Off if other sites must embed your pages in a frame.', 'ab-security-shield' ),
+				'options'     => array(
+					'sameorigin' => __( 'Same origin only (recommended)', 'ab-security-shield' ),
+					'deny'       => __( 'Deny all framing', 'ab-security-shield' ),
+					'off'        => __( 'Off', 'ab-security-shield' ),
+				),
+			),
+
+			// Hardening — risky, off by default.
+			array(
+				'key'            => 'hardening_disable_xmlrpc',
+				'section'        => 'hardening',
+				'type'           => 'checkbox',
+				'label'          => __( 'Disable XML-RPC', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Disable XML-RPC entirely', 'ab-security-shield' ),
+				'description'    => '',
+				'warning'        => __( 'This breaks Jetpack, the WordPress mobile apps and anything else that connects over XML-RPC. Only enable it if you use none of those.', 'ab-security-shield' ),
+			),
+			array(
+				'key'            => 'hardening_disable_file_editor',
+				'section'        => 'hardening',
+				'type'           => 'checkbox',
+				'label'          => __( 'Disable file editor', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Remove the theme/plugin file editor from wp-admin', 'ab-security-shield' ),
+				'description'    => '',
+				'warning'        => __( 'You will no longer be able to edit theme or plugin files from wp-admin (FTP/hosting file manager still works). If DISALLOW_FILE_EDIT is already defined as false in wp-config.php, that constant wins and the editor stays available — remove or change it there.', 'ab-security-shield' ),
+			),
+			array(
+				'key'            => 'hardening_disable_app_passwords',
+				'section'        => 'hardening',
+				'type'           => 'checkbox',
+				'label'          => __( 'Disable application passwords', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Disable WordPress application passwords', 'ab-security-shield' ),
+				'description'    => '',
+				'warning'        => __( 'This breaks apps and integrations that sign in with an application password. Existing application passwords stop working.', 'ab-security-shield' ),
+			),
+			array(
+				'key'            => 'hardening_csp_report_only',
+				'section'        => 'hardening',
+				'type'           => 'checkbox',
+				'label'          => __( 'Content Security Policy (report only)', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Send a report-only CSP header', 'ab-security-shield' ),
+				'description'    => '',
+				'warning'        => __( 'Report-only mode does not block anything, but a wrong policy creates console noise and can confuse debugging. Never switch to enforcing without testing Elementor and WooCommerce pages first.', 'ab-security-shield' ),
+			),
+
+			// Scans.
+			array(
+				'key'            => 'file_integrity_enabled',
+				'section'        => 'scans',
+				'type'           => 'checkbox',
+				'label'          => __( 'File integrity check', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Check core files against official WordPress.org checksums', 'ab-security-shield' ),
+				'description'    => '',
+			),
+			array(
+				'key'         => 'file_integrity_schedule',
+				'section'     => 'scans',
+				'type'        => 'select',
+				'label'       => __( 'Scan schedule', 'ab-security-shield' ),
+				'description' => '',
+				'options'     => array(
+					'twicedaily' => __( 'Twice daily', 'ab-security-shield' ),
+					'daily'      => __( 'Daily (recommended)', 'ab-security-shield' ),
+					'weekly'     => __( 'Weekly', 'ab-security-shield' ),
+				),
+			),
+			array(
+				'key'            => 'vulnerability_check_enabled',
+				'section'        => 'scans',
+				'type'           => 'checkbox',
+				'label'          => __( 'Vulnerability check', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Check plugins and themes against a vulnerability database', 'ab-security-shield' ),
+				'description'    => __( 'Stays inactive until you save your own API key below. Installed plugin/theme names and versions are sent to the provider you choose.', 'ab-security-shield' ),
+			),
+			array(
+				'key'         => 'vulnerability_api_key',
+				'section'     => 'scans',
+				'type'        => 'api_key',
+				'label'       => __( 'Vulnerability API key', 'ab-security-shield' ),
+				'description' => __( 'Your own WPScan API token from wpscan.com. It is stored in the WordPress database, sent only to wpscan.com over HTTPS, never shown back, never logged, and cleared when you reset settings.', 'ab-security-shield' ),
+			),
+
+			// Alerts.
+			array(
+				'key'            => 'alerts_enabled',
+				'section'        => 'alerts',
+				'type'           => 'checkbox',
+				'label'          => __( 'Email alerts', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Email me about serious security events', 'ab-security-shield' ),
+				'description'    => '',
+			),
+			array(
+				'key'         => 'alerts_email',
+				'section'     => 'alerts',
+				'type'        => 'email',
+				'label'       => __( 'Alert email address', 'ab-security-shield' ),
+				'description' => __( 'Leave blank to use the site admin email.', 'ab-security-shield' ),
+			),
+			array(
+				'key'         => 'alerts_throttle_minutes',
+				'section'     => 'alerts',
+				'type'        => 'number',
+				'label'       => __( 'Alert throttle (minutes)', 'ab-security-shield' ),
+				'description' => __( 'Minimum gap between repeat alerts of the same type (5–1440).', 'ab-security-shield' ),
+				'min'         => 5,
+				'max'         => 1440,
+			),
+
+			// Two-factor.
+			array(
+				'key'            => 'two_factor_enabled',
+				'section'        => 'two_factor',
+				'type'           => 'checkbox',
+				'label'          => __( 'Two-factor authentication', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Allow users to enrol in authenticator-app two-factor', 'ab-security-shield' ),
+				'description'    => __( 'Adds a code field to the login form. Enrolled users must enter a code; everyone else signs in as before.', 'ab-security-shield' ),
+			),
+			array(
+				'key'            => 'two_factor_require_admins',
+				'section'        => 'two_factor',
+				'type'           => 'checkbox',
+				'label'          => __( 'Require for administrators', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Administrators must enrol before using wp-admin', 'ab-security-shield' ),
+				'description'    => __( 'Warning: only enable after at least one administrator has enrolled and saved recovery codes, or you may lock admins out of wp-admin (profile and logout stay reachable).', 'ab-security-shield' ),
+				'warning'        => true,
+			),
+
+			// Log.
+			array(
+				'key'            => 'activity_log_enabled',
+				'section'        => 'log',
+				'type'           => 'checkbox',
+				'label'          => __( 'Activity log', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Record security events', 'ab-security-shield' ),
+				'description'    => '',
+			),
+			array(
+				'key'         => 'activity_log_retention_days',
+				'section'     => 'log',
+				'type'        => 'number',
+				'label'       => __( 'Keep log entries (days)', 'ab-security-shield' ),
+				'description' => __( 'Older entries are deleted automatically (7–365 days).', 'ab-security-shield' ),
+				'min'         => 7,
+				'max'         => 365,
+			),
+		);
+	}
+
+	/**
+	 * The admin's current IP address, for the allowlist hint.
+	 *
+	 * Uses REMOTE_ADDR only. Forwarded headers are not trusted
+	 * because they can be spoofed.
+	 *
+	 * @return string Valid IP address, or empty string.
+	 */
+	private function current_ip() {
+		if ( ! isset( $_SERVER['REMOTE_ADDR'] ) ) {
+			return '';
+		}
+
+		// phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Value is validated as an IP address immediately below; anything else returns empty.
+		$ip = wp_unslash( $_SERVER['REMOTE_ADDR'] );
+
+		return is_string( $ip ) && false !== filter_var( $ip, FILTER_VALIDATE_IP ) ? $ip : '';
+	}
+}

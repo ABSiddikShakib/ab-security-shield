@@ -1,0 +1,246 @@
+<?php
+/**
+ * Admin menu, asset loading and settings reset handler.
+ *
+ * Everything in wp-admin for this plugin requires the
+ * manage_options capability. Assets load only on this plugin's
+ * own pages.
+ *
+ * @package ABSecurityShield
+ */
+
+namespace ABSecurityShield\Admin;
+
+use ABSecurityShield\Settings;
+
+defined( 'ABSPATH' ) || exit;
+
+/**
+ * Registers the plugin's admin pages.
+ */
+class AdminMenu {
+
+	/**
+	 * Dashboard page slug.
+	 */
+	const DASHBOARD_SLUG = 'ab-security-shield';
+
+	/**
+	 * Settings page slug.
+	 */
+	const SETTINGS_SLUG = 'ab-security-shield-settings';
+
+	/**
+	 * Capability required for every plugin admin screen and action.
+	 */
+	const CAPABILITY = 'manage_options';
+
+	/**
+	 * Dashboard page object.
+	 *
+	 * @var DashboardPage
+	 */
+	private $dashboard_page;
+
+	/**
+	 * Settings page object.
+	 *
+	 * @var SettingsPage
+	 */
+	private $settings_page;
+
+	/**
+	 * Lockouts page object.
+	 *
+	 * @var LockoutsPage
+	 */
+	private $lockouts_page;
+
+	/**
+	 * Activity log page object.
+	 *
+	 * @var ActivityLogPage
+	 */
+	private $activity_log_page;
+
+	/**
+	 * File integrity page object.
+	 *
+	 * @var FileIntegrityPage
+	 */
+	private $file_integrity_page;
+
+	/**
+	 * Vulnerability page object.
+	 *
+	 * @var VulnerabilityPage
+	 */
+	private $vulnerability_page;
+
+	/**
+	 * Page hooks returned by WordPress, used to load assets only
+	 * on this plugin's screens.
+	 *
+	 * @var string[]
+	 */
+	private $page_hooks = array();
+
+	/**
+	 * Constructor.
+	 */
+	public function __construct() {
+		$this->dashboard_page      = new DashboardPage();
+		$this->settings_page       = new SettingsPage();
+		$this->lockouts_page       = new LockoutsPage();
+		$this->activity_log_page   = new ActivityLogPage();
+		$this->file_integrity_page = new FileIntegrityPage();
+		$this->vulnerability_page  = new VulnerabilityPage();
+	}
+
+	/**
+	 * Register admin hooks.
+	 *
+	 * @return void
+	 */
+	public function register() {
+		add_action( 'admin_menu', array( $this, 'register_menu' ) );
+		add_action( 'admin_init', array( $this->settings_page, 'register_settings' ) );
+		add_action( 'admin_enqueue_scripts', array( $this, 'enqueue_assets' ) );
+		add_action( 'admin_post_abss_reset_settings', array( $this, 'handle_reset_settings' ) );
+		add_action( 'admin_post_abss_unlock_login', array( $this->lockouts_page, 'handle_unlock' ) );
+	}
+
+	/**
+	 * Add the top-level menu and submenus.
+	 *
+	 * @return void
+	 */
+	public function register_menu() {
+		$dashboard_hook = add_menu_page(
+			__( 'AB Security Shield', 'ab-security-shield' ),
+			__( 'Security Shield', 'ab-security-shield' ),
+			self::CAPABILITY,
+			self::DASHBOARD_SLUG,
+			array( $this->dashboard_page, 'render' ),
+			'dashicons-shield-alt',
+			80
+		);
+
+		$lockouts_hook = add_submenu_page(
+			self::DASHBOARD_SLUG,
+			__( 'Login Lockouts', 'ab-security-shield' ),
+			__( 'Lockouts', 'ab-security-shield' ),
+			self::CAPABILITY,
+			LockoutsPage::SLUG,
+			array( $this->lockouts_page, 'render' )
+		);
+
+		$activity_hook = add_submenu_page(
+			self::DASHBOARD_SLUG,
+			__( 'Activity Log', 'ab-security-shield' ),
+			__( 'Activity Log', 'ab-security-shield' ),
+			self::CAPABILITY,
+			ActivityLogPage::SLUG,
+			array( $this->activity_log_page, 'render' )
+		);
+
+		$integrity_hook = add_submenu_page(
+			self::DASHBOARD_SLUG,
+			__( 'File Integrity', 'ab-security-shield' ),
+			__( 'File Integrity', 'ab-security-shield' ),
+			self::CAPABILITY,
+			FileIntegrityPage::SLUG,
+			array( $this->file_integrity_page, 'render' )
+		);
+
+		$vuln_hook = add_submenu_page(
+			self::DASHBOARD_SLUG,
+			__( 'Vulnerabilities', 'ab-security-shield' ),
+			__( 'Vulnerabilities', 'ab-security-shield' ),
+			self::CAPABILITY,
+			VulnerabilityPage::SLUG,
+			array( $this->vulnerability_page, 'render' )
+		);
+
+		$settings_hook = add_submenu_page(
+			self::DASHBOARD_SLUG,
+			__( 'Security Shield Settings', 'ab-security-shield' ),
+			__( 'Settings', 'ab-security-shield' ),
+			self::CAPABILITY,
+			self::SETTINGS_SLUG,
+			array( $this->settings_page, 'render' )
+		);
+
+		// Rename the auto-created first submenu from the plugin name
+		// to "Dashboard" so the menu reads clearly.
+		add_submenu_page(
+			self::DASHBOARD_SLUG,
+			__( 'AB Security Shield', 'ab-security-shield' ),
+			__( 'Dashboard', 'ab-security-shield' ),
+			self::CAPABILITY,
+			self::DASHBOARD_SLUG,
+			array( $this->dashboard_page, 'render' )
+		);
+
+		$this->page_hooks = array_filter( array( $dashboard_hook, $lockouts_hook, $activity_hook, $integrity_hook, $vuln_hook, $settings_hook ) );
+	}
+
+	/**
+	 * Enqueue admin CSS/JS only on this plugin's pages.
+	 *
+	 * @param string $hook_suffix Current admin page hook.
+	 * @return void
+	 */
+	public function enqueue_assets( $hook_suffix ) {
+		if ( ! in_array( $hook_suffix, $this->page_hooks, true ) ) {
+			return;
+		}
+
+		$css_file = ABSS_PLUGIN_DIR . 'assets/css/admin.css';
+		$js_file  = ABSS_PLUGIN_DIR . 'assets/js/admin.js';
+
+		wp_enqueue_style(
+			'abss-admin',
+			ABSS_PLUGIN_URL . 'assets/css/admin.css',
+			array(),
+			file_exists( $css_file ) ? (string) filemtime( $css_file ) : ABSS_VERSION
+		);
+
+		wp_enqueue_script(
+			'abss-admin',
+			ABSS_PLUGIN_URL . 'assets/js/admin.js',
+			array(),
+			file_exists( $js_file ) ? (string) filemtime( $js_file ) : ABSS_VERSION,
+			true
+		);
+	}
+
+	/**
+	 * Reset all settings to safe defaults.
+	 *
+	 * Capability and nonce are both verified before anything changes.
+	 * This also clears the stored vulnerability API key.
+	 *
+	 * @return void
+	 */
+	public function handle_reset_settings() {
+		if ( ! current_user_can( self::CAPABILITY ) ) {
+			wp_die( esc_html__( 'You do not have permission to do this.', 'ab-security-shield' ) );
+		}
+
+		check_admin_referer( 'abss_reset_settings' );
+
+		Settings::reset_defaults();
+
+		wp_safe_redirect(
+			add_query_arg(
+				array(
+					'page'       => self::SETTINGS_SLUG,
+					'abss-reset' => '1',
+				),
+				admin_url( 'admin.php' )
+			)
+		);
+		exit;
+	}
+}

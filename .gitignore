@@ -1,0 +1,5 @@
+/vendor/
+composer.lock
+*.zip
+.DS_Store
+.phpcs-cache

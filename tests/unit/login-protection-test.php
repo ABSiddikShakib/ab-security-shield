@@ -1,0 +1,211 @@
+<?php
+/**
+ * Standalone test: Phase 2 login protection logic.
+ * Run: php tests/unit/login-protection-test.php
+ */
+
+error_reporting( E_ALL );
+
+define( 'ABSPATH', '/tmp/' );
+$_SERVER['REMOTE_ADDR'] = '203.0.113.10';
+
+require __DIR__ . '/wp-stubs.php';
+require __DIR__ . '/wp-admin-stubs.php';
+require __DIR__ . '/fake-wpdb.php';
+$GLOBALS['wpdb'] = new ABSS_Fake_WPDB();
+
+$failures = 0;
+
+function check( $label, $condition ) {
+	global $failures;
+	if ( $condition ) {
+		echo "PASS  {$label}\n";
+	} else {
+		$failures++;
+		echo "FAIL  {$label}\n";
+	}
+}
+
+function capture( $callback ) {
+	ob_start();
+	call_user_func( $callback );
+	return ob_get_clean();
+}
+
+// Bootstrap as WordPress would.
+require dirname( __DIR__, 2 ) . '/ab-security-shield.php';
+foreach ( $GLOBALS['abss_test_hooks']['plugins_loaded'] as $callback ) {
+	$callback();
+}
+
+use ABSecurityShield\Settings;
+use ABSecurityShield\LoginProtection;
+use ABSecurityShield\Admin\LockoutsPage;
+
+check( 'authenticate filter registered at priority 30', 30 === $GLOBALS['abss_test_filters']['authenticate'][0]['priority'] );
+check( 'wp_login_failed hook registered', isset( $GLOBALS['abss_test_hooks']['wp_login_failed'] ) );
+check( 'wp_login hook registered', isset( $GLOBALS['abss_test_hooks']['wp_login'] ) );
+check( 'login table created on load after update', count( $GLOBALS['abss_test_dbdelta'] ) >= 1 );
+check(
+	'table has unique ip+username key',
+	false !== strpos( $GLOBALS['abss_test_dbdelta'][0], 'UNIQUE KEY ip_username (ip_address, username)' )
+);
+
+// Known admin account for canonicalisation tests.
+$GLOBALS['abss_test_users'][] = (object) array(
+	'user_login' => 'SiddikAdmin',
+	'user_email' => 'admin@example.com',
+);
+
+// Settings: lock after 3 failures for 15 minutes.
+Settings::ensure_defaults();
+Settings::update(
+	array(
+		'login_protection_enabled' => true,
+		'login_max_attempts'       => 3,
+		'login_lockout_minutes'    => 15,
+		'login_allowlist'          => array(),
+	)
+);
+
+$now        = strtotime( '2026-12-12 10:00:00 UTC' );
+$protection = new LoginProtection(
+	static function () use ( &$now ) {
+		return $now;
+	}
+);
+$bad_password = new WP_Error( 'incorrect_password', 'The password you entered is incorrect.' );
+
+// Threshold: 2 failures not locked, 3rd locks.
+check( 'first failure counted', $protection->record_failure( 'siddikadmin', $bad_password ) );
+check( 'second failure counted', $protection->record_failure( 'admin@example.com', $bad_password ) );
+check( 'not locked below threshold', ! $protection->is_locked( '203.0.113.10', 'siddikadmin' ) );
+check( 'email and username share one counter', $protection->record_failure( 'SIDDIKADMIN', $bad_password ) );
+check( 'locked at threshold', $protection->is_locked( '203.0.113.10', 'admin@example.com' ) );
+check( 'same username from another IP not locked', ! $protection->is_locked( '198.51.100.7', 'siddikadmin' ) );
+check( 'one current lockout', 1 === $protection->count_current_lockouts() );
+
+// Correct password during lockout is rejected with a generic message.
+$fake_user = (object) array( 'user_login' => 'SiddikAdmin' );
+$result    = $protection->check_authentication( $fake_user, 'siddikadmin', 'correct-password' );
+check( 'correct password rejected during lockout', $result instanceof WP_Error && 'abss_login_locked' === $result->get_error_code() );
+check(
+	'lockout message reveals nothing',
+	false === stripos( $result->get_error_message(), 'siddikadmin' )
+		&& false === stripos( $result->get_error_message(), 'minute' )
+);
+
+// Failures during lockout do not extend it.
+$lockouts_before = $protection->current_lockouts();
+$now += 60;
+check( 'failure during lockout not counted', ! $protection->record_failure( 'siddikadmin', $bad_password ) );
+$lockouts_after = $protection->current_lockouts();
+check( 'lockout not extended', $lockouts_before[0]->locked_until === $lockouts_after[0]->locked_until );
+check( 'attempts not inflated during lockout', 3 === (int) $lockouts_after[0]->attempts );
+
+// Lockouts admin page shows the row with an unlock form.
+$html = capture( array( new LockoutsPage(), 'render' ) );
+check( 'lockouts page lists IP and username', false !== strpos( $html, '203.0.113.10' ) && false !== strpos( $html, 'siddikadmin' ) );
+check( 'lockouts page has unlock nonce form', false !== strpos( $html, 'nonce-for-abss_unlock_login' ) );
+
+// Admin unlock removes it.
+check( 'unlock deletes record', $protection->unlock( '203.0.113.10', 'admin@example.com' ) );
+check( 'no longer locked after unlock', ! $protection->is_locked( '203.0.113.10', 'siddikadmin' ) );
+
+// Generic credential errors outside lockout; code preserved.
+$result = $protection->check_authentication(
+	new WP_Error( 'invalid_username', 'Unknown username. Check again or try your email address.' ),
+	'ghostuser',
+	'whatever'
+);
+check( 'invalid username message genericised', 'Invalid username or password.' === $result->get_error_message() );
+check( 'error code preserved for counting', 'invalid_username' === $result->get_error_code() );
+
+// Non-countable errors and empty usernames are ignored.
+check( 'non-countable error ignored', ! $protection->record_failure( 'siddikadmin', new WP_Error( 'abss_login_locked', 'locked' ) ) );
+check( 'empty username ignored', ! $protection->record_failure( '', $bad_password ) );
+
+// Successful login clears the counter.
+$protection->record_failure( 'siddikadmin', $bad_password );
+$protection->record_failure( 'siddikadmin', $bad_password );
+$protection->record_success( 'SiddikAdmin', $fake_user );
+$protection->record_failure( 'siddikadmin', $bad_password );
+check( 'success resets counter', ! $protection->is_locked( '203.0.113.10', 'siddikadmin' ) );
+
+// Expiry: lock again, advance past lockout, fresh count starts.
+$protection->record_failure( 'siddikadmin', $bad_password );
+$protection->record_failure( 'siddikadmin', $bad_password );
+check( 'locked again at threshold', $protection->is_locked( '203.0.113.10', 'siddikadmin' ) );
+$now += 16 * 60;
+check( 'lockout expires', ! $protection->is_locked( '203.0.113.10', 'siddikadmin' ) );
+check( 'expired lockout not listed', 0 === $protection->count_current_lockouts() );
+$protection->record_failure( 'siddikadmin', $bad_password );
+check( 'post-expiry failure starts fresh count', ! $protection->is_locked( '203.0.113.10', 'siddikadmin' ) );
+
+// Allowlisted IP is never counted or locked.
+Settings::update( array( 'login_allowlist' => array( '203.0.113.10' ) ) );
+for ( $i = 0; $i < 5; $i++ ) {
+	$protection->record_failure( 'siddikadmin', $bad_password );
+}
+check( 'allowlisted IP never locked', ! $protection->is_locked( '203.0.113.10', 'siddikadmin' ) );
+$result = $protection->check_authentication( $fake_user, 'siddikadmin', 'correct-password' );
+check( 'allowlisted IP passes authentication check', $result === $fake_user );
+Settings::update( array( 'login_allowlist' => array() ) );
+
+// Disabled protection counts nothing and blocks nothing.
+Settings::update( array( 'login_protection_enabled' => false ) );
+check( 'disabled protection counts nothing', ! $protection->record_failure( 'otheruser', $bad_password ) );
+$result = $protection->check_authentication( $fake_user, 'siddikadmin', 'correct-password' );
+check( 'disabled protection blocks nothing', $result === $fake_user );
+Settings::update( array( 'login_protection_enabled' => true ) );
+
+// Invalid/missing IP: fail open rather than locking everyone.
+$_SERVER['REMOTE_ADDR'] = 'not-an-ip';
+check( 'invalid IP not counted', ! $protection->record_failure( 'siddikadmin', $bad_password ) );
+check( 'current_ip rejects junk', '' === LoginProtection::current_ip() );
+$_SERVER['REMOTE_ADDR'] = '2001:db8::5';
+check( 'IPv6 accepted', '2001:db8::5' === LoginProtection::current_ip() );
+check( 'IPv6 failure counted', $protection->record_failure( 'v6user', $bad_password ) );
+$_SERVER['REMOTE_ADDR'] = '203.0.113.10';
+
+// Forwarded headers are ignored.
+$_SERVER['HTTP_X_FORWARDED_FOR'] = '198.51.100.200';
+check( 'forwarded header ignored', '203.0.113.10' === LoginProtection::current_ip() );
+unset( $_SERVER['HTTP_X_FORWARDED_FOR'] );
+
+// Pruning removes stale rows on write.
+$GLOBALS['wpdb']->insert(
+	'wp_abss_login_attempts',
+	array(
+		'ip_address'      => '192.0.2.1',
+		'username'        => 'staleuser',
+		'attempts'        => 2,
+		'locked_until'    => null,
+		'last_attempt_at' => gmdate( 'Y-m-d H:i:s', $now - ( 30 * DAY_IN_SECONDS ) ),
+		'created_at'      => gmdate( 'Y-m-d H:i:s', $now - ( 30 * DAY_IN_SECONDS ) ),
+	)
+);
+$protection->record_failure( 'freshuser', $bad_password );
+$remaining = array_map(
+	static function ( $row ) {
+		return $row->username;
+	},
+	$GLOBALS['wpdb']->tables['wp_abss_login_attempts']
+);
+check( 'stale row pruned on write', ! in_array( 'staleuser', $remaining, true ) );
+check( 'fresh row kept', in_array( 'freshuser', $remaining, true ) );
+
+// Unlock handler denies non-admins before nonce verification.
+$GLOBALS['abss_test_can']            = false;
+$GLOBALS['abss_test_nonce_verified'] = false;
+$denied = false;
+try {
+	( new LockoutsPage() )->handle_unlock();
+} catch ( ABSS_Test_WP_Die $e ) {
+	$denied = true;
+}
+check( 'unlock handler denies non-admins first', $denied && false === $GLOBALS['abss_test_nonce_verified'] );
+$GLOBALS['abss_test_can'] = true;
+
+echo $failures ? "\n{$failures} failure(s)\n" : "\nAll login protection tests passed.\n";
+exit( $failures ? 1 : 0 );

@@ -1,0 +1,583 @@
+<?php
+/**
+ * TOTP two-factor authentication (RFC 6238).
+ *
+ * Per-user opt-in enrolment from the profile screen. Secrets are
+ * encrypted at rest with AES-256-GCM using a key derived from the
+ * site salts; recovery codes are stored only as password hashes
+ * and each works once. Codes are single-use: the last accepted
+ * time step is remembered, so a captured code cannot be replayed
+ * inside its validity window.
+ *
+ * Login flow: the code is entered on the normal login form next
+ * to the password and verified in the authenticate filter after
+ * core credential checks, so failed codes count toward login
+ * lockouts. Application-password / HTTP basic-auth requests are
+ * not challenged: those are separate revocable credentials, and
+ * challenging them would break apps and XML-RPC clients.
+ *
+ * @package ABSecurityShield
+ */
+
+namespace ABSecurityShield;
+
+use Throwable;
+use WP_Error;
+use WP_User;
+
+defined( 'ABSPATH' ) || exit;
+
+/**
+ * TOTP two-factor authentication.
+ */
+class TwoFactor {
+
+	const META_SECRET        = 'abss_2fa_secret';
+	const META_ENABLED       = 'abss_2fa_enabled';
+	const META_RECOVERY      = 'abss_2fa_recovery';
+	const META_LAST_STEP     = 'abss_2fa_last_step';
+	const META_PENDING       = 'abss_2fa_pending_secret';
+	const META_PENDING_UNTIL = 'abss_2fa_pending_until';
+
+	/**
+	 * Pending enrolments expire after 15 minutes.
+	 */
+	const PENDING_TTL = 900;
+
+	/**
+	 * Recovery codes issued per enrolment.
+	 */
+	const RECOVERY_COUNT = 8;
+
+	/**
+	 * Clock callback. Injectable for tests.
+	 *
+	 * @var callable|null
+	 */
+	private $clock;
+
+	/**
+	 * Constructor.
+	 *
+	 * @param callable|null $clock Optional clock for tests.
+	 */
+	public function __construct( $clock = null ) {
+		$this->clock = $clock;
+	}
+
+	/**
+	 * Register hooks.
+	 *
+	 * @return void
+	 */
+	public function register() {
+		add_filter( 'authenticate', array( $this, 'verify_login' ), 50, 3 );
+		add_action( 'login_form', array( $this, 'render_login_field' ) );
+		add_action( 'admin_init', array( $this, 'enforce_admin_enrolment' ) );
+	}
+
+	/**
+	 * Whether two-factor is switched on site-wide.
+	 *
+	 * @return bool
+	 */
+	public function is_enabled() {
+		return (bool) Settings::get( 'two_factor_enabled', false );
+	}
+
+	/**
+	 * Whether this user has completed enrolment.
+	 *
+	 * @param int $user_id User ID.
+	 * @return bool
+	 */
+	public function user_enrolled( $user_id ) {
+		return (bool) get_user_meta( $user_id, self::META_ENABLED, true )
+			&& '' !== (string) get_user_meta( $user_id, self::META_SECRET, true );
+	}
+
+	/**
+	 * Verify the two-factor code during login.
+	 *
+	 * @param WP_User|WP_Error|null $user     Authenticated user or error.
+	 * @param string                $username Submitted username.
+	 * @param string                $password Submitted password.
+	 * @return WP_User|WP_Error|null
+	 */
+	public function verify_login( $user, $username, $password ) { // phpcs:ignore Generic.CodeAnalysis.UnusedFunctionParameter.FoundAfterLastUsed -- Filter signature; credentials already verified by core.
+		if ( ! $user instanceof WP_User || ! $this->is_enabled() ) {
+			return $user;
+		}
+
+		if ( ! $this->user_enrolled( $user->ID ) || $this->is_basic_auth_request() ) {
+			return $user;
+		}
+
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- Login form is core's; the code itself is the credential being verified.
+		$code = isset( $_POST['abss_2fa_code'] ) ? sanitize_text_field( wp_unslash( $_POST['abss_2fa_code'] ) ) : '';
+
+		if ( '' !== $code && $this->verify_code( $user->ID, $code ) ) {
+			return $user;
+		}
+
+		return new WP_Error(
+			'abss_two_factor_failed',
+			__( '<strong>Error:</strong> Enter the two-factor code from your authenticator app, or a recovery code.', 'ab-security-shield' )
+		);
+	}
+
+	/**
+	 * Code field on the login form. Shown to everyone when the
+	 * feature is on, so it never reveals who is enrolled.
+	 *
+	 * @return void
+	 */
+	public function render_login_field() {
+		if ( ! $this->is_enabled() ) {
+			return;
+		}
+		?>
+		<p>
+			<label for="abss_2fa_code"><?php echo esc_html__( 'Two-factor code (if enabled for your account)', 'ab-security-shield' ); ?></label>
+			<input type="text" name="abss_2fa_code" id="abss_2fa_code" class="input" autocomplete="one-time-code" inputmode="numeric" />
+		</p>
+		<?php
+	}
+
+	/**
+	 * When required, administrators without enrolment are sent to
+	 * their profile until they enrol. Profile, logout and AJAX
+	 * stay reachable so nobody is trapped.
+	 *
+	 * @return void
+	 */
+	public function enforce_admin_enrolment() {
+		if ( ! $this->is_enabled() || ! Settings::get( 'two_factor_require_admins', false ) ) {
+			return;
+		}
+
+		if ( wp_doing_ajax() || ! is_user_logged_in() || ! current_user_can( 'manage_options' ) ) {
+			return;
+		}
+
+		if ( $this->user_enrolled( get_current_user_id() ) ) {
+			return;
+		}
+
+		global $pagenow;
+		if ( in_array( $pagenow, array( 'profile.php', 'admin-post.php', 'admin-ajax.php' ), true ) ) {
+			return;
+		}
+
+		wp_safe_redirect( add_query_arg( 'abss_2fa_required', '1', admin_url( 'profile.php' ) ) );
+		exit;
+	}
+
+	/**
+	 * Start enrolment: create a pending secret for the user.
+	 *
+	 * @param int $user_id User ID.
+	 * @return string Base32 secret to show the user, or empty on failure.
+	 */
+	public function start_enrolment( $user_id ) {
+		try {
+			$secret    = self::base32_encode( random_bytes( 20 ) );
+			$encrypted = $this->encrypt( $secret );
+
+			if ( '' === $encrypted ) {
+				return '';
+			}
+
+			update_user_meta( $user_id, self::META_PENDING, $encrypted );
+			update_user_meta( $user_id, self::META_PENDING_UNTIL, $this->now() + self::PENDING_TTL );
+
+			return $secret;
+		} catch ( Throwable $e ) {
+			return '';
+		}
+	}
+
+	/**
+	 * Pending secret for display, if still valid.
+	 *
+	 * @param int $user_id User ID.
+	 * @return string Base32 secret or empty.
+	 */
+	public function pending_secret( $user_id ) {
+		$until = (int) get_user_meta( $user_id, self::META_PENDING_UNTIL, true );
+
+		if ( $until < $this->now() ) {
+			return '';
+		}
+
+		return $this->decrypt( (string) get_user_meta( $user_id, self::META_PENDING, true ) );
+	}
+
+	/**
+	 * Confirm enrolment with a code from the pending secret.
+	 *
+	 * @param int    $user_id User ID.
+	 * @param string $code    Submitted code.
+	 * @return string[]|false Recovery codes to show once, or false.
+	 */
+	public function confirm_enrolment( $user_id, $code ) {
+		$secret = $this->pending_secret( $user_id );
+
+		if ( '' === $secret || ! $this->verify_totp( $secret, $code, $user_id ) ) {
+			return false;
+		}
+
+		update_user_meta( $user_id, self::META_SECRET, $this->encrypt( $secret ) );
+		update_user_meta( $user_id, self::META_ENABLED, 1 );
+		delete_user_meta( $user_id, self::META_PENDING );
+		delete_user_meta( $user_id, self::META_PENDING_UNTIL );
+
+		$codes = $this->issue_recovery_codes( $user_id );
+
+		$this->log_event( 'two_factor_enabled', $user_id );
+
+		return $codes;
+	}
+
+	/**
+	 * Disable two-factor for a user and wipe all its data.
+	 *
+	 * @param int $user_id User ID.
+	 * @return void
+	 */
+	public function disable( $user_id ) {
+		foreach ( array( self::META_SECRET, self::META_ENABLED, self::META_RECOVERY, self::META_LAST_STEP, self::META_PENDING, self::META_PENDING_UNTIL ) as $key ) {
+			delete_user_meta( $user_id, $key );
+		}
+
+		$this->log_event( 'two_factor_disabled', $user_id );
+	}
+
+	/**
+	 * Verify a submitted code: TOTP first, then recovery codes.
+	 *
+	 * @param int    $user_id User ID.
+	 * @param string $code    Submitted code.
+	 * @return bool
+	 */
+	public function verify_code( $user_id, $code ) {
+		$secret = $this->decrypt( (string) get_user_meta( $user_id, self::META_SECRET, true ) );
+
+		if ( '' !== $secret && $this->verify_totp( $secret, $code, $user_id ) ) {
+			return true;
+		}
+
+		return $this->verify_recovery_code( $user_id, $code );
+	}
+
+	/**
+	 * Generate fresh recovery codes, replacing any existing set.
+	 *
+	 * @param int $user_id User ID.
+	 * @return string[] Plain codes to show the user once.
+	 */
+	public function issue_recovery_codes( $user_id ) {
+		$codes  = array();
+		$hashes = array();
+
+		for ( $i = 0; $i < self::RECOVERY_COUNT; $i++ ) {
+			try {
+				$raw = strtoupper( bin2hex( random_bytes( 5 ) ) );
+			} catch ( Throwable $e ) {
+				$raw = strtoupper( substr( hash( 'sha256', uniqid( '', true ) ), 0, 10 ) );
+			}
+
+			$code     = substr( $raw, 0, 5 ) . '-' . substr( $raw, 5, 5 );
+			$codes[]  = $code;
+			$hashes[] = wp_hash_password( $code );
+		}
+
+		update_user_meta( $user_id, self::META_RECOVERY, $hashes );
+
+		return $codes;
+	}
+
+	/**
+	 * Remaining recovery code count.
+	 *
+	 * @param int $user_id User ID.
+	 * @return int
+	 */
+	public function recovery_remaining( $user_id ) {
+		$hashes = get_user_meta( $user_id, self::META_RECOVERY, true );
+
+		return is_array( $hashes ) ? count( $hashes ) : 0;
+	}
+
+	/**
+	 * Build the otpauth:// URI for authenticator apps.
+	 *
+	 * @param WP_User $user   User enrolling.
+	 * @param string  $secret Base32 secret.
+	 * @return string
+	 */
+	public function otpauth_uri( $user, $secret ) {
+		$issuer = trim( (string) get_bloginfo( 'name' ) );
+		$label  = rawurlencode( ( '' !== $issuer ? $issuer : 'WordPress' ) . ':' . $user->user_login );
+
+		return 'otpauth://totp/' . $label
+			. '?secret=' . $secret
+			. '&issuer=' . rawurlencode( '' !== $issuer ? $issuer : 'WordPress' )
+			. '&algorithm=SHA1&digits=6&period=30';
+	}
+
+	/**
+	 * TOTP code for a secret at a timestamp (RFC 6238, SHA1).
+	 *
+	 * @param string $secret    Base32 secret.
+	 * @param int    $timestamp Unix timestamp.
+	 * @return string Six-digit code, or empty for a bad secret.
+	 */
+	public static function totp( $secret, $timestamp ) {
+		$key = self::base32_decode( $secret );
+
+		if ( '' === $key ) {
+			return '';
+		}
+
+		$counter = intdiv( (int) $timestamp, 30 );
+		$binary  = pack( 'J', $counter );
+		$hash    = hash_hmac( 'sha1', $binary, $key, true );
+		$offset  = ord( $hash[19] ) & 0x0f;
+		$value   = ( ( ord( $hash[ $offset ] ) & 0x7f ) << 24 )
+			| ( ( ord( $hash[ $offset + 1 ] ) & 0xff ) << 16 )
+			| ( ( ord( $hash[ $offset + 2 ] ) & 0xff ) << 8 )
+			| ( ord( $hash[ $offset + 3 ] ) & 0xff );
+
+		return str_pad( (string) ( $value % 1000000 ), 6, '0', STR_PAD_LEFT );
+	}
+
+	/**
+	 * Base32-encode raw bytes (RFC 4648, no padding).
+	 *
+	 * @param string $data Raw bytes.
+	 * @return string
+	 */
+	public static function base32_encode( $data ) {
+		$alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+		$bits     = 0;
+		$value    = 0;
+		$output   = '';
+		$length   = strlen( $data );
+
+		for ( $i = 0; $i < $length; $i++ ) {
+			$value = ( $value << 8 ) | ord( $data[ $i ] );
+			$bits += 8;
+			while ( $bits >= 5 ) {
+				$output .= $alphabet[ ( $value >> ( $bits - 5 ) ) & 31 ];
+				$bits   -= 5;
+			}
+		}
+
+		if ( $bits > 0 ) {
+			$output .= $alphabet[ ( $value << ( 5 - $bits ) ) & 31 ];
+		}
+
+		return $output;
+	}
+
+	/**
+	 * Base32-decode, tolerating spaces, case and padding.
+	 *
+	 * @param string $secret Base32 secret.
+	 * @return string Raw bytes or empty.
+	 */
+	public static function base32_decode( $secret ) {
+		$alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+		$secret   = strtoupper( preg_replace( '/[^A-Za-z2-7]/', '', (string) $secret ) );
+		$bits     = 0;
+		$value    = 0;
+		$output   = '';
+		$length   = strlen( $secret );
+
+		for ( $i = 0; $i < $length; $i++ ) {
+			$position = strpos( $alphabet, $secret[ $i ] );
+			if ( false === $position ) {
+				return '';
+			}
+			$value = ( $value << 5 ) | $position;
+			$bits += 5;
+			if ( $bits >= 8 ) {
+				$output .= chr( ( $value >> ( $bits - 8 ) ) & 0xff );
+				$bits   -= 8;
+			}
+		}
+
+		return $output;
+	}
+
+	/**
+	 * Verify a TOTP code with ±1 step window and replay protection.
+	 *
+	 * @param string $secret  Base32 secret.
+	 * @param string $code    Submitted code.
+	 * @param int    $user_id User ID for replay tracking.
+	 * @return bool
+	 */
+	private function verify_totp( $secret, $code, $user_id ) {
+		$code = preg_replace( '/\D/', '', (string) $code );
+
+		if ( 6 !== strlen( $code ) ) {
+			return false;
+		}
+
+		$step      = intdiv( $this->now(), 30 );
+		$last_step = (int) get_user_meta( $user_id, self::META_LAST_STEP, true );
+
+		foreach ( array( $step - 1, $step, $step + 1 ) as $candidate ) {
+			if ( $candidate <= $last_step ) {
+				continue;
+			}
+
+			if ( hash_equals( self::totp( $secret, $candidate * 30 ), $code ) ) {
+				update_user_meta( $user_id, self::META_LAST_STEP, $candidate );
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	/**
+	 * Verify and consume a recovery code.
+	 *
+	 * @param int    $user_id User ID.
+	 * @param string $code    Submitted code.
+	 * @return bool
+	 */
+	private function verify_recovery_code( $user_id, $code ) {
+		$code   = strtoupper( trim( (string) $code ) );
+		$hashes = get_user_meta( $user_id, self::META_RECOVERY, true );
+
+		if ( '' === $code || ! is_array( $hashes ) ) {
+			return false;
+		}
+
+		foreach ( $hashes as $index => $hash ) {
+			if ( wp_check_password( $code, $hash, $user_id ) ) {
+				unset( $hashes[ $index ] );
+				update_user_meta( $user_id, self::META_RECOVERY, array_values( $hashes ) );
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	/**
+	 * Whether this is an HTTP basic-auth request (application
+	 * passwords, XML-RPC), which 2FA deliberately does not gate.
+	 *
+	 * @return bool
+	 */
+	private function is_basic_auth_request() {
+		return array_key_exists( 'PHP_AUTH_PW', $_SERVER );
+	}
+
+	/**
+	 * Encrypt a secret for storage. Empty string on failure.
+	 *
+	 * @param string $plain Plain secret.
+	 * @return string Hex-encoded iv|tag|ciphertext.
+	 */
+	private function encrypt( $plain ) {
+		if ( ! function_exists( 'openssl_encrypt' ) ) {
+			return '';
+		}
+
+		try {
+			$iv     = random_bytes( 12 );
+			$tag    = '';
+			$cipher = openssl_encrypt( $plain, 'aes-256-gcm', $this->encryption_key(), OPENSSL_RAW_DATA, $iv, $tag );
+
+			if ( false === $cipher ) {
+				return '';
+			}
+
+			return bin2hex( $iv . $tag . $cipher );
+		} catch ( Throwable $e ) {
+			return '';
+		}
+	}
+
+	/**
+	 * Decrypt a stored secret. Empty string on any failure.
+	 *
+	 * @param string $stored Hex-encoded value.
+	 * @return string
+	 */
+	private function decrypt( $stored ) {
+		if ( '' === $stored || ! function_exists( 'openssl_decrypt' ) || ! ctype_xdigit( $stored ) ) {
+			return '';
+		}
+
+		$raw = hex2bin( $stored );
+		if ( false === $raw || strlen( $raw ) <= 28 ) {
+			return '';
+		}
+
+		$plain = openssl_decrypt(
+			substr( $raw, 28 ),
+			'aes-256-gcm',
+			$this->encryption_key(),
+			OPENSSL_RAW_DATA,
+			substr( $raw, 0, 12 ),
+			substr( $raw, 12, 16 )
+		);
+
+		return false === $plain ? '' : $plain;
+	}
+
+	/**
+	 * Encryption key derived from the site salts. Rotating salts
+	 * invalidates stored secrets; users then re-enrol.
+	 *
+	 * @return string Raw 32-byte key.
+	 */
+	private function encryption_key() {
+		return hash( 'sha256', wp_salt( 'auth' ) . '|' . wp_salt( 'secure_auth' ), true );
+	}
+
+	/**
+	 * Record a 2FA event in the activity log.
+	 *
+	 * @param string $event_type Event type key.
+	 * @param int    $user_id    User ID.
+	 * @return void
+	 */
+	private function log_event( $event_type, $user_id ) {
+		try {
+			$user  = get_userdata( $user_id );
+			$login = $user ? $user->user_login : (string) $user_id;
+
+			( new ActivityLog( $this->clock ) )->log(
+				$event_type,
+				sprintf(
+					/* translators: %s: username. */
+					__( 'Two-factor authentication changed for user %s.', 'ab-security-shield' ),
+					$login
+				),
+				array(
+					'user_id'    => $user_id,
+					'user_login' => $login,
+				)
+			);
+		} catch ( Throwable $e ) {
+			return;
+		}
+	}
+
+	/**
+	 * Current Unix timestamp (injectable clock for tests).
+	 *
+	 * @return int
+	 */
+	private function now() {
+		return null !== $this->clock ? (int) call_user_func( $this->clock ) : time();
+	}
+}

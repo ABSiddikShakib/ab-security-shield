@@ -1,0 +1,24 @@
+{
+    "config": {
+        "allow-plugins": {
+            "dealerdirect/phpcodesniffer-composer-installer": true
+        }
+    },
+    "description": "Lightweight WordPress security plugin: login protection, hardening, file integrity, vulnerability alerts, activity log.",
+    "license": "GPL-2.0-or-later",
+    "name": "absiddikshakib/ab-security-shield",
+    "require": {
+        "php": ">=8.1"
+    },
+    "require-dev": {
+        "dealerdirect/phpcodesniffer-composer-installer": "^1.0",
+        "squizlabs/php_codesniffer": "^3.10",
+        "wp-coding-standards/wpcs": "^3.1",
+        "phpcompatibility/phpcompatibility-wp": "^2.1"
+    },
+    "scripts": {
+        "lint": "phpcs",
+        "test": "php tests/unit/settings-sanitize-test.php && php tests/unit/smoke-test.php && php tests/unit/admin-ui-test.php && php tests/unit/login-protection-test.php && php tests/unit/login-bypass-test.php && php tests/unit/hardening-test.php && php tests/unit/activity-log-test.php && php tests/unit/file-integrity-test.php && php tests/unit/vulnerability-test.php && php tests/unit/email-alerts-test.php && php tests/unit/two-factor-test.php"
+    },
+    "type": "wordpress-plugin"
+}

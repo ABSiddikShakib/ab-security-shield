@@ -1,0 +1,44 @@
+# AB Security Shield
+
+Lightweight WordPress security plugin for small business and WooCommerce sites, by [AB Siddik Shakib](https://absiddikshakib.com/).
+
+> **Status: pre-release (0.11.1).** Tested on a local WordPress 7.2 install and with the official Plugin Check tool. Test on staging before relying on it for a live site.
+
+## Features
+
+- **Login protection** — failed-login lockouts keyed by IP + username, IP allowlist, generic credential errors, emergency bypass constant.
+- **Hardening** — hide WordPress version, block author/REST user enumeration, strong administrator passwords, security headers, optional XML-RPC / file-editor / application-password disabling, report-only CSP.
+- **File integrity** — core files checked against official WordPress.org checksums; modified, missing, unexpected and could-not-verify reported separately. Report only, never auto-repair.
+- **Vulnerability check** — plugins, themes and core checked against the WPScan database using the site owner's own API token (off by default; free plan is non-commercial and quota-limited, so checks rotate). Not-checked is never reported as safe.
+- **Activity log** — security events with secret redaction; settings changes logged by key name only.
+- **Email alerts** — lockouts, integrity issues, vulnerabilities and new-IP admin logins, throttled with a daily cap and suppression summaries.
+- **Two-factor authentication** — TOTP authenticator codes with a locally generated QR code (secret never leaves the site), encrypted secrets, replay protection and hashed single-use recovery codes.
+- **Honest dashboard** — real configured state per module, no invented security score.
+
+## Requirements
+
+- WordPress 6.5+
+- PHP 8.1+
+- Single-site installs (multisite not supported in v1)
+
+## Installation
+
+Upload the plugin zip via Plugins → Add New → Upload Plugin, or copy this folder to `wp-content/plugins/ab-security-shield` and activate.
+
+## Development
+
+```bash
+composer install
+composer test   # standalone stub test suites
+composer lint   # PHPCS WordPress Coding Standards
+```
+
+## Known limitations
+
+- IP detection uses `REMOTE_ADDR` only; behind some proxies/CDNs lockouts can be blunt. See the FAQ in `readme.txt`.
+- Not a full WAF and does not remove malware.
+- File integrity uses WordPress.org MD5 checksums: detects changes, not cryptographic proof.
+
+## License
+
+GPLv2 or later.
