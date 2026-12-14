@@ -189,6 +189,27 @@ class Settings {
 			// this hour when set.
 			'vuln_auto_update_maintenance_hour'   => -1,
 
+			// Backup / restore (2.3.4). Scheduled backups
+			// are off by default; manual backups are always
+			// available under Security Shield > Backup.
+			// Archives (database + wp-content) live in
+			// protected wp-content/abss-backups/ storage.
+			// Schedule, retention and the pre-update safety
+			// toggle are non-transferable: a central hub
+			// cannot change them on a client site.
+			'backup_schedule'                     => 'off',
+			'backup_default_type'                 => 'full',
+			'backup_retention'                    => 5,
+			'backup_max_file_mb'                  => 100,
+			'backup_include_all_tables'           => false,
+			// Before a vulnerable-plugin auto-update, take
+			// a database + component-files backup first.
+			// On by default; if that backup fails the
+			// update is skipped (and reported) rather than
+			// running without a way back.
+			'backup_before_auto_update'           => true,
+			'backup_notify'                       => true,
+
 			// Activity log (Phase 4).
 			'activity_log_enabled'                => true,
 			'activity_log_retention_days'         => 30,
@@ -433,6 +454,8 @@ class Settings {
 			'central_role'                 => array( 'standalone', 'agent', 'hub' ),
 			'bot_mode'                     => array( 'monitor', 'block' ),
 			'bot_captcha_provider'         => array( 'builtin', 'turnstile', 'hcaptcha', 'recaptcha_v2', 'recaptcha_v3' ),
+			'backup_schedule'              => array( 'off', 'daily', 'weekly' ),
+			'backup_default_type'          => array( 'full', 'database', 'files' ),
 		);
 	}
 
@@ -590,6 +613,9 @@ class Settings {
 			'vuln_auto_update_allow_major',
 			'vuln_auto_update_include_themes',
 			'vuln_auto_update_notify',
+			'backup_include_all_tables',
+			'backup_before_auto_update',
+			'backup_notify',
 		);
 
 		foreach ( $booleans as $key ) {
@@ -611,6 +637,8 @@ class Settings {
 		$output['malware_max_file_mb']               = self::clamp_int( $input, 'malware_max_file_mb', 1, 10, $defaults );
 		$output['vuln_auto_update_delay_hours']      = self::clamp_int( $input, 'vuln_auto_update_delay_hours', 0, 168, $defaults );
 		$output['vuln_auto_update_maintenance_hour'] = self::clamp_int( $input, 'vuln_auto_update_maintenance_hour', -1, 23, $defaults );
+		$output['backup_retention']                  = self::clamp_int( $input, 'backup_retention', 1, 50, $defaults );
+		$output['backup_max_file_mb']                = self::clamp_int( $input, 'backup_max_file_mb', 1, 2048, $defaults );
 		$output['vuln_auto_update_exclude']          = self::sanitize_slug_list(
 			isset( $input['vuln_auto_update_exclude'] ) ? $input['vuln_auto_update_exclude'] : array()
 		);

@@ -200,6 +200,13 @@ class ActivityLog {
 			'theme_auto_updated'            => __( 'Vulnerable theme auto-updated', 'ab-security-shield' ),
 			'theme_auto_update_failed'      => __( 'Vulnerable theme auto-update failed', 'ab-security-shield' ),
 			'theme_auto_update_skipped'     => __( 'Vulnerable theme auto-update skipped', 'ab-security-shield' ),
+			'backup_created'                => __( 'Backup created', 'ab-security-shield' ),
+			'backup_failed'                 => __( 'Backup failed', 'ab-security-shield' ),
+			'backup_restored'               => __( 'Backup restored', 'ab-security-shield' ),
+			'backup_restore_failed'         => __( 'Backup restore failed/refused', 'ab-security-shield' ),
+			'backup_deleted'                => __( 'Backup deleted', 'ab-security-shield' ),
+			'backup_imported'               => __( 'Backup imported', 'ab-security-shield' ),
+			'backup_downloaded'             => __( 'Backup downloaded', 'ab-security-shield' ),
 		);
 	}
 
@@ -308,6 +315,13 @@ class ActivityLog {
 				'theme_auto_updated',
 				'theme_auto_update_failed',
 				'theme_auto_update_skipped',
+				'backup_created',
+				'backup_failed',
+				'backup_restored',
+				'backup_restore_failed',
+				'backup_deleted',
+				'backup_imported',
+				'backup_downloaded',
 			);
 		}
 

@@ -106,6 +106,13 @@ class AdminMenu {
 	private $central_page;
 
 	/**
+	 * Backup page object.
+	 *
+	 * @var BackupPage
+	 */
+	private $backup_page;
+
+	/**
 	 * Page hooks returned by WordPress, used to load assets only
 	 * on this plugin's screens.
 	 *
@@ -127,6 +134,7 @@ class AdminMenu {
 		$this->database_page       = new DatabasePage();
 		$this->sessions_page       = new SessionsPage();
 		$this->central_page        = new CentralPage();
+		$this->backup_page         = new BackupPage();
 	}
 
 	/**
@@ -158,6 +166,11 @@ class AdminMenu {
 		add_action( 'admin_post_abss_central_bulk', array( $this->central_page, 'handle_bulk' ) );
 		add_action( 'admin_post_abss_central_profile_save', array( $this->central_page, 'handle_profile_save' ) );
 		add_action( 'admin_post_abss_central_profile_delete', array( $this->central_page, 'handle_profile_delete' ) );
+		add_action( 'admin_post_abss_backup_create', array( $this->backup_page, 'handle_create' ) );
+		add_action( 'admin_post_abss_backup_restore', array( $this->backup_page, 'handle_restore' ) );
+		add_action( 'admin_post_abss_backup_delete', array( $this->backup_page, 'handle_delete' ) );
+		add_action( 'admin_post_abss_backup_download', array( $this->backup_page, 'handle_download' ) );
+		add_action( 'admin_post_abss_backup_import', array( $this->backup_page, 'handle_import' ) );
 	}
 
 	/**
@@ -248,6 +261,15 @@ class AdminMenu {
 			array( $this->central_page, 'render' )
 		);
 
+		$backup_hook = add_submenu_page(
+			self::DASHBOARD_SLUG,
+			__( 'Backup / Restore', 'ab-security-shield' ),
+			__( 'Backup', 'ab-security-shield' ),
+			self::CAPABILITY,
+			BackupPage::SLUG,
+			array( $this->backup_page, 'render' )
+		);
+
 		$settings_hook = add_submenu_page(
 			self::DASHBOARD_SLUG,
 			__( 'Security Shield Settings', 'ab-security-shield' ),
@@ -268,7 +290,7 @@ class AdminMenu {
 			array( $this->dashboard_page, 'render' )
 		);
 
-		$this->page_hooks = array_filter( array( $dashboard_hook, $lockouts_hook, $activity_hook, $integrity_hook, $malware_hook, $vuln_hook, $database_hook, $sessions_hook, $central_hook, $settings_hook ) );
+		$this->page_hooks = array_filter( array( $dashboard_hook, $lockouts_hook, $activity_hook, $integrity_hook, $malware_hook, $vuln_hook, $database_hook, $sessions_hook, $central_hook, $backup_hook, $settings_hook ) );
 	}
 
 	/**

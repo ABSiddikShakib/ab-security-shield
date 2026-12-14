@@ -47,13 +47,18 @@ delete_option( 'abss_central_alert_state' );
 delete_option( 'abss_central_db_version' );
 delete_option( 'abss_vuln_auto_update_state' );
 delete_option( 'abss_vuln_auto_update_lock' );
+delete_option( 'abss_backup_state' );
+delete_option( 'abss_backup_lock' );
+// NOTE: backups under wp-content/abss-backups/ are
+// deliberately KEPT on uninstall, like quarantine: they
+// may be the owner's only copy. Remove manually.
 // NOTE: quarantined files under wp-content/abss-quarantine/
 // are deliberately KEPT on uninstall. They may be the only
 // copy of a file the owner quarantined; deleting them with
 // the plugin could destroy evidence or a needed file.
 // Remove that directory manually once reviewed.
 
-foreach ( array( 'abss_file_integrity_scan', 'abss_file_integrity_continue', 'abss_malware_scan', 'abss_malware_scan_continue', 'abss_vulnerability_check', 'abss_prune_activity_log', 'abss_weekly_report', 'abss_cf_ranges_update', 'abss_rate_limit_cleanup', 'abss_waf_rule_feed_update', 'abss_verify_activity_chain', 'abss_threat_signature_feed_update', 'abss_threat_hash_feed_update', 'abss_threat_ip_feed_update', 'abss_integrity_watchdog', 'abss_central_refresh', 'abss_vulnerable_auto_update' ) as $abss_hook ) {
+foreach ( array( 'abss_file_integrity_scan', 'abss_file_integrity_continue', 'abss_malware_scan', 'abss_malware_scan_continue', 'abss_vulnerability_check', 'abss_prune_activity_log', 'abss_weekly_report', 'abss_cf_ranges_update', 'abss_rate_limit_cleanup', 'abss_waf_rule_feed_update', 'abss_verify_activity_chain', 'abss_threat_signature_feed_update', 'abss_threat_hash_feed_update', 'abss_threat_ip_feed_update', 'abss_integrity_watchdog', 'abss_central_refresh', 'abss_vulnerable_auto_update', 'abss_backup_schedule' ) as $abss_hook ) {
 	wp_clear_scheduled_hook( $abss_hook );
 }
 

@@ -65,6 +65,7 @@ class Plugin {
 		( new MalwareScan() )->register();
 		( new VulnerabilityCheck() )->register();
 		( new VulnerableAutoUpdate() )->register();
+		( new BackupManager() )->register();
 		( new EmailAlerts() )->register();
 		( new WeeklyReport() )->register();
 		( new TwoFactor() )->register();

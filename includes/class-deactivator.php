@@ -42,6 +42,7 @@ class Deactivator {
 		'abss_integrity_watchdog',
 		'abss_central_refresh',
 		'abss_vulnerable_auto_update',
+		'abss_backup_schedule',
 	);
 
 	/**

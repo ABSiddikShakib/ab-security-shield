@@ -494,6 +494,10 @@ class SettingsPage {
 				'title' => __( 'Scans', 'ab-security-shield' ),
 				'intro' => __( 'File integrity, the malware scan and the vulnerability check are active. The malware scan is report-only: plugin files are compared with official WordPress.org checksums (slug and version only are sent; themes cannot be checksum-verified) and PHP files are signature-scanned locally. Nothing is deleted automatically. The vulnerability check uses your own WPScan API token: the free plan allows 25 requests per day for non-commercial use, so checks rotate through components. Business/client sites need a paid WPScan plan — check their terms. Auto-update of vulnerable plugins (below) is off by default and only ever installs WordPress.org packages that fix the known vulnerability.', 'ab-security-shield' ),
 			),
+			'backup'      => array(
+				'title' => __( 'Backup', 'ab-security-shield' ),
+				'intro' => __( 'Database + wp-content backups under Security Shield > Backup, stored in protected wp-content/abss-backups/ storage with hash-verified restore. Scheduled backups are off by default. Backups contain the full database (password hashes, secret keys): download copies off-site and keep them private. This is not a replacement for host-level backups, and very large sites can exceed PHP time/memory/disk limits. Schedule, retention and the pre-update safety toggle cannot be changed by a central hub or settings import.', 'ab-security-shield' ),
+			),
 			'alerts'      => array(
 				'title' => __( 'Email alerts', 'ab-security-shield' ),
 				'intro' => __( 'Active. Alerts cover login lockouts, file integrity issues, malware scan findings, known vulnerabilities, administrator logins from new IP addresses and correlated suspicious activity. Repeat alerts are throttled and capped daily; suppressed events are counted and summarised in the next alert. The weekly security report (on by default) summarises the last 7 days from data already stored on this site — it triggers no scans and contacts no external service. Send a test email or the report now from the dashboard.', 'ab-security-shield' ),
@@ -1542,6 +1546,75 @@ class SettingsPage {
 				'label'       => __( 'Auto-update maintenance hour', 'ab-security-shield' ),
 				'description' => __( 'Only auto-update during this hour (site time). The daily run is scheduled for this hour. WordPress cron runs on site visits, so on low-traffic sites the run can be late and then waits for the next day window.', 'ab-security-shield' ),
 				'options'     => $this->maintenance_hour_options(),
+			),
+
+			// Backup.
+			array(
+				'key'         => 'backup_schedule',
+				'section'     => 'backup',
+				'type'        => 'select',
+				'label'       => __( 'Scheduled backups', 'ab-security-shield' ),
+				'description' => __( 'Off by default. Daily/weekly backups use the default type below and email the result. WordPress cron runs on site visits, so on low-traffic sites a run can be late. Scheduled backups are not encrypted (no passphrase can be supplied unattended without storing it); encrypt manual backups from the Backup page.', 'ab-security-shield' ),
+				'options'     => array(
+					'off'    => __( 'Off', 'ab-security-shield' ),
+					'daily'  => __( 'Daily', 'ab-security-shield' ),
+					'weekly' => __( 'Weekly', 'ab-security-shield' ),
+				),
+			),
+			array(
+				'key'         => 'backup_default_type',
+				'section'     => 'backup',
+				'type'        => 'select',
+				'label'       => __( 'Default backup type', 'ab-security-shield' ),
+				'description' => __( 'Used for scheduled backups and preselected for manual ones. Full = database + wp-content files (plugins, themes, uploads, mu-plugins).', 'ab-security-shield' ),
+				'options'     => array(
+					'full'     => __( 'Full (database + files)', 'ab-security-shield' ),
+					'database' => __( 'Database only', 'ab-security-shield' ),
+					'files'    => __( 'Files only', 'ab-security-shield' ),
+				),
+			),
+			array(
+				'key'         => 'backup_retention',
+				'section'     => 'backup',
+				'type'        => 'number',
+				'label'       => __( 'Backups to keep', 'ab-security-shield' ),
+				'description' => __( 'Newest manual/scheduled/pre-update backups kept (1–50, default 5); older ones are deleted after each new backup. Pre-restore safety backups are kept separately (newest 3). Make sure disk space fits this many archives.', 'ab-security-shield' ),
+				'min'         => 1,
+				'max'         => 50,
+			),
+			array(
+				'key'         => 'backup_max_file_mb',
+				'section'     => 'backup',
+				'type'        => 'number',
+				'label'       => __( 'Per-file size cap (MB)', 'ab-security-shield' ),
+				'description' => __( 'Files larger than this are skipped and listed in the backup manifest (1–2048, default 100). Raise it if uploads contain large videos you need in backups; expect longer backup times and more disk use.', 'ab-security-shield' ),
+				'min'         => 1,
+				'max'         => 2048,
+			),
+			array(
+				'key'            => 'backup_include_all_tables',
+				'section'        => 'backup',
+				'type'           => 'checkbox',
+				'label'          => __( 'All database tables', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Back up every table in the database, not only this site\'s prefixed tables', 'ab-security-shield' ),
+				'description'    => __( 'Off by default: only tables with this site\'s prefix are backed up, which is correct for shared databases and multisite. Turn on only when this site owns the whole database. Views are always skipped.', 'ab-security-shield' ),
+			),
+			array(
+				'key'            => 'backup_before_auto_update',
+				'section'        => 'backup',
+				'type'           => 'checkbox',
+				'label'          => __( 'Backup before auto-update', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Back up the database and component files before each vulnerable-plugin auto-update', 'ab-security-shield' ),
+				'description'    => __( 'On by default. If this backup fails, the update is skipped and reported rather than running without a way back — fix the backup problem (usually disk space) or turn this off knowingly. This toggle cannot be changed by a central hub or settings import.', 'ab-security-shield' ),
+				'warning'        => __( 'Turning this off means auto-updates run with no plugin-made backup. WordPress has no automatic rollback for plugin updates.', 'ab-security-shield' ),
+			),
+			array(
+				'key'            => 'backup_notify',
+				'section'        => 'backup',
+				'type'           => 'checkbox',
+				'label'          => __( 'Scheduled backup email', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Email me after each scheduled backup (success or failure)', 'ab-security-shield' ),
+				'description'    => __( 'Sent to the alert email address (Email alerts section).', 'ab-security-shield' ),
 			),
 
 			// Alerts.

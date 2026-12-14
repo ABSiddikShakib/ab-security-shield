@@ -602,6 +602,7 @@ class WeeklyReport {
 		}
 
 		$lines   = array_merge( $lines, $this->auto_update_lines( $actions ) );
+		$lines   = array_merge( $lines, $this->backup_lines( $actions ) );
 		$lines[] = '';
 
 		return $lines;
@@ -643,6 +644,48 @@ class WeeklyReport {
 			);
 		}
 
+		return $lines;
+	}
+
+	/**
+	 * Backup lines (counts/age only, from stored manifests;
+	 * triggers no backup).
+	 *
+	 * @param string[] $actions Action items, appended by reference.
+	 * @return string[]
+	 */
+	private function backup_lines( array &$actions ) {
+		$counts   = ( new BackupManager( $this->clock ) )->summary_counts();
+		$schedule = (string) Settings::get( 'backup_schedule', 'off' );
+
+		if ( 0 === $counts['backups'] ) {
+			$actions[] = sprintf(
+				/* translators: %s: admin page URL. */
+				__( 'No AB Security Shield backups exist yet; create one and download an off-site copy: %s', 'ab-security-shield' ),
+				$this->admin_page_url( 'ab-security-shield-backup' )
+			);
+			return array(
+				__( 'Backups: none stored. Scheduled backups are off unless enabled in Settings > Backup.', 'ab-security-shield' ),
+			);
+		}
+
+		$age_days = max( 0, (int) floor( ( $this->now() - $counts['last_backup_at'] ) / DAY_IN_SECONDS ) );
+		$lines    = array(
+			sprintf(
+				/* translators: 1: backup count, 2: age in days, 3: schedule. */
+				__( 'Backups: %1$d stored, newest %2$d day(s) old. Scheduled backups: %3$s. Keep an off-site copy; on-server backups share the server\'s fate.', 'ab-security-shield' ),
+				$counts['backups'],
+				$age_days,
+				$schedule
+			),
+		);
+		if ( $age_days > 7 ) {
+			$actions[] = sprintf(
+				/* translators: %s: admin page URL. */
+				__( 'The newest backup is over a week old; create a fresh one: %s', 'ab-security-shield' ),
+				$this->admin_page_url( 'ab-security-shield-backup' )
+			);
+		}
 		return $lines;
 	}
 

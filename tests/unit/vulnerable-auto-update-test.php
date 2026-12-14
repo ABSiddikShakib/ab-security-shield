@@ -97,6 +97,7 @@ function fx_reset() {
 			'vuln_auto_update_include_themes'   => false,
 			'vuln_auto_update_notify'           => true,
 			'vuln_auto_update_maintenance_hour' => -1,
+			'backup_before_auto_update'         => false,
 			'alerts_enabled'                    => true,
 		)
 	);

@@ -918,6 +918,9 @@ class CentralManagement {
 				'enabled' => $auto->is_enabled(),
 				'counts'  => self::int_counts( $auto->summary_counts() ),
 			),
+			'backups'           => array(
+				'counts' => self::int_counts( ( new BackupManager( $this->clock ) )->summary_counts() ),
+			),
 			'lockouts_24h'      => $this->lockouts_since( $this->now() - DAY_IN_SECONDS ),
 			'lockouts_current'  => $this->current_lockouts(),
 			'watchdog'          => array(
@@ -2003,6 +2006,7 @@ class CentralManagement {
 		};
 		$watchdog = isset( $data['watchdog'] ) && is_array( $data['watchdog'] ) ? $data['watchdog'] : array();
 		$auto     = isset( $data['auto_update'] ) && is_array( $data['auto_update'] ) ? $data['auto_update'] : array();
+		$backups  = isset( $data['backups'] ) && is_array( $data['backups'] ) ? $data['backups'] : array();
 
 		return array(
 			'site_url'          => $text( isset( $data['site_url'] ) ? $data['site_url'] : '', 255 ),
@@ -2019,6 +2023,9 @@ class CentralManagement {
 			'auto_update'       => array(
 				'enabled' => ! empty( $auto['enabled'] ),
 				'counts'  => self::int_counts( isset( $auto['counts'] ) ? $auto['counts'] : array() ),
+			),
+			'backups'           => array(
+				'counts' => self::int_counts( isset( $backups['counts'] ) ? $backups['counts'] : array() ),
 			),
 			'lockouts_24h'      => isset( $data['lockouts_24h'] ) ? max( 0, (int) $data['lockouts_24h'] ) : 0,
 			'lockouts_current'  => isset( $data['lockouts_current'] ) ? max( 0, (int) $data['lockouts_current'] ) : 0,

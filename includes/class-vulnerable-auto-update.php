@@ -516,6 +516,7 @@ class VulnerableAutoUpdate {
 			'upgrader_failed'       => __( 'The WordPress upgrader reported a failure', 'ab-security-shield' ),
 			'version_unchanged'     => __( 'Update ran but the installed version did not change', 'ab-security-shield' ),
 			'plugin_inactive_after' => __( 'Update ran but the plugin is no longer active', 'ab-security-shield' ),
+			'backup_failed'         => __( 'The pre-update backup failed, so the update was skipped rather than running without a way back (see Security Shield > Backup)', 'ab-security-shield' ),
 		);
 		return isset( $labels[ $reason ] ) ? $labels[ $reason ] : $reason;
 	}
@@ -790,6 +791,20 @@ class VulnerableAutoUpdate {
 			'at'           => $this->now(),
 		);
 
+		// Pre-update backup (database + this component's
+		// files) when enabled: if it fails, the update is
+		// skipped rather than running without a way back.
+		$result['backup_id'] = '';
+		if ( Settings::get( 'backup_before_auto_update', true ) ) {
+			$backup = $this->pre_update_backup( $candidate );
+			if ( empty( $backup['ok'] ) ) {
+				$result['error'] = 'backup_failed';
+				$this->record_result( $result );
+				return $result;
+			}
+			$result['backup_id'] = isset( $backup['id'] ) ? (string) $backup['id'] : '';
+		}
+
 		try {
 			$outcome = $this->do_upgrade( $candidate );
 		} catch ( Throwable $e ) {
@@ -821,6 +836,48 @@ class VulnerableAutoUpdate {
 
 		$this->record_result( $result );
 		return $result;
+	}
+
+	/**
+	 * Take the pre-update backup for one candidate
+	 * (database + the component's files), or the injected
+	 * test provider.
+	 *
+	 * @param array<string,mixed> $candidate Candidate.
+	 * @return array<string,mixed> Backup result (ok/id/error).
+	 */
+	private function pre_update_backup( array $candidate ) {
+		if ( isset( $this->providers['backup'] ) ) {
+			return (array) call_user_func( $this->providers['backup'], $candidate );
+		}
+		$component_dir = '';
+		if ( 'plugin' === $candidate['type'] ) {
+			$dirname       = dirname( (string) $candidate['basename'] );
+			$component_dir = '.' === $dirname ? '' : 'plugins/' . $dirname;
+		} else {
+			$component_dir = 'themes/' . $candidate['basename'];
+		}
+		try {
+			return ( new BackupManager( $this->clock ) )->create_backup(
+				array(
+					'type'          => 'pre_update',
+					'trigger'       => 'pre_update',
+					'component_dir' => $component_dir,
+					'label'         => sprintf(
+						/* translators: 1: component name, 2: old version, 3: new version. */
+						__( 'Before updating %1$s %2$s -> %3$s', 'ab-security-shield' ),
+						$candidate['name'],
+						$candidate['installed_version'],
+						$candidate['new_version']
+					),
+				)
+			);
+		} catch ( Throwable $e ) {
+			return array(
+				'ok'    => false,
+				'error' => 'backup_failed',
+			);
+		}
 	}
 
 	/**
@@ -914,6 +971,7 @@ class VulnerableAutoUpdate {
 			'to_version'   => (string) $result['to_version'],
 			'result'       => $result['ok'] ? 'updated' : 'failed',
 			'error'        => (string) $result['error'],
+			'backup_id'    => isset( $result['backup_id'] ) ? (string) $result['backup_id'] : '',
 		);
 		if ( count( $state['history'] ) > self::MAX_HISTORY ) {
 			$state['history'] = array_slice( $state['history'], -self::MAX_HISTORY );

@@ -2,7 +2,7 @@
 
 Lightweight WordPress security plugin for small business and WooCommerce sites, by [AB Siddik Shakib](https://absiddikshakib.com/).
 
-> **Status: 2.3.3.** Tested on a local WordPress 7.2 install (including WooCommerce 11.3.2 and Elementor 4.4.3) and with the official Plugin Check tool. As with any security plugin, test on staging first and keep a current backup.
+> **Status: 2.3.4.** Tested on a local WordPress 7.2 install (including WooCommerce 11.3.2 and Elementor 4.4.3) and with the official Plugin Check tool. As with any security plugin, test on staging first and keep a current backup.
 
 ## Features
 
@@ -23,6 +23,7 @@ Lightweight WordPress security plugin for small business and WooCommerce sites, 
 - **Signed threat-intel feeds + watchdog** — optional signed signature / known-bad-hash / malicious-IP (login-only) feeds and anonymised aggregate threat reporting, all off by default with no built-in endpoint (owner-supplied HTTPS URL + HMAC secret, whole-feed validation, rollback, secrets never exported); bounded malware scan history with new/resolved comparison; suspicious WP-Cron reporting (report-only); optional 5-minute integrity watchdog (off by default, WP-Cron dependent, alert-only).
 - **Central management** — hub/agent roles (standalone by default): pair client sites with a one-time code, see health/version/counts for every site on one dashboard, hourly refresh, push settings profiles (secrets/central keys never pushed), trigger scans in bulk, transition email alerts. HMAC-signed requests, replay-protected, SSRF-guarded hub requests (public HTTPS; staging toggle for local sites), counts only leave client sites. A paired hub is highly privileged — protect it and revoke on agents when retired. `ABSS_DISABLE_CENTRAL` bypass.
 - **Opt-in auto-update of vulnerable plugins** (off by default) — WordPress.org fixing packages only, gated (exclude list, delay, major-jump/themes opt-in, maintenance hour), logged and emailed, no automatic rollback.
+- **Backup / restore** — manual + scheduled (daily/weekly, off by default) database/files/full backups (wp-content plugins/themes/uploads/mu-plugins; caches/symlinks/over-cap files skipped and reported) as hash-manifested zips in protected `wp-content/abss-backups/` storage, retention (default newest 5), optional passphrase encryption for manual backups (AES-256-GCM + PBKDF2; passphrase never stored, lost = unrecoverable), hash-verified download, verified import, and typed-confirmation restore with full archive/SQL validation, pre-restore safety backup and maintenance mode. Pre-auto-update backup on by default (update skipped if it fails). Limits: PHP time/memory/disk on large sites, same table prefix required, file restore never deletes newer files, wp-config/core not included, on-server storage is not off-site backup — download copies and keep host-level backups.
 - **Honest dashboard** — real configured state per module, no invented security score.
 
 ## Requirements
@@ -31,9 +32,9 @@ Lightweight WordPress security plugin for small business and WooCommerce sites, 
 - PHP 8.1+
 - Multisite: per-site settings/state, no network-admin UI; configure each site separately
 
-## Upgrade / rollback (2.3.3)
+## Upgrade / rollback (2.3.4)
 
-Back up files and database first. Updating preserves settings; vulnerable-plugin auto-update defaults to off (no behaviour change until enabled under Settings > Scans). Rollback: restore the 2.3.2 plugin files - auto-update settings/state are ignored. Rolling back this plugin does not roll back plugin/theme updates it already installed; restore those from backup.
+Back up files and database first. Updating preserves settings; scheduled backups default to off, and the pre-auto-update safety backup defaults on (auto-updates now back up first and skip if that fails). Rollback: restore the 2.3.3 plugin files - backup settings/state/cron are ignored/cleared, stored backups under `wp-content/abss-backups/` are kept. Rolling back this plugin does not roll back plugin/theme updates it already installed; restore those from backup.
 
 ## Installation
 

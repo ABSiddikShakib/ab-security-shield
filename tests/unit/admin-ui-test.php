@@ -63,7 +63,8 @@ check( 'vulnerabilities submenu registered', 'ab-security-shield-vulnerabilities
 check( 'database submenu registered', 'ab-security-shield-database' === $menus[6]['slug'] );
 check( 'sessions submenu registered', 'ab-security-shield-sessions' === $menus[7]['slug'] );
 check( 'central submenu registered', 'ab-security-shield-central' === $menus[8]['slug'] );
-check( 'settings submenu registered', 'ab-security-shield-settings' === $menus[9]['slug'] );
+check( 'backup submenu registered', 'ab-security-shield-backup' === $menus[9]['slug'] );
+check( 'settings submenu registered', 'ab-security-shield-settings' === $menus[10]['slug'] );
 check(
 	'all menus require manage_options',
 	array_reduce(
@@ -82,8 +83,8 @@ foreach ( $GLOBALS['abss_test_hooks']['admin_init'] as $callback ) {
 
 check( 'setting registered for abss_settings', 'abss_settings' === $GLOBALS['abss_test_registered']['option'] );
 check( 'setting not exposed in REST', false === $GLOBALS['abss_test_registered']['args']['show_in_rest'] );
-check( 'nine sections registered', 9 === count( $GLOBALS['abss_test_sections'] ) );
-check( 'all 122 fields registered', 122 === count( $GLOBALS['abss_test_fields'] ) );
+check( 'ten sections registered', 10 === count( $GLOBALS['abss_test_sections'] ) );
+check( 'all 129 fields registered', 129 === count( $GLOBALS['abss_test_fields'] ) );
 
 // --- Form sanitisation ----------------------------------------------------
 $page = new SettingsPage();
