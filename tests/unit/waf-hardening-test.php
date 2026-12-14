@@ -720,6 +720,134 @@ check( 'feed DNS private rejected', 'private_host' === ( new WafRuleFeed( $clock
 check( 'feed DNS mixed public+private rejected', 'private_host' === ( new WafRuleFeed( $clock, $mixed_resolver ) )->validate_url( 'https://feeds.example.com/rules.json' ) );
 check( 'feed DNS failure fails closed', 'dns_failed' === ( new WafRuleFeed( $clock, $empty_resolver ) )->validate_url( 'https://feeds.example.com/rules.json' ) );
 
+// Audit item 8: explicit SSRF deny list. PHP's private/
+// reserved filter alone passes CGNAT, documentation,
+// benchmarking, multicast and NAT64-embedded metadata.
+$public_ips = array(
+	'8.8.8.8',
+	'1.1.1.1',
+	'93.184.216.34',
+	'100.63.255.255',   // Just below CGNAT.
+	'100.128.0.1',      // Just above CGNAT.
+	'172.32.0.1',       // Just above private /12.
+	'198.20.0.1',       // Just above benchmarking /15.
+	'223.255.255.255',  // Just below multicast.
+	'2001:4860:4860::8888',
+	'2606:4700:4700::1111',
+	'64:ff9b::808:808', // NAT64 embedding public 8.8.8.8.
+	'2002:808:808::1',  // 6to4 embedding public 8.8.8.8.
+);
+foreach ( $public_ips as $ip ) {
+	check( 'SSRF public allowed: ' . $ip, WafRuleFeed::is_public_ip( $ip ) );
+}
+$blocked_ips = array(
+	'0.0.0.0',
+	'0.1.2.3',            // 0.0.0.0/8.
+	'10.0.0.1',
+	'100.64.0.1',         // CGNAT.
+	'100.100.100.200',    // CGNAT (also a metadata address).
+	'100.127.255.255',
+	'127.0.0.1',
+	'169.254.169.254',    // Link-local metadata.
+	'172.16.0.1',
+	'172.31.255.255',
+	'192.0.0.1',          // IETF protocol assignments.
+	'192.0.2.1',          // Documentation.
+	'192.88.99.1',        // Deprecated 6to4 relay.
+	'192.168.1.1',
+	'198.18.0.1',         // Benchmarking.
+	'198.19.255.255',
+	'198.51.100.1',       // Documentation.
+	'203.0.113.1',        // Documentation.
+	'224.0.0.1',          // Multicast.
+	'239.255.255.255',
+	'240.0.0.1',          // Reserved.
+	'255.255.255.255',
+	'::',
+	'::1',
+	'::ffff:8.8.8.8',     // Mapped form, even public.
+	'::ffff:10.0.0.1',
+	'::ffff:169.254.169.254',
+	'::10.0.0.1',         // Compatible form.
+	'::808:808',
+	'64:ff9b::a9fe:a9fe', // NAT64 metadata.
+	'64:ff9b::a00:1',     // NAT64 private.
+	'64:ff9b::6440:1',    // NAT64 CGNAT.
+	'64:ff9b:1::a9fe:a9fe', // Local-use NAT64.
+	'100::1',             // Discard-only.
+	'2001::1',            // Teredo.
+	'2001:2::1',          // Benchmarking.
+	'2001:db8::1',        // Documentation.
+	'2001:10::1',         // ORCHID.
+	'2001:20::1',         // ORCHIDv2.
+	'2002:a9fe:a9fe::1',  // 6to4 metadata.
+	'2002:a00:1::1',      // 6to4 private.
+	'3fff::1',            // Documentation.
+	'5f00::1',            // SRv6 SIDs.
+	'fc00::1',            // Unique-local.
+	'fd00:ec2::254',      // AWS IPv6 metadata.
+	'fe80::1',            // Link-local.
+	'fec0::1',            // Site-local.
+	'ff02::1',            // Multicast.
+	'not-an-ip',
+	'',
+);
+foreach ( $blocked_ips as $ip ) {
+	check( 'SSRF blocked: ' . ( '' === $ip ? '(empty)' : $ip ), ! WafRuleFeed::is_public_ip( $ip ) );
+}
+$cgnat_resolver = static function () {
+	return array( '100.64.0.1' );
+};
+$nat64_resolver = static function () {
+	return array( '64:ff9b::a9fe:a9fe' );
+};
+check( 'feed DNS CGNAT rejected', 'private_host' === ( new WafRuleFeed( $clock, $cgnat_resolver ) )->validate_url( 'https://feeds.example.com/rules.json' ) );
+check( 'feed DNS NAT64 metadata rejected', 'private_host' === ( new WafRuleFeed( $clock, $nat64_resolver ) )->validate_url( 'https://feeds.example.com/rules.json' ) );
+foreach ( array( 'https://100.64.0.1/rules.json', 'https://[64:ff9b::a9fe:a9fe]/rules.json', 'https://2852039166/rules.json', 'https://0xa9fea9fe/rules.json', 'https://metadata.google/rules.json' ) as $url ) {
+	check( 'feed SSRF syntax blocked: ' . $url, null !== WafRuleFeed::validate_url_syntax( $url ) );
+}
+
+// Private-sites toggle: genuinely private staging stays
+// allowed, metadata/CGNAT/special ranges never are.
+$always_blocked = array(
+	'169.254.169.254',
+	'100.64.0.1',
+	'100.100.100.200',
+	'64:ff9b::a9fe:a9fe',
+	'::ffff:169.254.169.254',
+	'192.0.2.1',
+	'198.18.0.1',
+	'224.0.0.1',
+	'240.0.0.1',
+	'0.0.0.0',
+	'fd00:ec2::254',
+	'ff02::1',
+	'2001:db8::1',
+	'2002:a9fe:a9fe::1',
+);
+foreach ( $always_blocked as $ip ) {
+	check( 'always blocked even with toggle: ' . $ip, WafRuleFeed::is_always_blocked_ip( $ip ) );
+}
+$staging_ips = array( '10.0.0.5', '172.16.0.5', '192.168.1.5', '127.0.0.1', '169.254.10.20', '::1', 'fd00::5', 'fe80::5', '8.8.8.8' );
+foreach ( $staging_ips as $ip ) {
+	check( 'staging allowed with toggle: ' . $ip, ! WafRuleFeed::is_always_blocked_ip( $ip ) );
+}
+foreach ( array( 'metadata.google.internal', 'metadata.google.internal.', 'metadata.google', '2852039166', '0xa9fea9fe', '0251.0376.0251.0376', '169.254.169.254.' ) as $host ) {
+	check( 'always blocked host: ' . $host, WafRuleFeed::is_always_blocked_host( $host ) );
+}
+foreach ( array( 'localhost', 'staging.local', 'client.example.com', '192.168.1.5' ) as $host ) {
+	check( 'staging host allowed: ' . $host, ! WafRuleFeed::is_always_blocked_host( $host ) );
+}
+$central = new ABSecurityShield\CentralManagement( $clock, $public_resolver );
+check( 'hub toggle: private staging allowed', null === $central->validate_site_url( 'http://192.168.1.5:8080/site', true ) );
+check( 'hub toggle: loopback staging allowed', null === $central->validate_site_url( 'http://[::1]:8080/site', true ) );
+check( 'hub toggle: metadata refused', 'private_host' === $central->validate_site_url( 'http://169.254.169.254', true ) );
+check( 'hub toggle: CGNAT refused', 'private_host' === $central->validate_site_url( 'http://100.64.0.1', true ) );
+check( 'hub toggle: NAT64 metadata refused', 'private_host' === $central->validate_site_url( 'http://[64:ff9b::a9fe:a9fe]', true ) );
+check( 'hub toggle: mapped metadata refused', 'private_host' === $central->validate_site_url( 'http://[::ffff:169.254.169.254]', true ) );
+check( 'hub toggle: numeric metadata refused', 'private_host' === $central->validate_site_url( 'http://2852039166', true ) );
+check( 'hub public: CGNAT refused', 'private_host' === $central->validate_site_url( 'https://100.64.0.1', false ) );
+
 // ------------------------------------------------------------------
 // Signed rule feed: update lifecycle with stubbed HTTP.
 // ------------------------------------------------------------------

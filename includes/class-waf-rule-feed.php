@@ -242,6 +242,13 @@ class WafRuleFeed {
 			return self::is_public_ip( $host ) ? null : 'private_host';
 		}
 
+		// Cloud metadata names and non-canonical numeric IP
+		// forms (2852039166, 0xa9fea9fe, 0251.0376.0251.0376)
+		// that some HTTP transports still parse as addresses.
+		if ( self::is_always_blocked_host( $host ) ) {
+			return 'private_host';
+		}
+
 		// Hostname: dotted, ASCII labels only (punycode for
 		// IDN), never localhost / local / internal names.
 		if ( false === strpos( $host, '.' )
@@ -255,24 +262,80 @@ class WafRuleFeed {
 	}
 
 	/**
-	 * Whether an IP address is public (not private,
-	 * reserved, loopback, link-local or unspecified).
+	 * Whether an IP address is a legitimate public
+	 * (globally routable unicast) address.
+	 *
+	 * PHP's FILTER_FLAG_NO_PRIV_RANGE / NO_RES_RANGE alone
+	 * pass several special ranges (CGNAT, documentation,
+	 * benchmarking, multicast, NAT64-embedded metadata),
+	 * so an explicit deny list is applied on top, and
+	 * translation forms are judged by the IPv4 address
+	 * they embed. IPv4-mapped / IPv4-compatible IPv6 forms
+	 * are refused outright: no legitimate feed or client
+	 * site is reached that way, and transports differ in
+	 * how they treat them.
 	 *
 	 * @param string $ip IP address.
 	 * @return bool
 	 */
 	public static function is_public_ip( $ip ) {
-		if ( false === filter_var( $ip, FILTER_VALIDATE_IP ) ) {
+		$packed = is_string( $ip ) ? inet_pton( $ip ) : false;
+		if ( false === $packed ) {
 			return false;
 		}
 
-		// IPv4-mapped IPv6 (::ffff:10.0.0.1) must be judged
-		// by the embedded IPv4 address.
-		$packed = inet_pton( $ip );
-		if ( false !== $packed && 16 === strlen( $packed )
-			&& "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff" === substr( $packed, 0, 12 ) ) {
-			$ip = inet_ntop( substr( $packed, 12 ) );
-			if ( false === $ip ) {
+		if ( 4 === strlen( $packed ) ) {
+			return self::is_public_ipv4( $packed );
+		}
+
+		// IPv4-compatible (::a.b.c.d, incl. :: and ::1) and
+		// IPv4-mapped (::ffff:a.b.c.d) forms.
+		if ( "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" === substr( $packed, 0, 12 )
+			|| "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff" === substr( $packed, 0, 12 ) ) {
+			return false;
+		}
+
+		// NAT64 well-known prefix 64:ff9b::/96 embeds the
+		// IPv4 destination in the last 32 bits: judge that
+		// address (64:ff9b::a9fe:a9fe is the cloud metadata
+		// address 169.254.169.254 through a translator).
+		if ( "\x00\x64\xff\x9b\x00\x00\x00\x00\x00\x00\x00\x00" === substr( $packed, 0, 12 ) ) {
+			return self::is_public_ipv4( substr( $packed, 12 ) );
+		}
+
+		// Local-use NAT64 64:ff9b:1::/48 embeds the IPv4
+		// address at a prefix-dependent offset; never a
+		// public destination.
+		if ( "\x00\x64\xff\x9b\x00\x01" === substr( $packed, 0, 6 ) ) {
+			return false;
+		}
+
+		// Only global unicast 2000::/3 is public. This
+		// excludes unique-local, link-local, site-local,
+		// multicast, discard-only and unallocated space.
+		if ( 0x20 !== ( ord( $packed[0] ) & 0xe0 ) ) {
+			return false;
+		}
+
+		// 6to4 2002::/16 embeds the IPv4 relay/destination
+		// in bits 16-48: judge the embedded address.
+		if ( "\x20\x02" === substr( $packed, 0, 2 ) ) {
+			return self::is_public_ipv4( substr( $packed, 2, 4 ) );
+		}
+
+		// Special ranges inside 2000::/3: Teredo,
+		// benchmarking, documentation (2001:db8::/32 and
+		// 3fff::/20) and ORCHID / ORCHIDv2.
+		$denied = array(
+			array( '2001::', 32 ),
+			array( '2001:2::', 48 ),
+			array( '2001:db8::', 32 ),
+			array( '2001:10::', 28 ),
+			array( '2001:20::', 28 ),
+			array( '3fff::', 20 ),
+		);
+		foreach ( $denied as $range ) {
+			if ( self::packed_in_prefix( $packed, (string) inet_pton( $range[0] ), $range[1] ) ) {
 				return false;
 			}
 		}
@@ -282,6 +345,203 @@ class WafRuleFeed {
 			FILTER_VALIDATE_IP,
 			FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE
 		);
+	}
+
+	/**
+	 * Whether a packed IPv4 address is public: explicit
+	 * special-range deny list plus PHP's private/reserved
+	 * filter as a backstop.
+	 *
+	 * @param string $packed Packed 4-byte address.
+	 * @return bool
+	 */
+	private static function is_public_ipv4( $packed ) {
+		$denied = array(
+			array( '0.0.0.0', 8 ),        // "This" network / unspecified.
+			array( '10.0.0.0', 8 ),       // Private.
+			array( '100.64.0.0', 10 ),    // CGNAT shared address space.
+			array( '127.0.0.0', 8 ),      // Loopback.
+			array( '169.254.0.0', 16 ),   // Link-local (incl. metadata).
+			array( '172.16.0.0', 12 ),    // Private.
+			array( '192.0.0.0', 24 ),     // IETF protocol assignments.
+			array( '192.0.2.0', 24 ),     // Documentation TEST-NET-1.
+			array( '192.88.99.0', 24 ),   // Deprecated 6to4 relay anycast.
+			array( '192.168.0.0', 16 ),   // Private.
+			array( '198.18.0.0', 15 ),    // Benchmarking.
+			array( '198.51.100.0', 24 ),  // Documentation TEST-NET-2.
+			array( '203.0.113.0', 24 ),   // Documentation TEST-NET-3.
+			array( '224.0.0.0', 4 ),      // Multicast.
+			array( '240.0.0.0', 4 ),      // Reserved (incl. broadcast).
+		);
+		foreach ( $denied as $range ) {
+			if ( self::packed_in_prefix( $packed, (string) inet_pton( $range[0] ), $range[1] ) ) {
+				return false;
+			}
+		}
+
+		$dotted = inet_ntop( $packed );
+		return false !== $dotted && false !== filter_var(
+			$dotted,
+			FILTER_VALIDATE_IP,
+			FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE
+		);
+	}
+
+	/**
+	 * Whether an address must be refused even when the
+	 * central hub's private-sites (staging) toggle is on.
+	 * Genuinely private / loopback / link-local / unique-
+	 * local staging addresses are not always-blocked, but
+	 * cloud metadata, CGNAT, documentation, benchmarking,
+	 * multicast, reserved and translation-embedded forms
+	 * of those are: there is no staging reason to pair
+	 * with them. Invalid input fails closed.
+	 *
+	 * @param string $ip IP address.
+	 * @return bool
+	 */
+	public static function is_always_blocked_ip( $ip ) {
+		$packed = is_string( $ip ) ? inet_pton( $ip ) : false;
+		if ( false === $packed ) {
+			return true;
+		}
+
+		if ( 4 === strlen( $packed ) ) {
+			// Cloud metadata (AWS/Azure/GCP/Oracle and
+			// friends) inside link-local space; other
+			// link-local staging hosts stay allowed.
+			if ( "\xa9\xfe\xa9\xfe" === $packed ) {
+				return true;
+			}
+			$denied = array(
+				array( '0.0.0.0', 8 ),
+				array( '100.64.0.0', 10 ), // CGNAT (incl. some metadata).
+				array( '192.0.0.0', 24 ),
+				array( '192.0.2.0', 24 ),
+				array( '192.88.99.0', 24 ),
+				array( '198.18.0.0', 15 ),
+				array( '198.51.100.0', 24 ),
+				array( '203.0.113.0', 24 ),
+				array( '224.0.0.0', 4 ),
+				array( '240.0.0.0', 4 ),
+			);
+			foreach ( $denied as $range ) {
+				if ( self::packed_in_prefix( $packed, (string) inet_pton( $range[0] ), $range[1] ) ) {
+					return true;
+				}
+			}
+			return false;
+		}
+
+		// Loopback staging stays allowed; the compatible
+		// check below would otherwise catch ::1.
+		if ( inet_pton( '::1' ) === $packed ) {
+			return false;
+		}
+
+		// Mapped/compatible forms, local-use NAT64 and the
+		// AWS IPv6 metadata address are always refused.
+		if ( "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" === substr( $packed, 0, 12 )
+			|| "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff" === substr( $packed, 0, 12 )
+			|| "\x00\x64\xff\x9b\x00\x01" === substr( $packed, 0, 6 )
+			|| inet_pton( 'fd00:ec2::254' ) === $packed ) {
+			return true;
+		}
+
+		// NAT64 / 6to4: the embedded IPv4 destination
+		// decides, so embedded metadata/CGNAT stay blocked
+		// while embedded private staging remains possible.
+		if ( "\x00\x64\xff\x9b\x00\x00\x00\x00\x00\x00\x00\x00" === substr( $packed, 0, 12 ) ) {
+			return self::is_always_blocked_ip( (string) inet_ntop( substr( $packed, 12 ) ) );
+		}
+		if ( "\x20\x02" === substr( $packed, 0, 2 ) ) {
+			return self::is_always_blocked_ip( (string) inet_ntop( substr( $packed, 2, 4 ) ) );
+		}
+
+		// Staging-allowed IPv6: unique-local and link-local
+		// (loopback was handled above).
+		if ( self::packed_in_prefix( $packed, (string) inet_pton( 'fc00::' ), 7 )
+			|| self::packed_in_prefix( $packed, (string) inet_pton( 'fe80::' ), 10 ) ) {
+			return false;
+		}
+
+		// Anything outside global unicast that is not a
+		// staging range above (multicast, site-local,
+		// discard-only, SRv6 SIDs, unallocated) is refused.
+		if ( 0x20 !== ( ord( $packed[0] ) & 0xe0 ) ) {
+			return true;
+		}
+
+		$denied = array(
+			array( '2001::', 32 ),
+			array( '2001:2::', 48 ),
+			array( '2001:db8::', 32 ),
+			array( '2001:10::', 28 ),
+			array( '2001:20::', 28 ),
+			array( '3fff::', 20 ),
+		);
+		foreach ( $denied as $range ) {
+			if ( self::packed_in_prefix( $packed, (string) inet_pton( $range[0] ), $range[1] ) ) {
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	/**
+	 * Whether a URL host must be refused even with the
+	 * private-sites toggle on: cloud metadata names,
+	 * always-blocked IP literals (trailing dot included)
+	 * and non-canonical numeric IP forms some transports
+	 * parse as addresses (single integer, hex, octal or
+	 * short dotted forms). Ordinary hostnames and private
+	 * staging addresses return false.
+	 *
+	 * @param string $host URL host, brackets optional.
+	 * @return bool
+	 */
+	public static function is_always_blocked_host( $host ) {
+		$host = rtrim( strtolower( trim( (string) $host, '[]' ) ), '.' );
+
+		if ( in_array( $host, array( 'metadata.google.internal', 'metadata.google', 'metadata', 'instance-data' ), true ) ) {
+			return true;
+		}
+
+		if ( false !== filter_var( $host, FILTER_VALIDATE_IP ) ) {
+			return self::is_always_blocked_ip( $host );
+		}
+
+		// Every label numeric/hex means this is an address
+		// in a non-canonical encoding, not a hostname (a
+		// real TLD is never all-numeric).
+		foreach ( explode( '.', $host ) as $label ) {
+			if ( 1 !== preg_match( '/^(?:0x[0-9a-f]+|[0-9]+)$/', $label ) ) {
+				return false;
+			}
+		}
+		return '' !== $host;
+	}
+
+	/**
+	 * Whether a packed address lies inside a prefix.
+	 *
+	 * @param string $packed Packed address.
+	 * @param string $prefix Packed prefix address.
+	 * @param int    $bits   Prefix length in bits.
+	 * @return bool
+	 */
+	private static function packed_in_prefix( $packed, $prefix, $bits ) {
+		$whole = intdiv( $bits, 8 );
+		if ( $whole > 0 && substr( $packed, 0, $whole ) !== substr( $prefix, 0, $whole ) ) {
+			return false;
+		}
+		$rest = $bits % 8;
+		if ( 0 === $rest ) {
+			return true;
+		}
+		$mask = ( 0xff << ( 8 - $rest ) ) & 0xff;
+		return ( ord( $packed[ $whole ] ) & $mask ) === ( ord( $prefix[ $whole ] ) & $mask );
 	}
 
 	/**

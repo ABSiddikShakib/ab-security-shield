@@ -32,6 +32,9 @@ use ABSecurityShield\Settings;
 use ABSecurityShield\BotProtection;
 
 Settings::ensure_defaults();
+// Block mode: fresh default is monitor (2.3.8), and this
+// fixture proves form submissions are hard-blocked there.
+Settings::update( array( 'bot_mode' => 'block' ) );
 $GLOBALS['abss_test_can']       = false;
 $GLOBALS['abss_test_logged_in'] = false;
 

@@ -29,6 +29,30 @@ class Settings {
 	const VERSION_OPTION = 'abss_version';
 
 	/**
+	 * Per-request cache of the merged/sanitised settings.
+	 *
+	 * @var array<string,mixed>|null
+	 */
+	private static $cache = null;
+
+	/**
+	 * Exact stored option value the cache was built from.
+	 * Compared with === on every read (see all()).
+	 *
+	 * @var mixed
+	 */
+	private static $cache_stored = null;
+
+	/**
+	 * Whether the per-request cache is populated. Separate
+	 * from $cache_stored, which may legitimately be null-ish
+	 * stored data.
+	 *
+	 * @var bool
+	 */
+	private static $cache_valid = false;
+
+	/**
 	 * Safe default settings.
 	 *
 	 * Risky hardening that can break real sites (XML-RPC, file editor,
@@ -67,9 +91,14 @@ class Settings {
 			// the secret key is masked in the UI and never
 			// exported/imported. Provider outages fail open by
 			// default (allow + log) so a third-party outage
-			// cannot lock every customer out.
+			// cannot lock every customer out. Monitor mode is
+			// the fresh-install default (2.3.8, like the WAF):
+			// submissions are logged/counted but never blocked
+			// until the owner reviews false positives and
+			// switches to block. Existing installs keep their
+			// saved mode (see ensure_defaults()).
 			'bot_protection_enabled'              => true,
-			'bot_mode'                            => 'block',
+			'bot_mode'                            => 'monitor',
 			'bot_honeypot_enabled'                => true,
 			'bot_timing_enabled'                  => true,
 			'bot_timing_min_seconds'              => 2,
@@ -386,27 +415,51 @@ class Settings {
 	public static function all() {
 		$stored = get_option( self::OPTION_NAME, array() );
 
+		// Per-request cache of the merged/sanitised settings:
+		// Settings::get() is called many times per request and
+		// re-sanitising every key (incl. regex validation of
+		// custom rules) each time is wasted CPU. The previous
+		// cache key md5()ed the JSON of the whole stored array
+		// on every call, which cost about as much as the work
+		// it saved. Instead the exact stored value is kept
+		// and compared with === : an identity comparison of
+		// the ~135-key array is far cheaper than encoding and
+		// hashing it, and it preserves the old behaviour
+		// exactly — any write to the option within the
+		// request (Settings::update(), a direct update_option()
+		// by another module, switch_to_blog() to a site with
+		// different settings, deletion) makes the stored value
+		// differ, so stale settings can never be served. A
+		// write of an identical value needs no recompute
+		// because the merged result would be identical too.
+		if ( self::$cache_valid && $stored === self::$cache_stored ) {
+			return self::$cache;
+		}
+
+		self::$cache_stored = $stored;
 		if ( ! is_array( $stored ) ) {
 			$stored = array();
 		}
 
-		// Per-request cache keyed by the exact stored value:
-		// Settings::get() is called many times per request and
-		// sanitising ~97 keys (incl. regex validation of custom
-		// rules) each time is wasted CPU. Any settings write
-		// changes the stored value, so the key changes with it
-		// and stale values can never be served.
-		static $cache_key = null;
-		static $cache     = null;
-		$key              = md5( (string) json_encode( $stored ) ); // phpcs:ignore WordPress.WP.AlternativeFunctions.json_encode_json_encode -- Cache key only, never output; must not depend on wp_json_encode being loaded.
-		if ( $key === $cache_key && is_array( $cache ) ) {
-			return $cache;
-		}
+		self::$cache       = self::sanitize( array_merge( self::defaults(), self::migrate_legacy( $stored ) ) );
+		self::$cache_valid = true;
 
-		$cache_key = $key;
-		$cache     = self::sanitize( array_merge( self::defaults(), self::migrate_legacy( $stored ) ) );
+		return self::$cache;
+	}
 
-		return $cache;
+	/**
+	 * Drop the per-request settings cache. Called by every
+	 * write path in this class; the identity check in all()
+	 * also catches writes made outside this class, so this
+	 * is belt-and-braces for writers that know they changed
+	 * the option.
+	 *
+	 * @return void
+	 */
+	public static function clear_cache() {
+		self::$cache        = null;
+		self::$cache_stored = null;
+		self::$cache_valid  = false;
 	}
 
 	/**
@@ -494,7 +547,10 @@ class Settings {
 
 		$merged = array_merge( self::all(), $values );
 
-		return update_option( self::OPTION_NAME, self::sanitize( $merged ), false );
+		$updated = update_option( self::OPTION_NAME, self::sanitize( $merged ), false );
+		self::clear_cache();
+
+		return $updated;
 	}
 
 	/**
@@ -509,13 +565,28 @@ class Settings {
 
 		if ( null === $stored || ! is_array( $stored ) ) {
 			add_option( self::OPTION_NAME, self::defaults(), '', false );
+			self::clear_cache();
 			return;
 		}
 
-		$merged = self::sanitize( array_merge( self::defaults(), self::migrate_legacy( $stored ) ) );
+		$stored = self::migrate_legacy( $stored );
+
+		// 2.3.8: bot protection defaults to monitor mode on
+		// fresh installs. A site that already has stored
+		// settings but no bot_mode key was running with the
+		// old block default (or predates the feature and
+		// would have received block on upgrade), so pin
+		// block explicitly instead of silently flipping it
+		// to monitor. A saved bot_mode is never touched.
+		if ( ! isset( $stored['bot_mode'] ) ) {
+			$stored['bot_mode'] = 'block';
+		}
+
+		$merged = self::sanitize( array_merge( self::defaults(), $stored ) );
 
 		if ( $merged !== $stored ) {
 			update_option( self::OPTION_NAME, $merged, false );
+			self::clear_cache();
 		}
 	}
 
@@ -527,7 +598,10 @@ class Settings {
 	 * @return bool Whether the option was updated.
 	 */
 	public static function reset_defaults() {
-		return update_option( self::OPTION_NAME, self::defaults(), false );
+		$updated = update_option( self::OPTION_NAME, self::defaults(), false );
+		self::clear_cache();
+
+		return $updated;
 	}
 
 	/**

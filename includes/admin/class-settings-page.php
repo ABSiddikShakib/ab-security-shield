@@ -654,10 +654,10 @@ class SettingsPage {
 				'section'     => 'bot',
 				'type'        => 'select',
 				'label'       => __( 'Bot protection mode', 'ab-security-shield' ),
-				'description' => __( 'Block: honeypot/scanner hard signals and failed CAPTCHAs are rejected. Monitor: matches are logged and counted but every submission is allowed — use it first on a busy store to check for false positives.', 'ab-security-shield' ),
+				'description' => __( 'Monitor (fresh-install default): matches are logged and counted but every submission is allowed, so checkout can never hard-block a real customer on day one. Review the counters/activity log for a few days, then switch to Block: honeypot/scanner hard signals and failed CAPTCHAs are rejected.', 'ab-security-shield' ),
 				'options'     => array(
-					'block'   => __( 'Block (default)', 'ab-security-shield' ),
-					'monitor' => __( 'Monitor only (log, allow everything)', 'ab-security-shield' ),
+					'monitor' => __( 'Monitor only (default; log, allow everything)', 'ab-security-shield' ),
+					'block'   => __( 'Block', 'ab-security-shield' ),
 				),
 			),
 			array(
@@ -1597,7 +1597,7 @@ class SettingsPage {
 				'type'           => 'checkbox',
 				'label'          => __( 'All database tables', 'ab-security-shield' ),
 				'checkbox_label' => __( 'Back up every table in the database, not only this site\'s prefixed tables', 'ab-security-shield' ),
-				'description'    => __( 'Off by default: only tables with this site\'s prefix are backed up, which is correct for shared databases and multisite. Turn on only when this site owns the whole database. Views are always skipped.', 'ab-security-shield' ),
+				'description'    => __( 'Off by default: only tables with this site\'s prefix are backed up, which is correct for shared databases and multisite. Turn on only when this site owns the whole database. Note: for safety, restore/import only accepts tables with this site\'s prefix, so a backup containing other tables cannot be restored by this plugin — restore those with host tools. Views are always skipped.', 'ab-security-shield' ),
 			),
 			array(
 				'key'            => 'backup_before_auto_update',
@@ -2041,7 +2041,7 @@ class SettingsPage {
 		<?php endif; ?>
 		<table class="widefat striped" style="max-width:760px;">
 			<tbody>
-				<tr><th scope="row"><?php echo esc_html__( 'State', 'ab-security-shield' ); ?></th><td><?php echo esc_html( $bot->is_enabled() ? sprintf( /* translators: %s: block or monitor. */ __( 'Enabled (%s mode)', 'ab-security-shield' ), (string) Settings::get( 'bot_mode', 'block' ) ) : __( 'Disabled', 'ab-security-shield' ) ); ?></td></tr>
+				<tr><th scope="row"><?php echo esc_html__( 'State', 'ab-security-shield' ); ?></th><td><?php echo esc_html( $bot->is_enabled() ? sprintf( /* translators: %s: block or monitor. */ __( 'Enabled (%s mode)', 'ab-security-shield' ), (string) Settings::get( 'bot_mode', 'monitor' ) ) : __( 'Disabled', 'ab-security-shield' ) ); ?></td></tr>
 				<tr><th scope="row"><?php echo esc_html__( 'CAPTCHA provider', 'ab-security-shield' ); ?></th>
 					<td>
 						<?php

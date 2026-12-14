@@ -57,6 +57,16 @@ class DashboardPage {
 				</p>
 			</div>
 
+			<?php if ( ! empty( $settings['bot_protection_enabled'] ) && 'monitor' === ( $settings['bot_mode'] ?? 'monitor' ) ) : ?>
+				<div class="notice notice-warning">
+					<p>
+						<strong><?php echo esc_html__( 'Bot protection is in monitor mode.', 'ab-security-shield' ); ?></strong>
+						<?php echo esc_html__( 'Submissions are logged and counted but nothing is blocked yet — this is the safe fresh-install default so checkout cannot reject real customers. After a few days, review the bot counters and activity log for false positives, then switch to block mode.', 'ab-security-shield' ); ?>
+						<a href="<?php echo esc_url( $this->settings_url( 'bot' ) ); ?>"><?php echo esc_html__( 'Review bot protection settings', 'ab-security-shield' ); ?></a>
+					</p>
+				</div>
+			<?php endif; ?>
+
 			<div class="abss-grid">
 				<?php foreach ( $items as $item ) : ?>
 					<div class="abss-card">

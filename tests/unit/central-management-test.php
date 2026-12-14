@@ -13,7 +13,36 @@ $_SERVER['HTTP_USER_AGENT'] = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.3
 require __DIR__ . '/wp-stubs.php';
 require __DIR__ . '/wp-admin-stubs.php';
 require __DIR__ . '/fake-wpdb.php';
-$GLOBALS['wpdb'] = new ABSS_Fake_WPDB();
+
+// Fake wpdb extended for the agent-state CAS writes: plain
+// INSERT-if-absent on the options table (unique option_name,
+// like MySQL) and a one-shot interleaving hook that runs a
+// competing writer just before a CAS UPDATE/INSERT lands,
+// simulating concurrent requests with stale snapshots.
+class ABSS_Central_Test_WPDB extends ABSS_Fake_WPDB {
+	public $before_agent_state_write = null;
+
+	public function query( $query ) {
+		$is_agent_write = ( false !== strpos( $query, 'abss_central_agent' ) )
+			&& ( 0 === strpos( $query, 'UPDATE `wp_options`' )
+				|| 0 === strpos( $query, 'INSERT INTO `wp_options`' ) );
+		if ( $is_agent_write && null !== $this->before_agent_state_write ) {
+			$hook                            = $this->before_agent_state_write;
+			$this->before_agent_state_write = null;
+			call_user_func( $hook );
+		}
+		if ( preg_match( "/INSERT INTO `wp_options` \\(option_name, option_value, autoload\\) VALUES \\('([^']*)', '((?:[^']|'')*)', '([^']*)'\\)/", $query, $m ) ) {
+			$this->queries[] = $query;
+			if ( array_key_exists( $m[1], $GLOBALS['abss_test_options'] ) ) {
+				return false; // Duplicate key: concurrent creator won.
+			}
+			$GLOBALS['abss_test_options'][ $m[1] ] = unserialize( str_replace( "''", "'", $m[2] ), array( 'allowed_classes' => false ) ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.serialize_unserialize -- Test fake only.
+			return 1;
+		}
+		return parent::query( $query );
+	}
+}
+$GLOBALS['wpdb'] = new ABSS_Central_Test_WPDB();
 
 $failures = 0;
 
@@ -266,6 +295,175 @@ $after    = array(
 	'x-abss-signature' => CentralManagement::sign_request( $secret, 'GET', $route, $now, $nonce6, '' ),
 );
 check( 'revoked secret no longer verifies', ! $central->verify_signed_request( 'GET', $route, $after, '', '198.51.100.9' )['ok'] );
+
+// --- Pairing/revoke races (audit item 7) -------------------------------------------
+// Interleaved writers via the fake-wpdb hook: a competing
+// state change lands between this request's snapshot read
+// and its CAS write, exactly like a concurrent request.
+$race_ip = 20;
+$next_ip = static function () use ( &$race_ip ) {
+	return '198.51.100.' . ( $race_ip++ );
+};
+
+// Generation increments on generate/exchange/revoke.
+$gen_before = $central->agent_state()['generation'];
+$pair_race  = $central->generate_pairing_code();
+check( 'generate bumps generation', $central->agent_state()['generation'] === $gen_before + 1 );
+$exchange_race = $central->pair_exchange( array( 'code' => $pair_race['code'], 'hub_url' => 'https://hub.example.com/', 'hub_name' => 'Hub' ), $next_ip() );
+check( 'race-test pairing succeeds', 200 === $exchange_race['status'] );
+check( 'exchange bumps generation', $central->agent_state()['generation'] === $gen_before + 2 );
+$secret_race = $exchange_race['payload']['secret'];
+
+// Last-contact touch does not bump generation and updates
+// only that field on fresh state: a concurrent rename
+// landing during the touch must survive it.
+$now += 60;
+$GLOBALS['wpdb']->before_agent_state_write = static function () {
+	$state             = get_option( 'abss_central_agent' );
+	$state['hub_name'] = 'Renamed Hub';
+	update_option( 'abss_central_agent', $state, false );
+};
+$nonce_touch   = bin2hex( random_bytes( 16 ) );
+$touch_headers = array(
+	'x-abss-timestamp' => (string) $now,
+	'x-abss-nonce'     => $nonce_touch,
+	'x-abss-signature' => CentralManagement::sign_request( $secret_race, 'GET', $route, $now, $nonce_touch, '' ),
+);
+check( 'signed request survives last-contact contention', $central->verify_signed_request( 'GET', $route, $touch_headers, '', $next_ip() )['ok'] );
+$state = $central->agent_state();
+check( 'last-contact update is targeted (concurrent rename kept)', 'Renamed Hub' === $state['hub_name'] && $state['last_contact_at'] === $now );
+check( 'last-contact does not bump generation', $state['generation'] === $gen_before + 2 );
+
+// Revoke landing during a signed request's last-contact
+// write wins: request rejected, secret stays revoked.
+$now += 60;
+$GLOBALS['wpdb']->before_agent_state_write = static function () use ( $central ) {
+	$central->revoke_agent();
+};
+$nonce_revoke   = bin2hex( random_bytes( 16 ) );
+$revoke_headers = array(
+	'x-abss-timestamp' => (string) $now,
+	'x-abss-nonce'     => $nonce_revoke,
+	'x-abss-signature' => CentralManagement::sign_request( $secret_race, 'GET', $route, $now, $nonce_revoke, '' ),
+);
+check( 'revoke during verify rejects request', ! $central->verify_signed_request( 'GET', $route, $revoke_headers, '', $next_ip() )['ok'] );
+check( 'stale last-contact save cannot resurrect revoked secret', ! $central->agent_is_paired() && '' === $central->agent_state()['secret_encrypted'] );
+
+// Code-reuse race: a competing exchange consumes the code
+// first; this exchange's CAS loses and mints nothing.
+$pair_reuse = $central->generate_pairing_code();
+$GLOBALS['wpdb']->before_agent_state_write = static function () {
+	$state                        = get_option( 'abss_central_agent' );
+	$state['pairing_hash']        = '';
+	$state['pairing_expires_at']  = 0;
+	$state['secret_encrypted']    = 'competitor-secret';
+	$state['generation']          = (int) $state['generation'] + 1;
+	update_option( 'abss_central_agent', $state, false );
+};
+$loser = $central->pair_exchange( array( 'code' => $pair_reuse['code'] ), $next_ip() );
+check( 'concurrent code consumption: loser gets generic 403', 403 === $loser['status'] && ! isset( $loser['payload']['secret'] ) );
+check( 'concurrent code consumption: winner state kept', 'competitor-secret' === $central->agent_state()['secret_encrypted'] );
+$central->revoke_agent();
+
+// Revoke wins over a concurrent exchange: code valid at
+// snapshot time, revoked before the claim lands.
+$pair_revoke = $central->generate_pairing_code();
+$GLOBALS['wpdb']->before_agent_state_write = static function () use ( $central ) {
+	$central->revoke_agent();
+};
+$revoked_exchange = $central->pair_exchange( array( 'code' => $pair_revoke['code'] ), $next_ip() );
+check( 'revoke during exchange: exchange fails', 403 === $revoked_exchange['status'] && ! isset( $revoked_exchange['payload']['secret'] ) );
+check( 'revoke during exchange: no secret resurrected', ! $central->agent_is_paired() && '' === $central->agent_state()['pairing_hash'] );
+
+// Generate racing a revoke must not resurrect a code.
+$pair_gen = $central->generate_pairing_code();
+check( 'pre-race code generated', $pair_gen['ok'] );
+$GLOBALS['wpdb']->before_agent_state_write = static function () use ( $central ) {
+	$central->revoke_agent();
+};
+$gen_loser = $central->generate_pairing_code();
+check( 'generate racing revoke fails cleanly', ! $gen_loser['ok'] && '' === $gen_loser['code'] );
+check( 'generate racing revoke stores no code', '' === $central->agent_state()['pairing_hash'] && ! $central->agent_is_paired() );
+
+// Rotation is atomic: pairing again replaces the secret in
+// the same claim; old secret dies, code cannot be reused.
+$pair_rot1     = $central->generate_pairing_code();
+$exchange_rot1 = $central->pair_exchange( array( 'code' => $pair_rot1['code'], 'hub_url' => 'https://hub.example.com/' ), $next_ip() );
+$secret_rot1   = $exchange_rot1['payload']['secret'];
+$pair_rot2     = $central->generate_pairing_code();
+check( 'rotate code generated while paired', $pair_rot2['ok'] && $central->agent_is_paired() );
+$exchange_rot2 = $central->pair_exchange( array( 'code' => $pair_rot2['code'], 'hub_url' => 'https://hub.example.com/' ), $next_ip() );
+$secret_rot2   = $exchange_rot2['payload']['secret'];
+check( 'rotation mints a different secret', 200 === $exchange_rot2['status'] && $secret_rot2 !== $secret_rot1 );
+$nonce_old   = bin2hex( random_bytes( 16 ) );
+$old_headers = array(
+	'x-abss-timestamp' => (string) $now,
+	'x-abss-nonce'     => $nonce_old,
+	'x-abss-signature' => CentralManagement::sign_request( $secret_rot1, 'GET', $route, $now, $nonce_old, '' ),
+);
+check( 'rotated-out secret rejected', ! $central->verify_signed_request( 'GET', $route, $old_headers, '', $next_ip() )['ok'] );
+$nonce_new   = bin2hex( random_bytes( 16 ) );
+$new_headers = array(
+	'x-abss-timestamp' => (string) $now,
+	'x-abss-nonce'     => $nonce_new,
+	'x-abss-signature' => CentralManagement::sign_request( $secret_rot2, 'GET', $route, $now, $nonce_new, '' ),
+);
+check( 'rotated-in secret accepted', $central->verify_signed_request( 'GET', $route, $new_headers, '', $next_ip() )['ok'] );
+check( 'rotation code reuse rejected', 403 === $central->pair_exchange( array( 'code' => $pair_rot2['code'] ), $next_ip() )['status'] );
+
+// Revoke during a rotation exchange kills both secrets.
+$pair_rot3 = $central->generate_pairing_code();
+$GLOBALS['wpdb']->before_agent_state_write = static function () use ( $central ) {
+	$central->revoke_agent();
+};
+check( 'revoke during rotation exchange fails it', 403 === $central->pair_exchange( array( 'code' => $pair_rot3['code'] ), $next_ip() )['status'] );
+check( 'revoke during rotation leaves nothing paired', ! $central->agent_is_paired() );
+
+// First-ever state creation is insert-if-absent: a
+// concurrent creator wins and is not overwritten.
+delete_option( 'abss_central_agent' );
+$GLOBALS['wpdb']->before_agent_state_write = static function () {
+	update_option(
+		'abss_central_agent',
+		array(
+			'pairing_hash'       => 'competitor-hash',
+			'pairing_expires_at' => 9999999999,
+			'secret_encrypted'   => '',
+			'hub_url'            => '',
+			'hub_name'           => '',
+			'paired_at'          => 0,
+			'last_contact_at'    => 0,
+			'generation'         => 7,
+		),
+		false
+	);
+};
+$insert_loser = $central->generate_pairing_code();
+check( 'insert race: concurrent creator not overwritten', ! $insert_loser['ok'] && 'competitor-hash' === $central->agent_state()['pairing_hash'] );
+delete_option( 'abss_central_agent' );
+$pair_fresh = $central->generate_pairing_code();
+check( 'insert path creates first state', $pair_fresh['ok'] && 1 === $central->agent_state()['generation'] );
+
+// Legacy state without a generation key still pairs, and
+// gains generation 1 from the exchange.
+$legacy_code = 'ABSS-01234567-89ABCDEF-01234567-89ABCDEF';
+update_option(
+	'abss_central_agent',
+	array(
+		'pairing_hash'       => hash( 'sha256', CentralManagement::normalize_pairing_code( $legacy_code ) ),
+		'pairing_expires_at' => $now + 900,
+		'secret_encrypted'   => '',
+		'hub_url'            => '',
+		'hub_name'           => '',
+		'paired_at'          => 0,
+		'last_contact_at'    => 0,
+	),
+	false
+);
+$legacy_exchange = $central->pair_exchange( array( 'code' => $legacy_code ), $next_ip() );
+check( 'legacy state (no generation) pairs', 200 === $legacy_exchange['status'] && 1 === $central->agent_state()['generation'] );
+$central->revoke_agent();
+check( 'revoke leaves tombstone, not a missing option', false !== get_option( 'abss_central_agent', false ) && ! $central->agent_is_paired() );
 
 // --- Hub SSRF validation -----------------------------------------------------------
 Settings::update( array( 'central_role' => 'hub' ) );

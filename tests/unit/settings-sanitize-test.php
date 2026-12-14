@@ -188,5 +188,55 @@ check( 'export includes custom rules+exclusions', isset( $export2['settings']['w
 check( 'export with nested rules validates import', $transfer->validate_import( $transfer->export_json() )['ok'], true );
 
 
+// --- Per-request cache invalidation (audit perf item) ---
+// Warm the cache, then every write path within the same
+// request must be visible on the next read.
+Settings::update( array( 'login_max_attempts' => 6 ) );
+check( 'cache warm read', Settings::get( 'login_max_attempts' ), 6 );
+check( 'cache warm read again', Settings::get( 'login_max_attempts' ), 6 );
+Settings::update( array( 'login_max_attempts' => 11 ) );
+check( 'Settings::update invalidates cache', Settings::get( 'login_max_attempts' ), 11 );
+// Direct option writes by other modules (central push,
+// settings import, WAF exclusions) bypass Settings::update;
+// the identity guard in all() must still catch them.
+$direct                      = get_option( Settings::OPTION_NAME );
+$direct['login_max_attempts'] = 13;
+update_option( Settings::OPTION_NAME, $direct, false );
+check( 'direct update_option invalidates cache', Settings::get( 'login_max_attempts' ), 13 );
+delete_option( Settings::OPTION_NAME );
+check( 'deleted option falls back to defaults', Settings::get( 'login_max_attempts' ), $defaults['login_max_attempts'] );
+Settings::ensure_defaults();
+check( 'ensure_defaults after delete restores defaults', Settings::all(), $defaults );
+Settings::update( array( 'login_max_attempts' => 14 ) );
+Settings::reset_defaults();
+check( 'reset_defaults invalidates cache', Settings::get( 'login_max_attempts' ), $defaults['login_max_attempts'] );
+// Mutating a returned array must not poison the cache.
+$mutated                      = Settings::all();
+$mutated['login_max_attempts'] = 99;
+check( 'returned array mutation does not poison cache', Settings::get( 'login_max_attempts' ), $defaults['login_max_attempts'] );
+Settings::clear_cache();
+check( 'clear_cache forces recompute with same result', Settings::all(), $defaults );
+
+// --- 2.3.8 bot-mode default migration ---
+// Fresh install: monitor. Existing stored settings without
+// bot_mode: pinned to the old block default. Saved mode kept.
+delete_option( Settings::OPTION_NAME );
+Settings::ensure_defaults();
+check( 'fresh install bot mode monitor', Settings::get( 'bot_mode' ), 'monitor' );
+$legacy = Settings::defaults();
+unset( $legacy['bot_mode'] );
+update_option( Settings::OPTION_NAME, $legacy, false );
+Settings::clear_cache();
+Settings::ensure_defaults();
+check( 'existing install without bot_mode keeps block', Settings::get( 'bot_mode' ), 'block' );
+Settings::update( array( 'bot_mode' => 'monitor' ) );
+Settings::ensure_defaults();
+check( 'saved monitor survives ensure_defaults', Settings::get( 'bot_mode' ), 'monitor' );
+Settings::update( array( 'bot_mode' => 'block' ) );
+Settings::ensure_defaults();
+check( 'saved block survives ensure_defaults', Settings::get( 'bot_mode' ), 'block' );
+Settings::reset_defaults();
+check( 'reset defaults bot mode monitor', Settings::get( 'bot_mode' ), 'monitor' );
+
 echo $failures ? "\n{$failures} failure(s)\n" : "\nAll settings tests passed.\n";
 exit( $failures ? 1 : 0 );

@@ -59,7 +59,7 @@ $bot = new BotProtection(
 // --- Defaults + registration -------------------------------------------------
 $defaults = Settings::defaults();
 check( 'bot protection on by default', true === $defaults['bot_protection_enabled'] );
-check( 'block mode default', 'block' === $defaults['bot_mode'] );
+check( 'monitor mode default (fresh installs)', 'monitor' === $defaults['bot_mode'] );
 check( 'builtin provider default', 'builtin' === $defaults['bot_captcha_provider'] );
 check( 'fail-open default', true === $defaults['bot_captcha_fail_open'] );
 check( 'captcha not always-on default', false === $defaults['bot_captcha_always'] );
@@ -70,6 +70,10 @@ check( 'comment render hook registered', isset( $GLOBALS['abss_test_hooks']['com
 check( 'checkout render hook registered', isset( $GLOBALS['abss_test_hooks']['woocommerce_review_order_before_submit'] ) );
 check( 'checkout check hook registered', isset( $GLOBALS['abss_test_hooks']['woocommerce_checkout_process'] ) );
 check( 'bot authenticate filter at 29', in_array( 29, array_column( $GLOBALS['abss_test_filters']['authenticate'], 'priority' ), true ) );
+// Fresh default is monitor (2.3.8); blocking behaviour below
+// is exercised in block mode, as an owner would enable it
+// after reviewing monitor counters.
+Settings::update( array( 'bot_mode' => 'block' ) );
 
 // --- Honeypot / timing / JS / UA signals ------------------------------------
 $hp = BotProtection::honeypot_field_name();
@@ -405,7 +409,7 @@ $clean = Settings::sanitize(
 		)
 	)
 );
-check( 'invalid bot mode defaults', 'block' === $clean['bot_mode'] );
+check( 'invalid bot mode defaults', 'monitor' === $clean['bot_mode'] );
 check( 'invalid provider defaults', 'builtin' === $clean['bot_captcha_provider'] );
 check( 'timing seconds clamped', 30 === $clean['bot_timing_min_seconds'] );
 check( 'risk threshold clamped', 1 === $clean['bot_risk_threshold'] );

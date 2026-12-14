@@ -41,7 +41,13 @@ and trigger scans. That is the documented trade-off of
 central management, and why pairing requires an
 administrator on the agent site and can be revoked there at
 any time. Revoking on the agent immediately invalidates the
-hub's secret; rotating = revoke + pair again.
+hub's secret; rotating = generate a new code and pair again
+(or revoke + pair). Agent state writes are compare-and-swap
+on the exact stored option value with a generation counter
+that increments on generate/exchange/revoke, so concurrent
+exchanges cannot both consume a code and a stale save cannot
+resurrect a revoked secret; last-contact updates touch only
+that field on fresh state.
 
 Every signed request carries X-ABSS-Timestamp,
 X-ABSS-Nonce and X-ABSS-Signature: HMAC-SHA256 over
@@ -505,7 +511,30 @@ class CentralManagement {
 	 * @return array<string,mixed>
 	 */
 	public function agent_state() {
-		$stored   = get_option( self::AGENT_STATE_OPTION, array() );
+		$snapshot = $this->agent_state_snapshot();
+		return $snapshot['state'];
+	}
+
+	/**
+	 * Snapshot of the stored agent state for compare-and-swap
+	 * writes: the normalised state plus the exact raw option
+	 * value it came from (null when the option does not
+	 * exist yet).
+	 *
+	 * The 'generation' counter increments on every
+	 * security-relevant transition (pairing code generated,
+	 * code exchanged/secret rotated, hub revoked) and never
+	 * on a last-contact touch. Writers holding a snapshot
+	 * from an older generation must not overwrite newer
+	 * state: that is what stops a stale save resurrecting a
+	 * revoked secret. Legacy state without the key reads as
+	 * generation 0.
+	 *
+	 * @return array{raw:mixed,state:array<string,mixed>}
+	 */
+	private function agent_state_snapshot() {
+		$missing  = new \stdClass();
+		$stored   = get_option( self::AGENT_STATE_OPTION, $missing );
 		$defaults = array(
 			'pairing_hash'       => '',
 			'pairing_expires_at' => 0,
@@ -514,18 +543,150 @@ class CentralManagement {
 			'hub_name'           => '',
 			'paired_at'          => 0,
 			'last_contact_at'    => 0,
+			'generation'         => 0,
 		);
-		return is_array( $stored ) ? array_merge( $defaults, $stored ) : $defaults;
+		if ( $missing === $stored ) {
+			return array(
+				'raw'   => null,
+				'state' => $defaults,
+			);
+		}
+		$state               = is_array( $stored ) ? array_merge( $defaults, $stored ) : $defaults;
+		$state['generation'] = isset( $state['generation'] ) && is_numeric( $state['generation'] )
+			? max( 0, (int) $state['generation'] ) : 0;
+		return array(
+			'raw'   => $stored,
+			'state' => $state,
+		);
 	}
 
 	/**
-	 * Persist agent state.
+	 * Whether the database handle needed for atomic state
+	 * writes is available. Pairing/revoke fail closed
+	 * without it rather than falling back to a non-atomic
+	 * read-then-write.
 	 *
-	 * @param array<string,mixed> $state State to store.
+	 * @return bool
+	 */
+	private function agent_state_db_available() {
+		global $wpdb;
+		return isset( $wpdb ) && is_object( $wpdb )
+			&& method_exists( $wpdb, 'prepare' ) && method_exists( $wpdb, 'query' )
+			&& isset( $wpdb->prefix );
+	}
+
+	/**
+	 * Invalidate cached copies of the agent state option
+	 * after a direct database write bypassed the options
+	 * API. The option is stored non-autoloaded, but a legacy
+	 * autoloaded copy or a stale "notoptions" entry must not
+	 * keep serving the pre-write value either.
+	 *
 	 * @return void
 	 */
-	private function save_agent_state( array $state ) {
-		update_option( self::AGENT_STATE_OPTION, $state, false );
+	private function flush_agent_state_cache() {
+		if ( ! function_exists( 'wp_cache_delete' ) ) {
+			return;
+		}
+		wp_cache_delete( self::AGENT_STATE_OPTION, 'options' );
+		if ( function_exists( 'wp_cache_get' ) && function_exists( 'wp_cache_set' ) ) {
+			foreach ( array( 'notoptions', 'alloptions' ) as $cache_key ) {
+				$cached = wp_cache_get( $cache_key, 'options' );
+				if ( is_array( $cached ) && array_key_exists( self::AGENT_STATE_OPTION, $cached ) ) {
+					unset( $cached[ self::AGENT_STATE_OPTION ] );
+					wp_cache_set( $cache_key, $cached, 'options' );
+				}
+			}
+		}
+	}
+
+	/**
+	 * Compare-and-swap the agent state option: a single
+	 * UPDATE that only lands when the stored value is still
+	 * exactly the snapshot the caller based its new state
+	 * on. Two concurrent writers cannot both win; the loser
+	 * affects zero rows and must re-read (or fail). This is
+	 * the atomic claim behind single-use pairing codes,
+	 * secret rotation and revoke-wins semantics.
+	 *
+	 * @param mixed               $expected_raw Exact previous option value.
+	 * @param array<string,mixed> $new_state    Replacement state.
+	 * @return bool True when exactly one row was replaced.
+	 */
+	private function cas_agent_state( $expected_raw, array $new_state ) {
+		global $wpdb;
+		if ( ! $this->agent_state_db_available() ) {
+			return false;
+		}
+		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.PHP.DiscouragedPHPFunctions.serialize_serialize -- Atomic CAS on this plugin's own option; prepared statement, serialised form matches core option storage.
+		$rows = $wpdb->query(
+			$wpdb->prepare(
+				'UPDATE %i SET option_value = %s WHERE option_name = %s AND option_value = %s',
+				$wpdb->prefix . 'options',
+				serialize( $new_state ),
+				self::AGENT_STATE_OPTION,
+				serialize( $expected_raw )
+			)
+		);
+		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.PHP.DiscouragedPHPFunctions.serialize_serialize
+		if ( 1 === (int) $rows ) {
+			$this->flush_agent_state_cache();
+			return true;
+		}
+		return false;
+	}
+
+	/**
+	 * Insert the agent state option only when it does not
+	 * exist yet. A plain INSERT (no ON DUPLICATE KEY) makes
+	 * the unique option_name key the arbiter: a concurrent
+	 * creator wins and this call fails instead of
+	 * overwriting their state.
+	 *
+	 * @param array<string,mixed> $new_state State to store.
+	 * @return bool True when the row was inserted.
+	 */
+	private function insert_agent_state( array $new_state ) {
+		global $wpdb;
+		if ( ! $this->agent_state_db_available() ) {
+			return false;
+		}
+		// Duplicate-key failure is the expected race signal.
+		$suppress = method_exists( $wpdb, 'suppress_errors' ) ? $wpdb->suppress_errors( true ) : false;
+		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.PHP.DiscouragedPHPFunctions.serialize_serialize -- Atomic insert-if-absent of this plugin's own option; prepared statement, serialised form matches core option storage.
+		$rows = $wpdb->query(
+			$wpdb->prepare(
+				'INSERT INTO %i (option_name, option_value, autoload) VALUES (%s, %s, %s)',
+				$wpdb->prefix . 'options',
+				self::AGENT_STATE_OPTION,
+				serialize( $new_state ),
+				'no'
+			)
+		);
+		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.PHP.DiscouragedPHPFunctions.serialize_serialize
+		if ( method_exists( $wpdb, 'suppress_errors' ) ) {
+			$wpdb->suppress_errors( $suppress );
+		}
+		if ( 1 === (int) $rows ) {
+			$this->flush_agent_state_cache();
+			return true;
+		}
+		return false;
+	}
+
+	/**
+	 * Write a new agent state based on a snapshot: CAS when
+	 * the option exists, insert-if-absent when it does not.
+	 *
+	 * @param array{raw:mixed,state:array<string,mixed>} $snapshot Snapshot the new state was derived from.
+	 * @param array<string,mixed>                        $new_state Replacement state.
+	 * @return bool True when this writer won.
+	 */
+	private function write_agent_state( array $snapshot, array $new_state ) {
+		if ( null === $snapshot['raw'] ) {
+			return $this->insert_agent_state( $new_state );
+		}
+		return $this->cas_agent_state( $snapshot['raw'], $new_state );
 	}
 
 	/**
@@ -577,16 +738,35 @@ class CentralManagement {
 		self::ensure_tables_if_needed();
 		$hex     = strtoupper( bin2hex( $raw ) );
 		$code    = 'ABSS-' . implode( '-', str_split( $hex, 8 ) );
-		$state   = $this->agent_state();
 		$expires = $this->now() + self::PAIRING_TTL;
+		$hash    = hash( 'sha256', self::normalize_pairing_code( $code ) );
 
-		$state['pairing_hash']       = hash( 'sha256', self::normalize_pairing_code( $code ) );
-		$state['pairing_expires_at'] = $expires;
-		$this->save_agent_state( $state );
-
-		$result['ok']         = true;
-		$result['code']       = $code;
-		$result['expires_at'] = $expires;
+		// Atomic write, preserving any paired secret (pairing
+		// again with the new code is how the secret rotates).
+		// Contention from a last-contact touch (same
+		// generation) retries on the fresh state; a
+		// generation change means a concurrent generate,
+		// exchange or revoke won, and this code must not
+		// resurrect state after it — the admin retries.
+		$snapshot   = $this->agent_state_snapshot();
+		$generation = (int) $snapshot['state']['generation'];
+		for ( $attempt = 0; $attempt < 3; $attempt++ ) {
+			$state                       = $snapshot['state'];
+			$state['pairing_hash']       = $hash;
+			$state['pairing_expires_at'] = $expires;
+			$state['generation']         = $generation + 1;
+			if ( $this->write_agent_state( $snapshot, $state ) ) {
+				$result['ok']         = true;
+				$result['code']       = $code;
+				$result['expires_at'] = $expires;
+				return $result;
+			}
+			$snapshot = $this->agent_state_snapshot();
+			if ( (int) $snapshot['state']['generation'] !== $generation ) {
+				break;
+			}
+		}
+		$result['error'] = __( 'Pairing state changed concurrently; no pairing code was created. Please try again.', 'ab-security-shield' );
 		return $result;
 	}
 
@@ -599,9 +779,43 @@ class CentralManagement {
 	 * @return void
 	 */
 	public function revoke_agent() {
-		$state = $this->agent_state();
-		$hub   = '' !== (string) $state['hub_url'] ? (string) $state['hub_url'] : __( 'unknown hub', 'ab-security-shield' );
-		delete_option( self::AGENT_STATE_OPTION );
+		$snapshot = $this->agent_state_snapshot();
+		$hub      = '' !== (string) $snapshot['state']['hub_url']
+			? (string) $snapshot['state']['hub_url'] : __( 'unknown hub', 'ab-security-shield' );
+
+		// Revoke writes a tombstone (empty secret/code,
+		// generation incremented) instead of deleting the
+		// option: a concurrent exchange or last-contact save
+		// holding a pre-revoke snapshot then loses its CAS
+		// and cannot resurrect the secret. Revoke retries on
+		// contention so it wins over a concurrent exchange
+		// that landed first; the bounded loop only gives up
+		// under sustained contention, leaving the newer
+		// state in place rather than deleting blindly.
+		$revoked = false;
+		for ( $attempt = 0; $attempt < 10 && ! $revoked; $attempt++ ) {
+			$tombstone = array(
+				'pairing_hash'       => '',
+				'pairing_expires_at' => 0,
+				'secret_encrypted'   => '',
+				'hub_url'            => '',
+				'hub_name'           => '',
+				'paired_at'          => 0,
+				'last_contact_at'    => 0,
+				'generation'         => (int) $snapshot['state']['generation'] + 1,
+			);
+			$revoked   = $this->write_agent_state( $snapshot, $tombstone );
+			if ( ! $revoked ) {
+				$snapshot = $this->agent_state_snapshot();
+			}
+		}
+		if ( ! $revoked ) {
+			$this->log_event(
+				'central_revoke_failed',
+				__( 'Central management hub revoke could not be stored due to concurrent state changes. Please revoke again.', 'ab-security-shield' )
+			);
+			return;
+		}
 		$this->log_event(
 			'central_revoked',
 			sprintf(
@@ -637,8 +851,9 @@ class CentralManagement {
 			);
 		}
 
-		$state = $this->agent_state();
-		$code  = isset( $params['code'] ) && is_string( $params['code'] )
+		$snapshot = $this->agent_state_snapshot();
+		$state    = $snapshot['state'];
+		$code     = isset( $params['code'] ) && is_string( $params['code'] )
 			? self::normalize_pairing_code( $params['code'] ) : '';
 
 		if ( '' === (string) $state['pairing_hash']
@@ -649,13 +864,9 @@ class CentralManagement {
 			return $generic;
 		}
 
-		// Single use: burn the code before issuing anything,
-		// so a replayed exchange can never mint a second
-		// secret. If the response is lost, generate a new code.
-		$state['pairing_hash']       = '';
-		$state['pairing_expires_at'] = 0;
-		$this->save_agent_state( $state );
-
+		// Mint the secret before claiming the code, so a
+		// randomness/encryption failure leaves the code
+		// usable instead of burning it for nothing.
 		$secret_raw = $this->secure_random_bytes( 32 );
 		if ( '' === $secret_raw ) {
 			return $generic;
@@ -671,12 +882,30 @@ class CentralManagement {
 		$hub_name = isset( $params['hub_name'] ) && is_string( $params['hub_name'] )
 			? substr( sanitize_text_field( $params['hub_name'] ), 0, 191 ) : '';
 
-		$state['secret_encrypted'] = $encrypted;
-		$state['hub_url']          = $hub_url;
-		$state['hub_name']         = $hub_name;
-		$state['paired_at']        = $this->now();
-		$state['last_contact_at']  = $this->now();
-		$this->save_agent_state( $state );
+		// Atomic single-use claim + secret install (rotation
+		// when a hub was already paired) in ONE conditional
+		// UPDATE: it only lands while the stored state is
+		// still exactly this snapshot, i.e. still the same
+		// generation with this pairing code unconsumed. A
+		// concurrent exchange consuming the code, a revoke,
+		// or a newer pairing code all change the stored
+		// value first, this writer affects zero rows, and
+		// the secret minted above is discarded unreturned —
+		// a revoked secret cannot be resurrected and a code
+		// cannot mint two secrets. If the response is lost
+		// after a successful claim, generate a new code.
+		$state['pairing_hash']       = '';
+		$state['pairing_expires_at'] = 0;
+		$state['secret_encrypted']   = $encrypted;
+		$state['hub_url']            = $hub_url;
+		$state['hub_name']           = $hub_name;
+		$state['paired_at']          = $this->now();
+		$state['last_contact_at']    = $this->now();
+		$state['generation']         = (int) $snapshot['state']['generation'] + 1;
+		if ( ! $this->cas_agent_state( $snapshot['raw'], $state ) ) {
+			$this->log_auth_failure( 'pairing' );
+			return $generic;
+		}
 
 		$this->log_event(
 			'central_paired',
@@ -775,8 +1004,9 @@ class CentralManagement {
 			return $fail;
 		}
 
-		$state  = $this->agent_state();
-		$secret = $this->decrypt_secret( (string) $state['secret_encrypted'], 'agent' );
+		$snapshot = $this->agent_state_snapshot();
+		$state    = $snapshot['state'];
+		$secret   = $this->decrypt_secret( (string) $state['secret_encrypted'], 'agent' );
 		if ( '' === $secret ) {
 			$this->log_auth_failure( 'signature' );
 			return $fail;
@@ -795,14 +1025,66 @@ class CentralManagement {
 			return $fail;
 		}
 
-		$state['last_contact_at'] = $this->now();
-		$this->save_agent_state( $state );
+		// Targeted last-contact update on fresh state (see
+		// touch_last_contact()): a revoke or rotation that
+		// landed while this request was verifying wins, and
+		// this request is rejected instead of resurrecting
+		// the old secret with a stale whole-state save.
+		if ( ! $this->touch_last_contact( $snapshot ) ) {
+			$this->log_auth_failure( 'signature' );
+			return $fail;
+		}
 
 		return array(
 			'ok'     => true,
 			'status' => 200,
 			'error'  => '',
 		);
+	}
+
+	/**
+	 * Record hub contact without overwriting concurrent
+	 * state: re-read the freshest state, require the same
+	 * generation and encrypted secret the request verified
+	 * against, and CAS-write only last_contact_at changed
+	 * on that fresh state. Contention from another
+	 * last-contact touch (same generation) retries; a
+	 * generation/secret change means revoke or rotation
+	 * won and returns false. When the stored contact time
+	 * is already current, no write is needed — but the
+	 * generation check above still runs.
+	 *
+	 * @param array{raw:mixed,state:array<string,mixed>} $verified Snapshot the request verified against.
+	 * @return bool False when the paired secret changed mid-request.
+	 */
+	private function touch_last_contact( array $verified ) {
+		$generation = (int) $verified['state']['generation'];
+		$encrypted  = (string) $verified['state']['secret_encrypted'];
+		for ( $attempt = 0; $attempt < 3; $attempt++ ) {
+			// Always re-read: a revoke/rotation may have
+			// landed since the signature was verified.
+			$snapshot = $this->agent_state_snapshot();
+			$fresh    = $snapshot['state'];
+			if ( (int) $fresh['generation'] !== $generation
+				|| ! hash_equals( $encrypted, (string) $fresh['secret_encrypted'] ) ) {
+				return false;
+			}
+			if ( (int) $fresh['last_contact_at'] >= $this->now() ) {
+				return true;
+			}
+			$fresh['last_contact_at'] = $this->now();
+			if ( $this->cas_agent_state( $snapshot['raw'], $fresh ) ) {
+				return true;
+			}
+			// Lost a race: loop re-reads and re-checks the
+			// generation before writing anything.
+		}
+		// Sustained contention: the request stays valid only
+		// if the secret is still the verified one, even
+		// though the contact time could not be stored.
+		$snapshot = $this->agent_state_snapshot();
+		return (int) $snapshot['state']['generation'] === $generation
+			&& hash_equals( $encrypted, (string) $snapshot['state']['secret_encrypted'] );
 	}
 
 	/**
@@ -1423,10 +1705,13 @@ class CentralManagement {
 			return 'invalid_host';
 		}
 		if ( $allow_private ) {
-			// Staging mode: still require a plausible host and
-			// reject cloud metadata endpoints outright — there
-			// is no staging reason to pair with 169.254.169.254.
-			if ( '169.254.169.254' === $host || 'metadata.google.internal' === $host ) {
+			// Staging mode: private/loopback hosts are allowed,
+			// but cloud metadata, CGNAT, documentation,
+			// benchmarking, multicast, reserved and
+			// translation-embedded (NAT64/mapped) forms of
+			// those stay refused — there is no staging reason
+			// to pair with 169.254.169.254 in any encoding.
+			if ( WafRuleFeed::is_always_blocked_host( $host ) ) {
 				return 'private_host';
 			}
 			return null;

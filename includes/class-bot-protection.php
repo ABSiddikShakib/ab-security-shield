@@ -780,7 +780,7 @@ class BotProtection {
 	 * @return array{allowed:bool,error_code:string,message:string,signals:string[]}
 	 */
 	private function block_decision( $form, $ip, array $signals, $event_type, $escalate = false ) {
-		$monitor = 'monitor' === (string) Settings::get( 'bot_mode', 'block' );
+		$monitor = 'monitor' === (string) Settings::get( 'bot_mode', 'monitor' );
 
 		if ( $escalate ) {
 			$this->escalate( $form, $ip );

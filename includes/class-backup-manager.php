@@ -31,10 +31,16 @@ defined( 'ABSPATH' ) || exit;
  *   vs archive hash, decryption tags, zip entry names
  *   (allowlist: manifest.json, database.sql and
  *   files/{plugins,themes,uploads,mu-plugins}/... only, no
- *   traversal), manifest consistency, database dump hash,
+ *   traversal), pre-extraction archive stat caps (archive
+ *   size, entry count, per-entry and total uncompressed
+ *   size, compression ratio, free disk space) so a zip
+ *   bomb is refused before anything is extracted,
+ *   manifest consistency, database dump hash,
  *   every file hash, and every SQL statement (only DROP /
- *   CREATE / INSERT for tables named in the manifest, plus
- *   a small SET whitelist). A pre-restore safety backup is
+ *   CREATE / INSERT for tables named in the manifest AND
+ *   carrying this site's table prefix, INSERT as a plain
+ *   literal VALUES list only, plus a small SET whitelist).
+ *   A pre-restore safety backup is
  *   created first and the restore aborts if it fails.
  *   Maintenance mode is enabled during restore. File
  *   restore overwrites/adds files from the backup; it does
@@ -145,9 +151,50 @@ class BackupManager {
 	const ENCRYPT_ITERATIONS = 200000;
 
 	/**
-	 * Maximum accepted uploaded backup size (bytes).
+	 * Maximum accepted uploaded backup size (bytes). Also
+	 * the cap on any archive opened for verification, so a
+	 * stored archive larger than this is refused before
+	 * extraction rather than expanded.
 	 */
 	const MAX_UPLOAD_BYTES = 2147483648;
+
+	/**
+	 * Maximum zip entries accepted in one archive
+	 * (checked from the central directory, before
+	 * extraction).
+	 */
+	const MAX_ARCHIVE_ENTRIES = 100000;
+
+	/**
+	 * Maximum total uncompressed bytes in one archive.
+	 * Generous for legitimate sites (the archive itself is
+	 * capped at 2 GB) while bounding zip-bomb expansion;
+	 * the free-disk check is the tighter guard on small
+	 * hosts.
+	 */
+	const MAX_UNCOMPRESSED_BYTES = 10737418240;
+
+	/**
+	 * Maximum uncompressed bytes for the database dump
+	 * entry. File entries are capped at MAX_UPLOAD_BYTES
+	 * (the per-file backup setting cannot exceed 2 GB)
+	 * and the manifest at MAX_MANIFEST_BYTES.
+	 */
+	const MAX_DATABASE_BYTES = 4294967296;
+
+	/**
+	 * Maximum uncompressed manifest size. The manifest is
+	 * read into memory, so it gets its own small cap.
+	 */
+	const MAX_MANIFEST_BYTES = 67108864;
+
+	/**
+	 * Maximum accepted compression ratio for a large
+	 * entry. Real site files and SQL dumps compress far
+	 * below this; a ratio above it is a zip bomb or a
+	 * crafted central directory.
+	 */
+	const MAX_COMPRESSION_RATIO = 200;
 
 	/**
 	 * Clock callback. Injectable for tests.
@@ -1311,15 +1358,18 @@ class BackupManager {
 		$has_files    = ! empty( $inner['files'] ) || ! empty( $inner['dirs'] );
 
 		// Database prefix must match: rewriting SQL for a
-		// different prefix is refused, not attempted.
-		if ( $has_database
-			&& (string) $inner['table_prefix'] !== $this->db_prefix() ) {
+		// different prefix is refused, not attempted. The
+		// manifest claim alone is not trusted either —
+		// validate_sql_dump() also requires every declared
+		// table and statement target to carry this prefix.
+		$inner_prefix = isset( $inner['table_prefix'] ) ? (string) $inner['table_prefix'] : '';
+		if ( $has_database && $inner_prefix !== $this->db_prefix() ) {
 			$this->remove_staging( $staging );
 			return $this->failure(
 				sprintf(
 					/* translators: 1: backup table prefix, 2: site table prefix. */
 					__( 'This backup uses table prefix %1$s but this site uses %2$s, so the database restore was refused. Restore it on a site with the same prefix, or migrate the dump manually.', 'ab-security-shield' ),
-					(string) $inner['table_prefix'],
+					$inner_prefix,
 					$this->db_prefix()
 				),
 				'prefix_mismatch'
@@ -1329,7 +1379,8 @@ class BackupManager {
 		// Validate every SQL statement before executing any.
 		$dump_path = $staging . 'database.sql';
 		if ( $has_database ) {
-			$validation = $this->validate_sql_dump( $dump_path, (array) $inner['tables'] );
+			$tables     = isset( $inner['tables'] ) && is_array( $inner['tables'] ) ? $inner['tables'] : array();
+			$validation = $this->validate_sql_dump( $dump_path, $tables );
 			if ( ! $validation['ok'] ) {
 				$this->remove_staging( $staging );
 				$this->log_event(
@@ -1473,6 +1524,12 @@ class BackupManager {
 		if ( is_link( $path ) || ! is_file( $path ) ) {
 			return $this->verify_failure( __( 'The backup archive file is missing.', 'ab-security-shield' ), 'missing' );
 		}
+		// Size cap before hashing/decrypting (the encrypted
+		// form is only slightly larger than the archive).
+		$stored_bytes = filesize( $path );
+		if ( false === $stored_bytes || $stored_bytes > self::MAX_UPLOAD_BYTES + 1048576 ) {
+			return $this->verify_failure( __( 'The backup archive is larger than the 2 GB limit, so it was refused before extraction. Restore it with host tools instead.', 'ab-security-shield' ), 'archive_too_large' );
+		}
 		$hash = $this->hash_file( $path );
 		if ( null === $hash || ! isset( $manifest['archive_sha256'] )
 			|| ! hash_equals( (string) $manifest['archive_sha256'], $hash ) ) {
@@ -1498,10 +1555,38 @@ class BackupManager {
 			}
 		}
 
+		// Archive size cap before opening, then central-
+		// directory stat caps (entry count, uncompressed
+		// sizes, ratio, free disk) before the manifest is
+		// read into memory or anything is extracted: a zip
+		// bomb is refused here, not expanded into staging.
+		$archive_bytes = filesize( $zip_path );
+		if ( false === $archive_bytes || $archive_bytes > self::MAX_UPLOAD_BYTES ) {
+			$this->remove_staging( $staging );
+			return $this->verify_failure( __( 'The backup archive is larger than the 2 GB limit, so it was refused before extraction. Restore it with host tools instead.', 'ab-security-shield' ), 'archive_too_large' );
+		}
 		$zip = new ZipArchive();
 		if ( true !== $zip->open( $zip_path ) ) {
 			$this->remove_staging( $staging );
 			return $this->verify_failure( __( 'The backup archive could not be opened (corrupt zip?).', 'ab-security-shield' ), 'zip_open' );
+		}
+		// phpcs:ignore WordPress.NamingConventions.ValidVariableName.UsedPropertyNotSnakeCase -- ZipArchive API property name.
+		if ( $zip->numFiles > self::MAX_ARCHIVE_ENTRIES ) {
+			$zip->close();
+			$this->remove_staging( $staging );
+			return $this->verify_failure( __( 'The backup archive contains too many entries, so it was refused before extraction.', 'ab-security-shield' ), 'archive_too_large' );
+		}
+		$stats = self::archive_entry_stats( $zip );
+		if ( null === $stats ) {
+			$zip->close();
+			$this->remove_staging( $staging );
+			return $this->verify_failure( __( 'The backup archive entry metadata could not be read, so it was refused before extraction.', 'ab-security-shield' ), 'bad_entry' );
+		}
+		$stat_error = self::archive_stat_error( $stats, (int) $archive_bytes, $this->free_disk_bytes() );
+		if ( null !== $stat_error ) {
+			$zip->close();
+			$this->remove_staging( $staging );
+			return $this->verify_failure( $stat_error['error'], $stat_error['code'] );
 		}
 
 		// Entry allowlist: manifest, database dump and files
@@ -1537,7 +1622,7 @@ class BackupManager {
 			return $this->verify_failure( __( 'The backup archive has no manifest, so it was refused.', 'ab-security-shield' ), 'no_manifest' );
 		}
 
-		$inner_json = $zip->getFromName( self::MANIFEST_NAME );
+		$inner_json = self::read_manifest_entry( $zip, $stats );
 		$inner      = false !== $inner_json ? json_decode( $inner_json, true ) : null;
 		if ( ! is_array( $inner )
 			|| self::FORMAT !== ( isset( $inner['format'] ) ? $inner['format'] : '' )
@@ -1554,12 +1639,15 @@ class BackupManager {
 			return $this->verify_failure( __( 'The archive manifest does not match the stored backup metadata, so it was refused.', 'ab-security-shield' ), 'manifest_mismatch' );
 		}
 
-		// Extract to staging (entry names already allowlisted,
-		// so extraction cannot escape staging).
-		if ( ! $zip->extractTo( rtrim( $staging, '/' ) ) ) {
+		// Extract to staging through capped streams (entry
+		// names already allowlisted, so extraction cannot
+		// escape staging; actual expanded bytes are bounded
+		// even if the central directory understated them).
+		$extract_error = self::extract_entries_capped( $zip, $stats, $staging );
+		if ( null !== $extract_error ) {
 			$zip->close();
 			$this->remove_staging( $staging );
-			return $this->verify_failure( __( 'The backup archive could not be extracted to staging.', 'ab-security-shield' ), 'extract' );
+			return $this->verify_failure( $extract_error['error'], $extract_error['code'] );
 		}
 		$zip->close();
 		if ( $zip_path !== $path && is_file( $zip_path ) ) {
@@ -1705,24 +1793,377 @@ class BackupManager {
 	}
 
 	/**
+	 * Pre-extraction archive stat checks, run from the zip
+	 * central directory before anything is extracted or
+	 * read into memory: archive size, entry count,
+	 * per-entry and total uncompressed size, compression
+	 * ratio, entry type (no symlinks/devices/encrypted
+	 * entries) and, when known, free disk space for the
+	 * extracted total plus a margin.
+	 *
+	 * @param array<int,array{name:string,size:int,comp_size:int,external_attr?:int,encryption_method?:int}> $entries       Entry stats (ZipArchive::statIndex shape).
+	 * @param int                                                                                            $archive_bytes Archive file size.
+	 * @param int|null                                                                                       $free_bytes    Free disk bytes, or null when unknown.
+	 * @return array{code:string,error:string}|null Failure, or null when within caps.
+	 */
+	public static function archive_stat_error( array $entries, $archive_bytes, $free_bytes = null ) {
+		$fail = static function ( $error ) {
+			return array(
+				'code'  => 'archive_too_large',
+				'error' => $error,
+			);
+		};
+
+		if ( $archive_bytes < 0 || $archive_bytes > self::MAX_UPLOAD_BYTES ) {
+			return $fail( __( 'The backup archive is larger than the 2 GB limit, so it was refused before extraction. Restore it with host tools instead.', 'ab-security-shield' ) );
+		}
+		if ( count( $entries ) > self::MAX_ARCHIVE_ENTRIES ) {
+			return $fail( __( 'The backup archive contains too many entries, so it was refused before extraction.', 'ab-security-shield' ) );
+		}
+
+		$total      = 0;
+		$total_comp = 0;
+		foreach ( $entries as $entry ) {
+			$name = isset( $entry['name'] ) ? (string) $entry['name'] : '';
+			$size = isset( $entry['size'] ) ? $entry['size'] : null;
+			$comp = isset( $entry['comp_size'] ) ? $entry['comp_size'] : null;
+			if ( ! is_int( $size ) || ! is_int( $comp ) || $size < 0 || $comp < 0 ) {
+				return $fail( __( 'The backup archive has invalid entry size metadata, so it was refused before extraction.', 'ab-security-shield' ) );
+			}
+			if ( isset( $entry['encryption_method'] ) && 0 !== (int) $entry['encryption_method'] ) {
+				return $fail( __( 'The backup archive contains encrypted zip entries, which this plugin never creates, so it was refused.', 'ab-security-shield' ) );
+			}
+			// Unix file type from external attributes, when
+			// present: only regular files and directories.
+			// A symlink entry could redirect later entries
+			// outside staging during extraction.
+			$mode = isset( $entry['external_attr'] ) ? ( (int) $entry['external_attr'] >> 16 ) & 0170000 : 0;
+			if ( 0 !== $mode && 0100000 !== $mode && 0040000 !== $mode ) {
+				return array(
+					'code'  => 'bad_entry',
+					'error' => sprintf(
+						/* translators: %s: archive entry name. */
+						__( 'The backup archive entry %s is not a regular file, so the whole archive was refused.', 'ab-security-shield' ),
+						substr( $name, 0, 191 )
+					),
+				);
+			}
+
+			$cap = self::MAX_UPLOAD_BYTES;
+			if ( self::MANIFEST_NAME === $name ) {
+				$cap = self::MAX_MANIFEST_BYTES;
+			} elseif ( 'database.sql' === $name ) {
+				$cap = self::MAX_DATABASE_BYTES;
+			}
+			if ( $size > $cap ) {
+				return $fail(
+					sprintf(
+						/* translators: %s: archive entry name. */
+						__( 'The backup archive entry %s is larger than this plugin will extract, so the archive was refused before extraction.', 'ab-security-shield' ),
+						substr( $name, 0, 191 )
+					)
+				);
+			}
+			if ( $size > 16777216
+				&& ( 0 === $comp || $size > $comp * self::MAX_COMPRESSION_RATIO ) ) {
+				return $fail(
+					sprintf(
+						/* translators: %s: archive entry name. */
+						__( 'The backup archive entry %s has an implausible compression ratio (zip bomb?), so the archive was refused before extraction.', 'ab-security-shield' ),
+						substr( $name, 0, 191 )
+					)
+				);
+			}
+
+			$total      += $size;
+			$total_comp += $comp;
+			if ( $total > self::MAX_UNCOMPRESSED_BYTES ) {
+				return $fail( __( 'The backup archive expands to more than the 10 GB extraction limit, so it was refused before extraction. Restore it with host tools instead.', 'ab-security-shield' ) );
+			}
+		}
+
+		// Compressed entry data cannot exceed the archive
+		// that contains it; a central directory claiming
+		// otherwise is crafted.
+		if ( $archive_bytes > 0 && $total_comp > $archive_bytes ) {
+			return $fail( __( 'The backup archive has inconsistent entry size metadata, so it was refused before extraction.', 'ab-security-shield' ) );
+		}
+
+		if ( null !== $free_bytes && $free_bytes < $total + 16777216 ) {
+			return array(
+				'code'  => 'disk_space',
+				'error' => sprintf(
+					/* translators: 1: extracted bytes needed, 2: free bytes. */
+					__( 'Not enough free disk space to extract this backup (estimated %1$s needed, %2$s free). Free space, then try again. Nothing was extracted.', 'ab-security-shield' ),
+					function_exists( 'size_format' ) ? size_format( $total + 16777216 ) : (string) ( $total + 16777216 ),
+					function_exists( 'size_format' ) ? size_format( $free_bytes ) : (string) $free_bytes
+				),
+			);
+		}
+
+		return null;
+	}
+
+	/**
+	 * Collect central-directory stats for every entry of
+	 * an open archive, for archive_stat_error().
+	 *
+	 * @param ZipArchive $zip Open archive.
+	 * @return array<int,array<string,mixed>>|null Stats, or null when a stat cannot be read.
+	 */
+	private static function archive_entry_stats( ZipArchive $zip ) {
+		$stats = array();
+		// phpcs:ignore WordPress.NamingConventions.ValidVariableName.UsedPropertyNotSnakeCase -- ZipArchive API property name.
+		for ( $i = 0; $i < $zip->numFiles; $i++ ) {
+			$stat = $zip->statIndex( $i );
+			if ( false === $stat || ! isset( $stat['name'], $stat['size'], $stat['comp_size'] ) ) {
+				return null;
+			}
+			// statIndex() omits external attributes; fetch
+			// them so symlink/device entries can be refused.
+			$opsys = 0;
+			$attr  = 0;
+			if ( $zip->getExternalAttributesIndex( $i, $opsys, $attr )
+				&& ZipArchive::OPSYS_UNIX === $opsys ) {
+				$stat['external_attr'] = $attr;
+			}
+			$stats[] = $stat;
+		}
+		return $stats;
+	}
+
+	/**
+	 * Uncompressed size cap for one archive entry by name.
+	 *
+	 * @param string $name Entry name.
+	 * @return int
+	 */
+	private static function entry_size_cap( $name ) {
+		if ( self::MANIFEST_NAME === $name ) {
+			return self::MAX_MANIFEST_BYTES;
+		}
+		if ( 'database.sql' === $name ) {
+			return self::MAX_DATABASE_BYTES;
+		}
+		return self::MAX_UPLOAD_BYTES;
+	}
+
+	/**
+	 * Read the manifest entry through a capped stream.
+	 * getFromName() would load whatever the entry actually
+	 * expands to, and a crafted central directory can
+	 * understate the uncompressed size, so the actual
+	 * byte count is enforced while reading and must match
+	 * the declared size exactly.
+	 *
+	 * @param ZipArchive $zip   Open archive.
+	 * @param array      $stats Entry stats.
+	 * @return string|false Manifest JSON, or false.
+	 */
+	private static function read_manifest_entry( ZipArchive $zip, array $stats ) {
+		$declared = null;
+		foreach ( $stats as $stat ) {
+			if ( self::MANIFEST_NAME === $stat['name'] ) {
+				$declared = (int) $stat['size'];
+				break;
+			}
+		}
+		if ( null === $declared ) {
+			return false;
+		}
+		$stream = $zip->getStream( self::MANIFEST_NAME );
+		if ( false === $stream ) {
+			return false;
+		}
+		$json = '';
+		while ( ! feof( $stream ) ) {
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fread, WordPress.WP.AlternativeFunctions.file_system_operations_fwrite, WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Streaming backup/dump/encryption I/O inside protected storage; WP_Filesystem cannot stream.
+			$chunk = fread( $stream, 65536 );
+			if ( false === $chunk ) {
+				// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fread, WordPress.WP.AlternativeFunctions.file_system_operations_fwrite, WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Streaming backup/dump/encryption I/O inside protected storage; WP_Filesystem cannot stream.
+				fclose( $stream );
+				return false;
+			}
+			$json .= $chunk;
+			if ( strlen( $json ) > self::MAX_MANIFEST_BYTES ) {
+				// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fread, WordPress.WP.AlternativeFunctions.file_system_operations_fwrite, WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Streaming backup/dump/encryption I/O inside protected storage; WP_Filesystem cannot stream.
+				fclose( $stream );
+				return false;
+			}
+		}
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fread, WordPress.WP.AlternativeFunctions.file_system_operations_fwrite, WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Streaming backup/dump/encryption I/O inside protected storage; WP_Filesystem cannot stream.
+		fclose( $stream );
+		return strlen( $json ) === $declared ? $json : false;
+	}
+
+	/**
+	 * Extract entries to staging through capped streams,
+	 * counting actual bytes written. ZipArchive::extractTo()
+	 * trusts the central directory, whose uncompressed
+	 * sizes a crafted archive can understate to slip a zip
+	 * bomb past the stat caps; here expansion is bounded
+	 * while it happens (per-entry cap, ratio cap, total
+	 * cap) and the actual size must match the declared
+	 * size exactly. Entry names must already have passed
+	 * is_allowed_entry().
+	 *
+	 * @param ZipArchive $zip     Open archive.
+	 * @param array      $stats   Entry stats.
+	 * @param string     $staging Staging directory (trailing slash).
+	 * @return array{code:string,error:string}|null Failure, or null on success.
+	 */
+	private static function extract_entries_capped( ZipArchive $zip, array $stats, $staging ) {
+		$fail  = static function ( $code, $error ) {
+			return array(
+				'code'  => $code,
+				'error' => $error,
+			);
+		};
+		$total = 0;
+		foreach ( $stats as $stat ) {
+			$name = (string) $stat['name'];
+			if ( ! self::is_allowed_entry( $name ) ) {
+				return $fail( 'bad_entry', __( 'The backup archive contains an unexpected entry, so the whole archive was refused.', 'ab-security-shield' ) );
+			}
+			$destination = $staging . $name;
+			if ( '/' === substr( $name, -1 ) ) {
+				if ( 0 !== (int) $stat['size'] ) {
+					return $fail( 'bad_entry', __( 'The backup archive has a directory entry with contents, so it was refused.', 'ab-security-shield' ) );
+				}
+				// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_mkdir, WordPress.PHP.NoSilencedErrors.Discouraged -- Creating staging directories inside protected backup storage.
+				if ( ! is_dir( $destination ) && ! @mkdir( $destination, 0755, true ) && ! is_dir( $destination ) ) {
+					return $fail( 'extract', __( 'The backup archive could not be extracted to staging.', 'ab-security-shield' ) );
+				}
+				continue;
+			}
+
+			$parent = dirname( $destination );
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_mkdir, WordPress.PHP.NoSilencedErrors.Discouraged -- Creating staging directories inside protected backup storage.
+			if ( ! is_dir( $parent ) && ! @mkdir( $parent, 0755, true ) && ! is_dir( $parent ) ) {
+				return $fail( 'extract', __( 'The backup archive could not be extracted to staging.', 'ab-security-shield' ) );
+			}
+			if ( is_link( $parent ) || is_link( $destination ) || is_dir( $destination ) ) {
+				return $fail( 'bad_entry', __( 'The backup archive contains conflicting entries, so it was refused.', 'ab-security-shield' ) );
+			}
+
+			$comp  = (int) $stat['comp_size'];
+			$limit = self::entry_size_cap( $name );
+			if ( $comp > 0 ) {
+				$limit = min( $limit, max( 16777216, $comp * self::MAX_COMPRESSION_RATIO ) );
+			}
+			$limit = min( $limit, self::MAX_UNCOMPRESSED_BYTES - $total );
+
+			$stream = $zip->getStream( $name );
+			if ( false === $stream ) {
+				return $fail( 'extract', __( 'The backup archive could not be extracted to staging.', 'ab-security-shield' ) );
+			}
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen, WordPress.PHP.NoSilencedErrors.Discouraged -- Extracting a verified entry into protected staging.
+			$out = @fopen( $destination, 'wb' );
+			if ( false === $out ) {
+				// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fread, WordPress.WP.AlternativeFunctions.file_system_operations_fwrite, WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Streaming backup/dump/encryption I/O inside protected storage; WP_Filesystem cannot stream.
+				fclose( $stream );
+				return $fail( 'extract', __( 'The backup archive could not be extracted to staging.', 'ab-security-shield' ) );
+			}
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_chmod, WordPress.PHP.NoSilencedErrors.Discouraged -- Staged backups contain the full database; owner-only.
+			@chmod( $destination, 0600 );
+
+			$written = 0;
+			$error   = null;
+			while ( ! feof( $stream ) ) {
+				// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fread, WordPress.WP.AlternativeFunctions.file_system_operations_fwrite, WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Streaming backup/dump/encryption I/O inside protected storage; WP_Filesystem cannot stream.
+				$chunk = fread( $stream, 65536 );
+				if ( false === $chunk ) {
+					$error = $fail( 'extract', __( 'The backup archive could not be extracted to staging.', 'ab-security-shield' ) );
+					break;
+				}
+				if ( '' === $chunk ) {
+					break;
+				}
+				$written += strlen( $chunk );
+				if ( $written > $limit ) {
+					$error = $fail(
+						'archive_too_large',
+						sprintf(
+							/* translators: %s: archive entry name. */
+							__( 'The backup archive entry %s expands beyond the extraction limits (zip bomb?), so the archive was refused and staging was discarded.', 'ab-security-shield' ),
+							substr( $name, 0, 191 )
+						)
+					);
+					break;
+				}
+				// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fread, WordPress.WP.AlternativeFunctions.file_system_operations_fwrite, WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Streaming backup/dump/encryption I/O inside protected storage; WP_Filesystem cannot stream.
+				if ( false === fwrite( $out, $chunk ) ) {
+					$error = $fail( 'extract', __( 'The backup archive could not be extracted to staging (disk full?).', 'ab-security-shield' ) );
+					break;
+				}
+			}
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fread, WordPress.WP.AlternativeFunctions.file_system_operations_fwrite, WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Streaming backup/dump/encryption I/O inside protected storage; WP_Filesystem cannot stream.
+			fclose( $stream );
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fread, WordPress.WP.AlternativeFunctions.file_system_operations_fwrite, WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Streaming backup/dump/encryption I/O inside protected storage; WP_Filesystem cannot stream.
+			fclose( $out );
+			if ( null !== $error ) {
+				return $error;
+			}
+			if ( $written !== (int) $stat['size'] ) {
+				return $fail(
+					'bad_entry',
+					sprintf(
+						/* translators: %s: archive entry name. */
+						__( 'The backup archive entry %s does not match its declared size, so the archive was refused and staging was discarded.', 'ab-security-shield' ),
+						substr( $name, 0, 191 )
+					)
+				);
+			}
+			$total += $written;
+		}
+		return null;
+	}
+
+	/**
 	 * Validate every statement in a dump without executing:
-	 * only DROP/CREATE/INSERT for manifest tables and a SET
-	 * whitelist. This is what makes restoring an uploaded
-	 * backup safe to attempt.
+	 * only DROP/CREATE/INSERT for manifest tables carrying
+	 * this site's prefix and a SET whitelist. This is what
+	 * makes restoring an uploaded backup safe to attempt:
+	 * a crafted manifest cannot name a sibling install's
+	 * tables in a shared database.
 	 *
 	 * @param string   $path   Dump file.
 	 * @param string[] $tables Manifest table list.
 	 * @return array{ok:bool,error:string,statements:int}
 	 */
 	private function validate_sql_dump( $path, array $tables ) {
+		$prefix = $this->db_prefix();
+		if ( '' === $prefix ) {
+			return array(
+				'ok'         => false,
+				'error'      => __( 'This site has an empty table prefix, so a database restore cannot be confined to this site\'s tables and was refused.', 'ab-security-shield' ),
+				'statements' => 0,
+			);
+		}
+		foreach ( $tables as $table ) {
+			if ( ! is_string( $table )
+				|| 1 !== preg_match( '/^[A-Za-z0-9_]+$/', $table ) || strlen( $table ) > 64
+				|| 0 !== strpos( $table, $prefix ) ) {
+				return array(
+					'ok'         => false,
+					'error'      => sprintf(
+						/* translators: 1: table name, 2: site table prefix. */
+						__( 'The backup manifest declares table %1$s, which does not carry this site\'s table prefix (%2$s), so the database restore was refused. Backups containing other installs\' or unprefixed tables are not restored.', 'ab-security-shield' ),
+						is_string( $table ) ? substr( $table, 0, 64 ) : '?',
+						$prefix
+					),
+					'statements' => 0,
+				);
+			}
+		}
 		$allowed = array_flip( array_map( 'strval', $tables ) );
 		$count   = 0;
 		$error   = '';
 		$ok      = $this->each_sql_statement(
 			$path,
-			static function ( $statement ) use ( $allowed, &$count, &$error ) {
+			static function ( $statement ) use ( $allowed, $prefix, &$count, &$error ) {
 				++$count;
-				$verdict = self::validate_sql_statement( $statement, $allowed );
+				$verdict = self::validate_sql_statement( $statement, $allowed, $prefix );
 				if ( true !== $verdict ) {
 					$error = $verdict;
 					return false;
@@ -1753,56 +2194,362 @@ class BackupManager {
 
 	/**
 	 * Validate one SQL statement against the allowlist.
+	 * When $prefix is given (the restore/import path
+	 * always passes this site's prefix), the target table
+	 * must also carry that prefix, so a manifest naming a
+	 * sibling install's tables in a shared database is
+	 * refused even though it declares them. An empty
+	 * prefix fails closed.
 	 *
 	 * @param string            $statement Statement without trailing semicolon.
 	 * @param array<string,int> $allowed   Allowed table names (flipped).
+	 * @param string|null       $prefix    Required table prefix, or null for manifest-only.
 	 * @return true|string True, or an error message.
 	 */
-	public static function validate_sql_statement( $statement, array $allowed ) {
+	public static function validate_sql_statement( $statement, array $allowed, $prefix = null ) {
 		$sql = trim( (string) $statement );
 		if ( '' === $sql ) {
 			return true;
 		}
-		if ( 1 === preg_match( '/^SET\s+(FOREIGN_KEY_CHECKS\s*=\s*[01]|SQL_MODE\s*=\s*\'[A-Za-z0-9_, ]*\'|NAMES\s+[A-Za-z0-9_]+)$/i', $sql ) ) {
+		if ( 1 === preg_match( '/^SET\s+FOREIGN_KEY_CHECKS\s*=\s*[01]$/i', $sql ) ) {
 			return true;
 		}
-		if ( 1 === preg_match( '/^DROP TABLE IF EXISTS `([A-Za-z0-9_]+)`$/i', $sql, $m ) ) {
-			return isset( $allowed[ $m[1] ] )
+		// SQL_MODE / NAMES are only accepted in forms that
+		// cannot change how later statements parse relative
+		// to this validator: NO_BACKSLASH_ESCAPES and
+		// ANSI_QUOTES change string/identifier parsing, and
+		// multibyte charsets where backslash can be a trail
+		// byte (gbk, big5, sjis) do the same.
+		if ( 1 === preg_match( '/^SET\s+SQL_MODE\s*=\s*\'([A-Za-z0-9_, ]*)\'$/i', $sql, $m ) ) {
+			return 1 === preg_match( '/NO_BACKSLASH_ESCAPES|ANSI_QUOTES/i', $m[1] )
+				? __( 'The dump sets a SQL mode that changes string parsing, so it was refused.', 'ab-security-shield' )
+				: true;
+		}
+		if ( 1 === preg_match( '/^SET\s+NAMES\s+([A-Za-z0-9_]+)$/i', $sql, $m ) ) {
+			return in_array( strtolower( $m[1] ), array( 'utf8', 'utf8mb4', 'latin1', 'ascii', 'binary' ), true )
 				? true
-				: sprintf(
-					/* translators: %s: table name. */
-					__( 'The dump drops table %s, which its manifest does not declare.', 'ab-security-shield' ),
-					$m[1]
+				: __( 'The dump sets a character set that changes string parsing, so it was refused.', 'ab-security-shield' );
+		}
+
+		// True when the table is declared and prefix-locked,
+		// otherwise the refusal message for $verb.
+		$table_verdict = static function ( $table, $verb ) use ( $allowed, $prefix ) {
+			if ( ! isset( $allowed[ $table ] ) ) {
+				return sprintf(
+					/* translators: 1: verb (drops/creates/inserts into), 2: table name. */
+					__( 'The dump %1$s table %2$s, which its manifest does not declare.', 'ab-security-shield' ),
+					$verb,
+					$table
 				);
+			}
+			if ( null !== $prefix && ( '' === $prefix || 0 !== strpos( $table, $prefix ) ) ) {
+				return sprintf(
+					/* translators: 1: verb (drops/creates/inserts into), 2: table name, 3: site table prefix. */
+					__( 'The dump %1$s table %2$s, which does not carry this site\'s table prefix (%3$s), so it was refused.', 'ab-security-shield' ),
+					$verb,
+					$table,
+					$prefix
+				);
+			}
+			return true;
+		};
+
+		if ( 1 === preg_match( '/^DROP TABLE IF EXISTS `([A-Za-z0-9_]+)`$/i', $sql, $m ) ) {
+			return $table_verdict( $m[1], 'drops' );
 		}
 		if ( 1 === preg_match( '/^CREATE TABLE `([A-Za-z0-9_]+)`\s*\(/is', $sql, $m ) ) {
-			if ( ! isset( $allowed[ $m[1] ] ) ) {
-				return sprintf(
-					/* translators: %s: table name. */
-					__( 'The dump creates table %s, which its manifest does not declare.', 'ab-security-shield' ),
-					$m[1]
-				);
+			$verdict = $table_verdict( $m[1], 'creates' );
+			if ( true !== $verdict ) {
+				return $verdict;
 			}
-			// No executable extras smuggled into DDL.
-			if ( 1 === preg_match( '/\b(SELECT|INSERT|UPDATE|DELETE|TRIGGER|PROCEDURE|FUNCTION|LOAD_FILE|INTO\s+OUTFILE|INTO\s+DUMPFILE)\b/i', $sql ) ) {
+			// Scan with string literals blanked out, so a
+			// column default like 'select' or 'references
+			// `x`' is data, not a keyword.
+			$ddl = self::strip_sql_string_literals( $sql );
+			// No executable extras smuggled into DDL, and no
+			// filesystem / federated-connection table options.
+			if ( 1 === preg_match( '/\b(SELECT|INSERT|UPDATE|DELETE|TRIGGER|PROCEDURE|FUNCTION|LOAD_FILE|SLEEP|BENCHMARK|INTO\s+OUTFILE|INTO\s+DUMPFILE)\b/i', $ddl )
+				|| 1 === preg_match( '/\b(?:DATA|INDEX)\s+DIRECTORY\b/i', $ddl )
+				|| 1 === preg_match( '/\bCONNECTION\s*=/i', $ddl ) ) {
 				return __( 'The dump contains a CREATE TABLE with disallowed keywords.', 'ab-security-shield' );
+			}
+			// Foreign keys may only reference this site's
+			// tables (or, without a prefix, declared ones):
+			// a REFERENCES clause must not reach a sibling
+			// install. Unbackticked or schema-qualified
+			// references are refused rather than parsed
+			// loosely.
+			if ( 1 === preg_match( '/\bREFERENCES\s+`[A-Za-z0-9_]+`\s*\./i', $ddl ) ) {
+				return __( 'The dump contains a CREATE TABLE with a schema-qualified foreign-key reference, so it was refused.', 'ab-security-shield' );
+			}
+			$references = preg_match_all( '/\bREFERENCES\s+`([A-Za-z0-9_]+)`/i', $ddl, $refs );
+			if ( false === $references
+				|| preg_match_all( '/\bREFERENCES\b/i', $ddl ) !== $references ) {
+				return __( 'The dump contains a CREATE TABLE with an unquoted foreign-key reference, so it was refused.', 'ab-security-shield' );
+			}
+			foreach ( $refs[1] as $referenced ) {
+				$in_scope = null !== $prefix
+					? ( '' !== $prefix && 0 === strpos( $referenced, $prefix ) )
+					: isset( $allowed[ $referenced ] );
+				if ( ! $in_scope ) {
+					return sprintf(
+						/* translators: %s: referenced table name. */
+						__( 'The dump creates a foreign key referencing table %s, which is outside this site\'s tables, so it was refused.', 'ab-security-shield' ),
+						$referenced
+					);
+				}
 			}
 			return true;
 		}
-		if ( 1 === preg_match( '/^INSERT INTO `([A-Za-z0-9_]+)`\s*\([^)]*\)\s*VALUES\s*\(/is', $sql, $m ) ) {
-			return isset( $allowed[ $m[1] ] )
-				? true
-				: sprintf(
-					/* translators: %s: table name. */
-					__( 'The dump inserts into table %s, which its manifest does not declare.', 'ab-security-shield' ),
-					$m[1]
-				);
+		if ( 1 === preg_match( '/^INSERT\s+INTO\s+`([A-Za-z0-9_]+)`/i', $sql, $m ) ) {
+			$verdict = $table_verdict( $m[1], 'inserts into' );
+			if ( true !== $verdict ) {
+				return $verdict;
+			}
+			return self::validate_insert_values( $sql, strlen( $m[0] ) );
 		}
 		return sprintf(
 			/* translators: %s: start of the rejected statement. */
 			__( 'The dump contains a statement type that is never restored (%s...). Only DROP/CREATE/INSERT for manifest tables are allowed.', 'ab-security-shield' ),
 			substr( preg_replace( '/\s+/', ' ', $sql ), 0, 60 )
 		);
+	}
+
+	/**
+	 * Validate the tail of an INSERT statement: exactly
+	 * "(column, ...) VALUES (literal, ...), (...)" and
+	 * nothing else. Only literal values are accepted
+	 * (NULL, TRUE/FALSE, numbers, hex/binary literals and
+	 * single-quoted strings — everything sql_value()
+	 * emits), so a crafted dump cannot smuggle a
+	 * subquery, function call, column reference or
+	 * ON DUPLICATE KEY UPDATE tail past the head check.
+	 *
+	 * @param string $sql SQL statement.
+	 * @param int    $pos Offset just after the table name.
+	 * @return true|string True, or an error message.
+	 */
+	private static function validate_insert_values( $sql, $pos ) {
+		$fail   = __( 'The dump contains an INSERT that is not a plain literal VALUES list (subqueries, functions and update tails are never restored), so it was refused.', 'ab-security-shield' );
+		$length = strlen( $sql );
+		$skip   = static function () use ( $sql, $length, &$pos ) {
+			if ( $pos < $length ) {
+				$pos += strspn( $sql, " \t\r\n", $pos );
+			}
+		};
+
+		// Column list: backticked identifiers, no duplicates.
+		$skip();
+		if ( $pos >= $length || '(' !== $sql[ $pos ] ) {
+			return $fail;
+		}
+		++$pos;
+		$columns = array();
+		while ( true ) {
+			$skip();
+			if ( 1 !== preg_match( '/\G`([A-Za-z0-9_]+)`/', $sql, $m, 0, $pos )
+				|| isset( $columns[ $m[1] ] ) ) {
+				return $fail;
+			}
+			$columns[ $m[1] ] = true;
+			$pos             += strlen( $m[0] );
+			$skip();
+			if ( $pos < $length && ',' === $sql[ $pos ] ) {
+				++$pos;
+				continue;
+			}
+			if ( $pos < $length && ')' === $sql[ $pos ] ) {
+				++$pos;
+				break;
+			}
+			return $fail;
+		}
+
+		$skip();
+		if ( 0 !== substr_compare( $sql, 'VALUES', $pos, 6, true )
+			|| ( $pos + 6 < $length && 1 === preg_match( '/[A-Za-z0-9_]/', $sql[ $pos + 6 ] ) ) ) {
+			return $fail;
+		}
+		$pos += 6;
+
+		// One or more literal tuples, then the end.
+		while ( true ) {
+			$skip();
+			if ( $pos >= $length || '(' !== $sql[ $pos ] ) {
+				return $fail;
+			}
+			++$pos;
+			$values = 0;
+			while ( true ) {
+				$skip();
+				$next = self::scan_sql_literal( $sql, $pos );
+				if ( null === $next ) {
+					return $fail;
+				}
+				$pos = $next;
+				++$values;
+				$skip();
+				if ( $pos < $length && ',' === $sql[ $pos ] ) {
+					++$pos;
+					continue;
+				}
+				if ( $pos < $length && ')' === $sql[ $pos ] ) {
+					++$pos;
+					break;
+				}
+				return $fail;
+			}
+			if ( count( $columns ) !== $values ) {
+				return $fail;
+			}
+			$skip();
+			if ( $pos < $length && ',' === $sql[ $pos ] ) {
+				++$pos;
+				continue;
+			}
+			break;
+		}
+
+		$skip();
+		if ( $pos < $length && ';' === $sql[ $pos ] ) {
+			++$pos;
+			$skip();
+		}
+		return $pos === $length ? true : $fail;
+	}
+
+	/**
+	 * Scan one SQL literal at $pos. Returns the offset
+	 * just past it, or null when the text at $pos is not
+	 * a plain literal.
+	 *
+	 * @param string $sql SQL statement.
+	 * @param int    $pos Offset of the literal.
+	 * @return int|null
+	 */
+	private static function scan_sql_literal( $sql, $pos ) {
+		$length = strlen( $sql );
+		if ( $pos >= $length ) {
+			return null;
+		}
+		$char = $sql[ $pos ];
+
+		// Single-quoted string with backslash and doubled
+		// quote escapes (the forms sql_value() emits).
+		if ( "'" === $char ) {
+			++$pos;
+			while ( $pos < $length ) {
+				$pos += strcspn( $sql, "'\\", $pos );
+				if ( $pos >= $length ) {
+					return null;
+				}
+				if ( '\\' === $sql[ $pos ] ) {
+					$pos += 2;
+					continue;
+				}
+				if ( $pos + 1 < $length && "'" === $sql[ $pos + 1 ] ) {
+					$pos += 2;
+					continue;
+				}
+				return $pos + 1;
+			}
+			return null;
+		}
+
+		// Hex / binary literals: X'...', B'...'.
+		if ( ( 'X' === $char || 'x' === $char || 'B' === $char || 'b' === $char )
+			&& $pos + 1 < $length && "'" === $sql[ $pos + 1 ] ) {
+			$pattern = ( 'X' === $char || 'x' === $char )
+				? '/\G[Xx]\'[0-9A-Fa-f]+\'/'
+				: '/\G[Bb]\'[01]+\'/';
+			return 1 === preg_match( $pattern, $sql, $m, 0, $pos )
+				? $pos + strlen( $m[0] ) : null;
+		}
+
+		// Keywords that are literals, not references.
+		foreach ( array( 'NULL', 'TRUE', 'FALSE' ) as $keyword ) {
+			$word = strlen( $keyword );
+			if ( 0 === substr_compare( $sql, $keyword, $pos, $word, true )
+				&& ( $pos + $word >= $length
+					|| 1 !== preg_match( '/[A-Za-z0-9_]/', $sql[ $pos + $word ] ) ) ) {
+				return $pos + $word;
+			}
+		}
+
+		// Hex number, then decimal / scientific number.
+		if ( 1 === preg_match( '/\G0[xX][0-9A-Fa-f]+/', $sql, $m, 0, $pos ) ) {
+			return $pos + strlen( $m[0] );
+		}
+		if ( 1 === preg_match( '/\G[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?/', $sql, $m, 0, $pos ) ) {
+			return $pos + strlen( $m[0] );
+		}
+
+		return null;
+	}
+
+	/**
+	 * Blank out single- and double-quoted string literals
+	 * (backslash and doubled-quote escapes honoured) and
+	 * backticked identifiers (except a REFERENCES target,
+	 * which the caller inspects) so keyword scans over DDL
+	 * do not mistake column-default text or a column named
+	 * `select` for executable keywords. Unterminated literals
+	 * leave the statement unchanged, so scans still see
+	 * everything.
+	 *
+	 * @param string $sql SQL statement.
+	 * @return string
+	 */
+	private static function strip_sql_string_literals( $sql ) {
+		$length = strlen( $sql );
+		$out    = '';
+		$pos    = 0;
+		while ( $pos < $length ) {
+			$span = strcspn( $sql, "'\"`", $pos );
+			$out .= substr( $sql, $pos, $span );
+			$pos += $span;
+			if ( $pos >= $length ) {
+				break;
+			}
+			if ( '`' === $sql[ $pos ] ) {
+				$end = strpos( $sql, '`', $pos + 1 );
+				if ( false === $end ) {
+					return $sql;
+				}
+				// Keep a REFERENCES target for the caller;
+				// blank every other identifier.
+				$out .= 1 === preg_match( '/\\bREFERENCES\\s*$/i', $out )
+					? substr( $sql, $pos, $end - $pos + 1 ) : '``';
+				$pos  = $end + 1;
+				continue;
+			}
+			$quote  = $sql[ $pos ];
+			$scan   = $pos + 1;
+			$closed = false;
+			while ( $scan < $length ) {
+				$scan += strcspn( $sql, $quote . '\\', $scan );
+				if ( $scan >= $length ) {
+					break;
+				}
+				if ( '\\' === $sql[ $scan ] ) {
+					$scan += 2;
+					continue;
+				}
+				if ( $scan + 1 < $length && $quote === $sql[ $scan + 1 ] ) {
+					$scan += 2;
+					continue;
+				}
+				$closed = true;
+				++$scan;
+				break;
+			}
+			if ( ! $closed ) {
+				return $sql;
+			}
+			$out .= "''";
+			$pos  = $scan;
+		}
+		return $out;
 	}
 
 	/**
@@ -2137,6 +2884,51 @@ class BackupManager {
 		if ( false === $size || $size > self::MAX_UPLOAD_BYTES ) {
 			return $this->failure( __( 'The uploaded backup is larger than the 2 GB import limit. Restore it with host tools instead.', 'ab-security-shield' ), 'too_large' );
 		}
+
+		// Preflight before the upload is copied into storage:
+		// for a plain archive, central-directory stat caps
+		// and a disk check covering both the stored copy
+		// and extraction; for an encrypted archive (stats
+		// are inside the ciphertext), a disk check covering
+		// the copy plus the decrypted archive. Extraction
+		// itself is re-checked in verify_archive().
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen, WordPress.PHP.NoSilencedErrors.Discouraged -- Reading the uploaded archive header.
+		$handle = @fopen( $tmp_path, 'rb' );
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fread, WordPress.WP.AlternativeFunctions.file_system_operations_fwrite, WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Streaming backup/dump/encryption I/O inside protected storage; WP_Filesystem cannot stream.
+		$magic = false !== $handle ? fread( $handle, 8 ) : false;
+		if ( false !== $handle ) {
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fread, WordPress.WP.AlternativeFunctions.file_system_operations_fwrite, WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Streaming backup/dump/encryption I/O inside protected storage; WP_Filesystem cannot stream.
+			fclose( $handle );
+		}
+		$encrypted = 'ABSSENC1' === $magic;
+		$free      = $this->free_disk_bytes();
+		if ( $encrypted ) {
+			if ( null !== $free && $free < $size * 2 + 16777216 ) {
+				return $this->failure( __( 'Not enough free disk space to import this encrypted backup (the stored copy and its decrypted archive must both fit). Free space, then try again. Nothing was stored.', 'ab-security-shield' ), 'disk_space' );
+			}
+		} else {
+			$preflight = new ZipArchive();
+			if ( true === $preflight->open( $tmp_path ) ) {
+				// phpcs:ignore WordPress.NamingConventions.ValidVariableName.UsedPropertyNotSnakeCase -- ZipArchive API property name.
+				$stats = $preflight->numFiles > self::MAX_ARCHIVE_ENTRIES
+					? null : self::archive_entry_stats( $preflight );
+				$preflight->close();
+				if ( null === $stats ) {
+					return $this->failure( __( 'The uploaded backup contains too many entries or unreadable entry metadata, so it was refused before extraction. Nothing was stored.', 'ab-security-shield' ), 'archive_too_large' );
+				}
+				$stat_error = self::archive_stat_error(
+					$stats,
+					(int) $size,
+					null !== $free ? $free - (int) $size : null
+				);
+				if ( null !== $stat_error ) {
+					return $this->failure( $stat_error['error'], $stat_error['code'] );
+				}
+			} elseif ( null !== $free && $free < $size + 16777216 ) {
+				return $this->failure( __( 'Not enough free disk space to store this uploaded backup. Free space, then try again. Nothing was stored.', 'ab-security-shield' ), 'disk_space' );
+			}
+		}
+
 		if ( ! $this->acquire_lock() ) {
 			return $this->failure( __( 'Another backup or restore is already running.', 'ab-security-shield' ), 'already_running' );
 		}
@@ -2165,16 +2957,8 @@ class BackupManager {
 				return $this->failure( __( 'Backup storage could not be created for the import.', 'ab-security-shield' ), 'storage' );
 			}
 
-			// Detect encryption by magic header, not filename.
-			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen, WordPress.PHP.NoSilencedErrors.Discouraged -- Reading the uploaded archive header.
-			$handle = @fopen( $tmp_path, 'rb' );
-			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fread, WordPress.WP.AlternativeFunctions.file_system_operations_fwrite, WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Streaming backup/dump/encryption I/O inside protected storage; WP_Filesystem cannot stream.
-			$magic = false !== $handle ? fread( $handle, 8 ) : false;
-			if ( false !== $handle ) {
-				// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fread, WordPress.WP.AlternativeFunctions.file_system_operations_fwrite, WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Streaming backup/dump/encryption I/O inside protected storage; WP_Filesystem cannot stream.
-				fclose( $handle );
-			}
-			$encrypted    = 'ABSSENC1' === $magic;
+			// Encryption was detected by magic header, not
+			// filename, in the preflight above.
 			$archive_name = $encrypted ? self::ENCRYPTED_NAME : self::ARCHIVE_NAME;
 			$archive_path = $item_dir . $archive_name;
 			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_copy, WordPress.PHP.NoSilencedErrors.Discouraged -- Storing the uploaded backup archive in protected storage.
@@ -2235,8 +3019,26 @@ class BackupManager {
 
 			// SQL statements are validated at import too, so a
 			// hostile dump is rejected before it is ever stored.
+			// The manifest prefix must match this site: a
+			// different-prefix database backup can never be
+			// restored here, so it is not kept.
 			if ( '' !== ( isset( $inner['database_file'] ) ? (string) $inner['database_file'] : '' ) ) {
-				$validation = $this->validate_sql_dump( $staging . 'database.sql', (array) $inner['tables'] );
+				$inner_prefix = isset( $inner['table_prefix'] ) ? (string) $inner['table_prefix'] : '';
+				if ( $inner_prefix !== $this->db_prefix() ) {
+					$this->remove_staging( $staging );
+					$this->remove_backup_dir( $item_dir );
+					return $this->failure(
+						sprintf(
+							/* translators: 1: backup table prefix, 2: site table prefix. */
+							__( 'This backup uses table prefix %1$s but this site uses %2$s, so it was not imported. Import it on a site with the same prefix, or migrate the dump manually.', 'ab-security-shield' ),
+							$inner_prefix,
+							$this->db_prefix()
+						),
+						'prefix_mismatch'
+					);
+				}
+				$tables     = isset( $inner['tables'] ) && is_array( $inner['tables'] ) ? $inner['tables'] : array();
+				$validation = $this->validate_sql_dump( $staging . 'database.sql', $tables );
 				if ( ! $validation['ok'] ) {
 					$this->remove_staging( $staging );
 					$this->remove_backup_dir( $item_dir );
@@ -2309,8 +3111,19 @@ class BackupManager {
 		}
 		$zip   = new ZipArchive();
 		$inner = null;
-		if ( true === $zip->open( $zip_path ) ) {
-			$json = $zip->getFromName( self::MANIFEST_NAME );
+		// Stat caps before the manifest is read into memory:
+		// an oversized manifest entry is a memory bomb even
+		// though nothing is extracted here. Disk space is
+		// checked by the import preflight / verify_archive().
+		$archive_bytes = filesize( $zip_path );
+		if ( false !== $archive_bytes && $archive_bytes <= self::MAX_UPLOAD_BYTES
+			&& true === $zip->open( $zip_path ) ) {
+			// phpcs:ignore WordPress.NamingConventions.ValidVariableName.UsedPropertyNotSnakeCase -- ZipArchive API property name.
+			$stats = $zip->numFiles > self::MAX_ARCHIVE_ENTRIES
+				? null : self::archive_entry_stats( $zip );
+			$json  = null !== $stats
+				&& null === self::archive_stat_error( $stats, (int) $archive_bytes )
+				? self::read_manifest_entry( $zip, $stats ) : false;
 			if ( false !== $json ) {
 				$decoded = json_decode( $json, true );
 				if ( is_array( $decoded ) && self::FORMAT === ( isset( $decoded['format'] ) ? $decoded['format'] : '' ) ) {

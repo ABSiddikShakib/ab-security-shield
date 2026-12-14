@@ -477,6 +477,352 @@ $ez->addFromString( 'database.sql', $evil_sql );
 $ez->close();
 check( 'hostile SQL import rejected', ! $manager->import_backup( $evil_zip )['ok'] );
 
+// Audit item 6: SQL scope is prefix-locked and INSERT is
+// literal-VALUES only, even when the manifest declares
+// the hostile table.
+$prefix_allowed = array(
+	'wp_posts'    => 0,
+	'other_posts' => 1,
+);
+check( 'literal VALUES accepted', true === BackupManager::validate_sql_statement(
+	"INSERT INTO `wp_posts` (`a`,`b`,`c`,`d`,`e`,`f`) VALUES ('x;y',NULL,-1.5e3,X'00ff',TRUE,'it''s'),('y',0,.5,B'01',FALSE,'')",
+	$prefix_allowed,
+	'wp_'
+) );
+check( 'sibling DROP refused despite manifest', true !== BackupManager::validate_sql_statement(
+	'DROP TABLE IF EXISTS `other_posts`',
+	$prefix_allowed,
+	'wp_'
+) );
+check( 'sibling CREATE refused despite manifest', true !== BackupManager::validate_sql_statement(
+	'CREATE TABLE `other_posts` (`a` int)',
+	$prefix_allowed,
+	'wp_'
+) );
+check( 'sibling INSERT refused despite manifest', true !== BackupManager::validate_sql_statement(
+	"INSERT INTO `other_posts` (`a`) VALUES ('x')",
+	$prefix_allowed,
+	'wp_'
+) );
+check( 'empty prefix fails closed', true !== BackupManager::validate_sql_statement(
+	'DROP TABLE IF EXISTS `wp_posts`',
+	$prefix_allowed,
+	''
+) );
+$insert_tails = array(
+	'on duplicate key update' => "INSERT INTO `wp_posts` (`a`) VALUES ('x') ON DUPLICATE KEY UPDATE `a` = (SELECT option_value FROM wp_options)",
+	'subquery value'          => 'INSERT INTO `wp_posts` (`a`) VALUES ((SELECT option_value FROM wp_options LIMIT 1))',
+	'function value'          => "INSERT INTO `wp_posts` (`a`) VALUES (LOAD_FILE('/etc/passwd'))",
+	'now function'            => 'INSERT INTO `wp_posts` (`a`) VALUES (NOW())',
+	'insert select'           => 'INSERT INTO `wp_posts` (`a`) SELECT option_value FROM wp_options',
+	'column reference'        => 'INSERT INTO `wp_posts` (`a`) VALUES (a)',
+	'expression value'        => 'INSERT INTO `wp_posts` (`a`) VALUES (1 + 1)',
+	'collate tail'            => "INSERT INTO `wp_posts` (`a`) VALUES ('x' COLLATE utf8mb4_bin)",
+	'value count mismatch'    => "INSERT INTO `wp_posts` (`a`,`b`) VALUES ('x')",
+	'duplicate column'        => "INSERT INTO `wp_posts` (`a`,`a`) VALUES ('x','y')",
+	'union tail'              => "INSERT INTO `wp_posts` (`a`) VALUES ('x') UNION SELECT option_value FROM wp_options",
+	'schema qualified'        => "INSERT INTO `otherdb`.`wp_posts` (`a`) VALUES ('x')",
+);
+foreach ( $insert_tails as $label => $sql ) {
+	check( 'insert tail refused: ' . $label, true !== BackupManager::validate_sql_statement( $sql, $prefix_allowed, 'wp_' ) );
+}
+check( 'create FK to own-prefix table accepted', true === BackupManager::validate_sql_statement(
+	'CREATE TABLE `wp_posts` (`a` bigint, CONSTRAINT `fk` FOREIGN KEY (`a`) REFERENCES `wp_options` (`option_id`))',
+	$prefix_allowed,
+	'wp_'
+) );
+check( 'create FK to sibling refused', true !== BackupManager::validate_sql_statement(
+	'CREATE TABLE `wp_posts` (`a` bigint, CONSTRAINT `fk` FOREIGN KEY (`a`) REFERENCES `other_posts` (`id`))',
+	$prefix_allowed,
+	'wp_'
+) );
+check( 'create FK unquoted refused', true !== BackupManager::validate_sql_statement(
+	'CREATE TABLE `wp_posts` (`a` bigint, FOREIGN KEY (`a`) REFERENCES other_posts (`id`))',
+	$prefix_allowed,
+	'wp_'
+) );
+check( 'create data directory refused', true !== BackupManager::validate_sql_statement(
+	"CREATE TABLE `wp_posts` (`a` int) DATA DIRECTORY = '/tmp/evil'",
+	$prefix_allowed,
+	'wp_'
+) );
+
+// Audit item 6: pre-extraction archive stat caps.
+$stat_entry = static function ( $name, $size, $comp, $extra = array() ) {
+	return array_merge(
+		array(
+			'name'      => $name,
+			'size'      => $size,
+			'comp_size' => $comp,
+		),
+		$extra
+	);
+};
+$legit_stats = array(
+	$stat_entry( 'manifest.json', 4096, 1024 ),
+	$stat_entry( 'database.sql', 104857600, 10485760 ),
+	$stat_entry( 'files/uploads/photo.jpg', 52428800, 50331648 ),
+);
+check( 'archive stats: legitimate archive accepted', null === BackupManager::archive_stat_error( $legit_stats, 62914560, 10737418240 ) );
+check( 'archive stats: unknown free disk accepted', null === BackupManager::archive_stat_error( $legit_stats, 62914560, null ) );
+check( 'archive stats: archive over 2GB refused', null !== BackupManager::archive_stat_error( $legit_stats, BackupManager::MAX_UPLOAD_BYTES + 1, null ) );
+check( 'archive stats: entry count refused', null !== BackupManager::archive_stat_error(
+	array_fill( 0, BackupManager::MAX_ARCHIVE_ENTRIES + 1, $stat_entry( 'files/uploads/x.txt', 1, 1 ) ),
+	1048576,
+	null
+) );
+check( 'archive stats: total uncompressed refused', null !== BackupManager::archive_stat_error(
+	array_merge(
+		array( $stat_entry( 'database.sql', BackupManager::MAX_DATABASE_BYTES, 107374182 ) ),
+		array_fill( 0, 4, $stat_entry( 'files/uploads/big.bin', BackupManager::MAX_UPLOAD_BYTES, 268435456 ) )
+	),
+	BackupManager::MAX_UPLOAD_BYTES,
+	null
+) );
+check( 'archive stats: per-file entry refused', null !== BackupManager::archive_stat_error(
+	array( $stat_entry( 'files/uploads/big.bin', BackupManager::MAX_UPLOAD_BYTES + 1, 1048576 ) ),
+	2097152,
+	null
+) );
+check( 'archive stats: manifest entry refused', null !== BackupManager::archive_stat_error(
+	array( $stat_entry( 'manifest.json', BackupManager::MAX_MANIFEST_BYTES + 1, 1048576 ) ),
+	2097152,
+	null
+) );
+check( 'archive stats: database entry refused', null !== BackupManager::archive_stat_error(
+	array( $stat_entry( 'database.sql', BackupManager::MAX_DATABASE_BYTES + 1, 104857600 ) ),
+	209715200,
+	null
+) );
+check( 'archive stats: ratio bomb refused', null !== BackupManager::archive_stat_error(
+	array( $stat_entry( 'files/uploads/bomb.bin', 104857600, 102400 ) ),
+	1048576,
+	null
+) );
+check( 'archive stats: small repetitive entry accepted', null === BackupManager::archive_stat_error(
+	array( $stat_entry( 'files/uploads/zeros.bin', 1048576, 1024 ) ),
+	1048576,
+	null
+) );
+$disk_error = BackupManager::archive_stat_error( $legit_stats, 62914560, 1048576 );
+check( 'archive stats: insufficient disk refused', null !== $disk_error && 'disk_space' === $disk_error['code'] );
+$symlink_error = BackupManager::archive_stat_error(
+	array( $stat_entry( 'files/uploads/link', 11, 11, array( 'external_attr' => 0120777 << 16 ) ) ),
+	1048576,
+	null
+);
+check( 'archive stats: symlink entry refused', null !== $symlink_error && 'bad_entry' === $symlink_error['code'] );
+check( 'archive stats: regular entry accepted', null === BackupManager::archive_stat_error(
+	array( $stat_entry( 'files/uploads/x.txt', 11, 11, array( 'external_attr' => 0100644 << 16 ) ) ),
+	1048576,
+	null
+) );
+check( 'archive stats: encrypted entry refused', null !== BackupManager::archive_stat_error(
+	array( $stat_entry( 'files/uploads/x.txt', 11, 11, array( 'encryption_method' => 1 ) ) ),
+	1048576,
+	null
+) );
+check( 'archive stats: comp larger than archive refused', null !== BackupManager::archive_stat_error(
+	array( $stat_entry( 'files/uploads/x.txt', 2097152, 2097152 ) ),
+	1048576,
+	null
+) );
+
+// Crafted-archive imports: sibling tables, wrong prefix,
+// INSERT tails and zip bombs are rejected before storage;
+// a legitimate same-prefix literal dump imports/restores.
+$crafted = static function ( $path, $manifest_overrides, $sql, $extra_entries = array() ) use ( $now ) {
+	$manifest = array_merge(
+		array(
+			'format'          => 'abss-backup',
+			'format_version'  => 1,
+			'id'              => str_repeat( 'b', 32 ),
+			'created_at'      => $now,
+			'type'            => 'database',
+			'trigger'         => 'manual',
+			'table_prefix'    => 'wp_',
+			'tables'          => array( 'wp_options' ),
+			'table_rows'      => array( 'wp_options' => 0 ),
+			'database_file'   => 'database.sql',
+			'database_sha256' => hash( 'sha256', (string) $sql ),
+			'database_bytes'  => strlen( (string) $sql ),
+			'files'           => array(),
+			'dirs'            => array(),
+			'files_count'     => 0,
+			'files_bytes'     => 0,
+			'encrypted'       => false,
+		),
+		$manifest_overrides
+	);
+	$zip = new ZipArchive();
+	$zip->open( $path, ZipArchive::CREATE | ZipArchive::OVERWRITE );
+	$zip->addFromString( 'manifest.json', wp_json_encode( $manifest ) );
+	if ( null !== $sql ) {
+		$zip->addFromString( 'database.sql', $sql );
+	}
+	foreach ( $extra_entries as $name => $contents ) {
+		$zip->addFromString( $name, $contents );
+	}
+	$zip->close();
+	return $path;
+};
+
+$sibling_sql = "DROP TABLE IF EXISTS `other_app`;\nCREATE TABLE `other_app` (`id` int);\n";
+$crafted( $enc_dir . 'sibling.zip', array( 'tables' => array( 'wp_options', 'other_app' ) ), $sibling_sql );
+$sibling_import = $manager->import_backup( $enc_dir . 'sibling.zip' );
+check( 'sibling-table import rejected', ! $sibling_import['ok'] && 'sql_validation' === $sibling_import['code']
+	&& isset( $db->tables['other_app'] ) );
+
+$crafted(
+	$enc_dir . 'wrong-prefix.zip',
+	array(
+		'table_prefix' => 'other_',
+		'tables'       => array( 'other_options' ),
+	),
+	"DROP TABLE IF EXISTS `other_options`;\nCREATE TABLE `other_options` (`a` int);\n"
+);
+$wrong_prefix_import = $manager->import_backup( $enc_dir . 'wrong-prefix.zip' );
+check( 'wrong-prefix import rejected', ! $wrong_prefix_import['ok'] && 'prefix_mismatch' === $wrong_prefix_import['code'] );
+
+$tail_sql = "DROP TABLE IF EXISTS `wp_options`;\n"
+	. "CREATE TABLE `wp_options` (`option_id` bigint, `option_name` varchar(191), `option_value` longtext);\n"
+	. "INSERT INTO `wp_options` (`option_id`,`option_name`,`option_value`) VALUES (1,'x',(SELECT option_value FROM other_app));\n";
+$crafted( $enc_dir . 'insert-tail.zip', array(), $tail_sql );
+$tail_import = $manager->import_backup( $enc_dir . 'insert-tail.zip' );
+check( 'insert-tail import rejected', ! $tail_import['ok'] && 'sql_validation' === $tail_import['code'] );
+
+$bomb_zip = $enc_dir . 'bomb.zip';
+$bz       = new ZipArchive();
+$bz->open( $bomb_zip, ZipArchive::CREATE | ZipArchive::OVERWRITE );
+$bz->addFromString( 'manifest.json', wp_json_encode( array( 'format' => 'abss-backup' ) ) );
+$bz->addFromString( 'files/uploads/bomb.bin', str_repeat( "\0", 33554432 ) );
+$bz->close();
+$bomb_import = $manager->import_backup( $bomb_zip );
+check( 'zip-bomb import rejected pre-extraction', ! $bomb_import['ok'] && 'archive_too_large' === $bomb_import['code'] );
+
+$many_zip = $enc_dir . 'many.zip';
+$mz       = new ZipArchive();
+$mz->open( $many_zip, ZipArchive::CREATE | ZipArchive::OVERWRITE );
+$mz->addFromString( 'manifest.json', wp_json_encode( array( 'format' => 'abss-backup' ) ) );
+for ( $i = 0; $i < BackupManager::MAX_ARCHIVE_ENTRIES; $i++ ) {
+	$mz->addFromString( 'files/uploads/f' . $i . '.txt', 'x' );
+}
+$mz->close();
+$many_import = $manager->import_backup( $many_zip );
+check( 'entry-count bomb import rejected', ! $many_import['ok'] && 'archive_too_large' === $many_import['code'] );
+
+$link_zip = $enc_dir . 'link.zip';
+$lz       = new ZipArchive();
+$lz->open( $link_zip, ZipArchive::CREATE | ZipArchive::OVERWRITE );
+$lz->addFromString( 'manifest.json', wp_json_encode( array( 'format' => 'abss-backup' ) ) );
+$lz->addFromString( 'files/uploads/link', '/etc/passwd' );
+$lz->setExternalAttributesName( 'files/uploads/link', ZipArchive::OPSYS_UNIX, 0120777 << 16 );
+$lz->close();
+$link_import = $manager->import_backup( $link_zip );
+check( 'symlink-entry import rejected', ! $link_import['ok'] && 'bad_entry' === $link_import['code'] );
+
+$legit_sql = "SET FOREIGN_KEY_CHECKS=0;\n"
+	. "DROP TABLE IF EXISTS `wp_options`;\n"
+	. "CREATE TABLE `wp_options` (`option_id` bigint NOT NULL, `option_name` varchar(191) NOT NULL, `option_value` longtext NOT NULL);\n"
+	. "INSERT INTO `wp_options` (`option_id`,`option_name`,`option_value`) VALUES (1,'siteurl','https://example.test'),(2,'binary',X'00ff'),(3,'nothing',NULL);\n"
+	. "SET FOREIGN_KEY_CHECKS=1;\n";
+$crafted( $enc_dir . 'legit-crafted.zip', array(), $legit_sql );
+$legit_import = $manager->import_backup( $enc_dir . 'legit-crafted.zip' );
+check( 'legitimate same-prefix import ok', $legit_import['ok'] );
+check( 'legitimate same-prefix restore ok', $legit_import['ok']
+	&& $manager->restore_backup( $legit_import['id'], 'RESTORE' )['ok']
+	&& 'https://example.test' === $db->tables['wp_options']['rows'][0]['option_value']
+	&& isset( $db->tables['other_app'] ) );
+
+check( 'create string default keyword accepted', true === BackupManager::validate_sql_statement(
+	"CREATE TABLE `wp_posts` (`a` varchar(32) DEFAULT 'select references `other_posts`')",
+	$prefix_allowed,
+	'wp_'
+) );
+check( 'create keyword-named column accepted', true === BackupManager::validate_sql_statement(
+	'CREATE TABLE `wp_posts` (`select` int, `delete` varchar(8))',
+	$prefix_allowed,
+	'wp_'
+) );
+check( 'create FK schema-qualified refused', true !== BackupManager::validate_sql_statement(
+	'CREATE TABLE `wp_posts` (`a` bigint, FOREIGN KEY (`a`) REFERENCES `wp_db`.`other_posts` (`id`))',
+	$prefix_allowed,
+	'wp_'
+) );
+check( 'set sql_mode plain accepted', true === BackupManager::validate_sql_statement(
+	"SET SQL_MODE='STRICT_TRANS_TABLES'",
+	$prefix_allowed,
+	'wp_'
+) );
+check( 'set sql_mode no-backslash refused', true !== BackupManager::validate_sql_statement(
+	"SET SQL_MODE='NO_BACKSLASH_ESCAPES'",
+	$prefix_allowed,
+	'wp_'
+) );
+check( 'set names utf8mb4 accepted', true === BackupManager::validate_sql_statement(
+	'SET NAMES utf8mb4',
+	$prefix_allowed,
+	'wp_'
+) );
+check( 'set names gbk refused', true !== BackupManager::validate_sql_statement(
+	'SET NAMES gbk',
+	$prefix_allowed,
+	'wp_'
+) );
+
+// Central-directory size lies: stat caps alone would pass
+// these, so capped streaming must refuse them.
+$patch_central_size = static function ( $path, $entry_name, $fake_size ) {
+	$bytes  = file_get_contents( $path );
+	$offset = 0;
+	while ( false !== ( $cd = strpos( $bytes, "PK\x01\x02", $offset ) ) ) {
+		$name_length = unpack( 'v', substr( $bytes, $cd + 28, 2 ) )[1];
+		$name        = substr( $bytes, $cd + 46, $name_length );
+		if ( $name === $entry_name ) {
+			$bytes = substr_replace( $bytes, pack( 'V', $fake_size ), $cd + 24, 4 );
+			file_put_contents( $path, $bytes );
+			return true;
+		}
+		$offset = $cd + 4;
+	}
+	return false;
+};
+$lie_sql = "DROP TABLE IF EXISTS `wp_options`;\nCREATE TABLE `wp_options` (`a` int);\n";
+$crafted(
+	$enc_dir . 'lie-bomb.zip',
+	array(
+		'files'       => array(
+			'uploads/bomb.bin' => array(
+				'size'   => 33554432,
+				'sha256' => hash( 'sha256', str_repeat( "\0", 33554432 ) ),
+			),
+		),
+		'files_count' => 1,
+		'files_bytes' => 33554432,
+	),
+	$lie_sql,
+	array( 'files/uploads/bomb.bin' => str_repeat( "\0", 33554432 ) )
+);
+check( 'stat-lie fixture patched', $patch_central_size( $enc_dir . 'lie-bomb.zip', 'files/uploads/bomb.bin', 100 ) );
+$lie_import = $manager->import_backup( $enc_dir . 'lie-bomb.zip' );
+check( 'stat-lie zip bomb import rejected', ! $lie_import['ok'] && 'archive_too_large' === $lie_import['code'] );
+
+$big_manifest_zip = $enc_dir . 'lie-manifest.zip';
+$bmz              = new ZipArchive();
+$bmz->open( $big_manifest_zip, ZipArchive::CREATE | ZipArchive::OVERWRITE );
+$bmz->addFromString(
+	'manifest.json',
+	wp_json_encode(
+		array(
+			'format' => 'abss-backup',
+			'pad'    => str_repeat( 'a', BackupManager::MAX_MANIFEST_BYTES + 1048576 ),
+		)
+	)
+);
+$bmz->close();
+check( 'manifest-lie fixture patched', $patch_central_size( $big_manifest_zip, 'manifest.json', 100 ) );
+check( 'stat-lie manifest bomb import rejected', ! $manager->import_backup( $big_manifest_zip )['ok'] );
+
 // Retention: keep newest 2 regular backups.
 Settings::update( array( 'backup_retention' => 2 ) );
 $now += 60;
