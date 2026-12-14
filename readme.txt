@@ -37,10 +37,12 @@ Single-site installs only. Multisite is not supported in v1.
 == Screenshots ==
 
 1. Dashboard: honest module checklist with real configured state — no invented security score.
-2. Settings: login protection, IP/country blocking, hardening, scans, alerts, two-factor and activity log sections with risky-toggle warnings.
+2. Settings: login protection, IP/country blocking, hardening, scans, email alerts with the weekly security report, two-factor and activity log sections with risky-toggle warnings.
 3. Activity log: security events with user, IP and description; secrets are never logged.
 4. File integrity: core files checked against official WordPress.org checksums, report only.
 5. Two-factor enrolment on the profile screen with a locally generated QR code and manual setup key.
+6. Database: read-only health checks with conservative, manual cleanup of expired transients, revisions, spam/trashed comments and orphaned meta — cleanup never runs automatically.
+7. Vulnerabilities: core, plugins and themes checked against the WPScan database with your own API token, report only — it never updates or deactivates anything.
 
 == Frequently Asked Questions ==
 
