@@ -21,12 +21,14 @@
  *
  * False-positive safeguards: administrators, allowlisted IPs,
  * logged-in admin-ajax/admin-post (Elementor saves), authenticated
- * REST, WooCommerce checkout/cart POST bodies, and password/nonce/
- * token values are never inspected. Genuine wc-ajax actions (known
- * names only) and Store API skip POST-body inspection only — URI,
- * query and user agent are still inspected, so appending
- * &wc-ajax=x to an attack URL does not exempt it. The core search
- * parameter (s) is exempt from SQL-injection rules only.
+ * REST, and password/nonce/token values are never inspected.
+ * WooCommerce contexts (known wc-ajax actions, anchored Store API
+ * routes, cart/checkout paths) get FIELD-level relief only:
+ * billing_/shipping_ address and order_comments fields are checked with
+ * RCE/LFI rules only, every other field with all categories — a
+ * checkout field name or wc-ajax action never exempts the whole
+ * POST body. The core search parameter (s) is exempt from
+ * SQL-injection rules only on front-end GET searches.
  *
  * Logging is throttled per IP + rule (once per hour); daily
  * counters are kept in one option. Log descriptions contain
@@ -252,9 +254,8 @@ class Waf {
 
 		// Logged-in wp-admin AJAX/post (covers Elementor editor
 		// saves) and authenticated REST are never inspected.
-		if ( $logged && ( false !== strpos( $path, 'wp-admin/admin-ajax.php' )
-			|| false !== strpos( $path, 'wp-admin/admin-post.php' )
-			|| self::is_rest_path( $path, $request ) ) ) {
+		if ( $logged && ( 1 === preg_match( '#(?:^|/)wp-admin/admin-(?:ajax|post)\.php$#', $path )
+			|| null !== self::rest_route( $path, $request ) ) ) {
 			return null;
 		}
 
@@ -264,14 +265,12 @@ class Waf {
 			return null;
 		}
 
-		// Genuine WooCommerce wc-ajax / Store API requests skip
-		// POST-body inspection only (blocking their bodies breaks
-		// carts and checkout). URI, query string and user agent
-		// are still inspected, and an unknown wc-ajax action gets
-		// no exemption: appending &wc-ajax=x to an attack URL
-		// must not bypass the WAF.
-		$body_exempt = self::is_genuine_wc_ajax( $path, $request )
-			|| false !== strpos( $path, '/wp-json/wc/' );
+		// WooCommerce context earns FIELD-level relief in the
+		// POST scan (see scan_params), never whole-body
+		// exemption: a known wc-ajax action name, a cart/checkout
+		// path or a checkout field name must not let an attacker
+		// hide a payload in another field.
+		$woo_context = self::is_woocommerce_context( $path, $request );
 
 		$enabled = $this->enabled_categories();
 
@@ -295,9 +294,14 @@ class Waf {
 			return null;
 		}
 
-		// URI (path + query string), with the core search
-		// parameter removed for SQLi purposes (see scan_params).
-		$hit = self::match_rules( self::normalize( self::uri_without_search_param( $uri ) ), $body_categories );
+		// URI (path + query string). The core search parameter
+		// is removed for SQLi purposes only on front-end GET
+		// searches (see scan_params).
+		$search_exempt = 'GET' === $method
+			&& false === strpos( $path, '/wp-admin' )
+			&& null === self::rest_route( $path, $request );
+		$uri_to_scan   = $search_exempt ? self::uri_without_search_param( $uri ) : $uri;
+		$hit           = self::match_rules( self::normalize( $uri_to_scan ), $body_categories );
 		if ( null !== $hit ) {
 			$hit['source'] = 'uri';
 			return $hit;
@@ -305,18 +309,17 @@ class Waf {
 
 		// GET parameters.
 		if ( isset( $request['get'] ) && is_array( $request['get'] ) ) {
-			$hit = $this->scan_params( $request['get'], $body_categories );
+			$hit = $this->scan_params( $request['get'], $body_categories, false, $search_exempt, false );
 			if ( null !== $hit ) {
 				$hit['source'] = 'get';
 				return $hit;
 			}
 		}
 
-		// POST parameters, except WooCommerce checkout/cart bodies.
-		if ( 'POST' === $method && isset( $request['post'] ) && is_array( $request['post'] )
-			&& ! $body_exempt
-			&& ! self::is_woocommerce_checkout_post( $path, $request['post'] ) ) {
-			$hit = $this->scan_params( $request['post'], $body_categories, true );
+		// POST parameters are always inspected; WooCommerce
+		// context only relaxes specific checkout fields.
+		if ( 'POST' === $method && isset( $request['post'] ) && is_array( $request['post'] ) ) {
+			$hit = $this->scan_params( $request['post'], $body_categories, true, false, $woo_context );
 			if ( null !== $hit ) {
 				$hit['source'] = 'post';
 				return $hit;
@@ -489,27 +492,43 @@ class Waf {
 	 * MAX_VALUE_LENGTH. Password, nonce, token and secret
 	 * fields are skipped entirely — never scanned or logged.
 	 *
-	 * @param array<string,mixed> $params     Parameters to scan.
-	 * @param string[]            $categories Enabled categories.
-	 * @param bool                $scan_keys  Also scan parameter names (POST).
+	 * @param array<string,mixed> $params        Parameters to scan.
+	 * @param string[]            $categories    Enabled categories.
+	 * @param bool                $scan_keys     Also scan parameter names (POST).
+	 * @param bool                $search_exempt Front-end GET search: s exempt from SQLi.
+	 * @param bool                $woo_context   WooCommerce context: checkout fields RCE/LFI only.
 	 * @return array<string,string>|null
 	 */
-	private function scan_params( array $params, array $categories, $scan_keys = false ) {
+	private function scan_params( array $params, array $categories, $scan_keys = false, $search_exempt = false, $woo_context = false ) {
 		$leaves = array();
 		$this->collect_leaves( $params, $leaves );
 
 		foreach ( $leaves as $leaf ) {
-			$text = $scan_keys ? $leaf['key'] . ' ' . $leaf['value'] : $leaf['value'];
-			// Core search parameter: SQLi rules exempt so that
-			// searching for SQL phrases ("union select tutorial")
-			// is not blocked. Trade-off: a payload placed only in
-			// s is not SQLi-inspected; WordPress search itself
-			// parameterises the query, and all other categories
-			// (XSS/RCE/LFI) still apply to the value.
-			$leaf_categories = ( isset( $leaf['top_key'] ) && 's' === $leaf['top_key'] )
-				? array_values( array_diff( $categories, array( 'sqli' ) ) )
-				: $categories;
-			$hit             = self::match_rules( self::normalize( $text ), $leaf_categories );
+			$text            = $scan_keys ? $leaf['key'] . ' ' . $leaf['value'] : $leaf['value'];
+			$leaf_categories = $categories;
+
+			// Core search parameter, front-end GET only: SQLi
+			// rules exempt so searching for SQL phrases ("union
+			// select tutorial") is not blocked. A POST field
+			// named s gets no exemption. Trade-off: a payload
+			// placed only in GET s is not SQLi-inspected;
+			// WordPress search parameterises the query, and all
+			// other categories still apply.
+			if ( $search_exempt && isset( $leaf['top_key'] ) && 's' === $leaf['top_key'] ) {
+				$leaf_categories = array_values( array_diff( $leaf_categories, array( 'sqli' ) ) );
+			}
+
+			// WooCommerce checkout fields (addresses, order
+			// notes) legitimately contain apostrophes and
+			// symbols that trip SQLi/XSS signatures, so in a
+			// WooCommerce context they are checked with the
+			// RCE/LFI categories only. Every other field keeps
+			// all categories, wherever the request is sent.
+			if ( $woo_context && isset( $leaf['top_key'] )
+				&& self::is_woocommerce_relaxed_field( $leaf['top_key'] ) ) {
+				$leaf_categories = array_values( array_intersect( $leaf_categories, array( 'rce', 'lfi' ) ) );
+			}
+			$hit = self::match_rules( self::normalize( $text ), $leaf_categories );
 
 			if ( null !== $hit ) {
 				return $hit;
@@ -703,33 +722,79 @@ class Waf {
 	}
 
 	/**
-	 * Whether the request targets the REST API.
+	 * REST route for this request, or null when it is not REST.
+	 *
+	 * Anchored parsing only: the path must be exactly
+	 * <home-path>/wp-json/<route> (home path honoured for
+	 * subdirectory installs), or the plain-permalink
+	 * ?rest_route=/<route> form. A path merely containing
+	 * /wp-json/ somewhere (e.g. /anything/wp-json/wc/) is not
+	 * a REST request and earns no exemption.
+	 *
+	 * @param string              $path    Lowercased request path.
+	 * @param array<string,mixed> $request Request data.
+	 * @return string|null Route (leading slash) or null.
+	 */
+	private static function rest_route( $path, array $request ) {
+		if ( isset( $request['get']['rest_route'] ) && is_string( $request['get']['rest_route'] )
+			&& '' !== $request['get']['rest_route'] && '/' === $request['get']['rest_route'][0] ) {
+			return strtolower( $request['get']['rest_route'] );
+		}
+
+		$home_path = '';
+		if ( function_exists( 'home_url' ) ) {
+			$parsed    = wp_parse_url( home_url( '/' ), PHP_URL_PATH );
+			$home_path = is_string( $parsed ) ? rtrim( strtolower( $parsed ), '/' ) : '';
+		}
+
+		$prefix = $home_path . '/wp-json';
+
+		if ( $path === $prefix ) {
+			return '/';
+		}
+
+		if ( 0 === strpos( $path, $prefix . '/' ) ) {
+			return substr( $path, strlen( $prefix ) );
+		}
+
+		return null;
+	}
+
+	/**
+	 * Whether this request is in a WooCommerce context that
+	 * earns field-level relief (never whole-body exemption):
+	 * a known wc-ajax action, an anchored WooCommerce REST
+	 * route, or a cart/checkout path segment. Checkout field
+	 * names alone are deliberately NOT proof of context.
 	 *
 	 * @param string              $path    Lowercased request path.
 	 * @param array<string,mixed> $request Request data.
 	 * @return bool
 	 */
-	private static function is_rest_path( $path, array $request ) {
-		return false !== strpos( $path, '/wp-json/' )
-			|| isset( $request['get']['rest_route'] );
-	}
+	private static function is_woocommerce_context( $path, array $request ) {
+		if ( self::is_genuine_wc_ajax( $path, $request ) ) {
+			return true;
+		}
 
-	/**
-	 * Whether this POST is a WooCommerce checkout/cart submission
-	 * whose body must never be inspected.
-	 *
-	 * @param string              $path Lowercased request path.
-	 * @param array<string,mixed> $post POST parameters.
-	 * @return bool
-	 */
-	private static function is_woocommerce_checkout_post( $path, array $post ) {
-		if ( isset( $post['woocommerce_checkout_place_order'] )
-			|| isset( $post['woocommerce_cart_nonce'] )
-			|| isset( $post['add-to-cart'] ) ) {
+		$route = self::rest_route( $path, $request );
+		if ( null !== $route && ( '/wc' === $route || 0 === strpos( $route, '/wc/' ) ) ) {
 			return true;
 		}
 
 		return 1 === preg_match( '#(?:^|/)(?:checkout|cart)(?:/|$)#', $path );
+	}
+
+	/**
+	 * Checkout fields relaxed to RCE/LFI-only checks in a
+	 * WooCommerce context. Nonce/token/password fields are
+	 * already skipped entirely as sensitive keys.
+	 *
+	 * @param string $key Top-level parameter name.
+	 * @return bool
+	 */
+	private static function is_woocommerce_relaxed_field( $key ) {
+		return 1 === preg_match( '/^(?:billing|shipping)_/', $key )
+			|| in_array( $key, array( 'order_comments', 'woocommerce_checkout_place_order', 'add-to-cart' ), true );
 	}
 
 	/**

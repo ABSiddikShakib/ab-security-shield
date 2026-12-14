@@ -159,7 +159,7 @@ check(
 	null !== $waf->evaluate( waf_request( array( 'uri' => '/wp-json/wp/v2/posts?search=1%20UNION%20SELECT%201' ) ) )
 );
 check(
-	'WooCommerce wc-ajax exempt',
+	'WooCommerce wc-ajax checkout fields relaxed',
 	null === $waf->evaluate( waf_request( array(
 		'uri'    => '/?wc-ajax=checkout',
 		'method' => 'POST',
@@ -167,15 +167,15 @@ check(
 	) ) )
 );
 check(
-	'WooCommerce Store API exempt',
-	null === $waf->evaluate( waf_request( array(
+	'WooCommerce Store API non-checkout fields still inspected',
+	null !== $waf->evaluate( waf_request( array(
 		'uri'    => '/wp-json/wc/store/v1/cart/add-item',
 		'method' => 'POST',
 		'post'   => array( 'note' => '1 UNION SELECT' ),
 	) ) )
 );
 check(
-	'WooCommerce checkout POST body exempt',
+	'WooCommerce checkout address fields pass',
 	null === $waf->evaluate( waf_request( array(
 		'uri'    => '/checkout/',
 		'method' => 'POST',
@@ -331,6 +331,112 @@ check(
 	null !== $waf->evaluate( waf_request( array(
 		'uri' => '/?q=union+select+tutorial',
 		'get' => array( 'q' => 'union select tutorial' ),
+	) ) )
+);
+
+// --- 2.0.2 regressions: field-level WooCommerce relief only ----------------
+check(
+	'add-to-cart field does not exempt other POST fields',
+	null !== $waf->evaluate( waf_request( array(
+		'uri'    => '/product/test/',
+		'method' => 'POST',
+		'post'   => array( 'add-to-cart' => '123', 'q' => '1 UNION SELECT password' ),
+	) ) )
+);
+check(
+	'checkout nonce field does not exempt RCE in other field',
+	null !== $waf->evaluate( waf_request( array(
+		'uri'    => '/anything/',
+		'method' => 'POST',
+		'post'   => array( 'woocommerce_checkout_place_order' => '1', 'x' => 'eval($_POST[y])' ),
+	) ) )
+);
+check(
+	'known wc-ajax action does not exempt other POST fields',
+	null !== $waf->evaluate( waf_request( array(
+		'uri'    => '/?wc-ajax=checkout',
+		'method' => 'POST',
+		'get'    => array( 'wc-ajax' => 'checkout' ),
+		'post'   => array( 'billing_first_name' => "O'Brien", 'evil' => '../../etc/passwd' ),
+	) ) )
+);
+check(
+	'cart path does not exempt other POST fields',
+	null !== $waf->evaluate( waf_request( array(
+		'uri'    => '/cart/',
+		'method' => 'POST',
+		'post'   => array( 'woocommerce_cart_nonce' => 'abc', 'evil' => '<script>x</script>' ),
+	) ) )
+);
+check(
+	'genuine checkout with apostrophes and symbols passes',
+	null === $waf->evaluate( waf_request( array(
+		'uri'    => '/checkout/',
+		'method' => 'POST',
+		'post'   => array(
+			'woocommerce_checkout_place_order' => '1',
+			'billing_first_name'               => "O'Brien",
+			'billing_address_1'                => "12 St. Mary's Road; Apt #4 (rear)",
+			'shipping_company'                 => 'Smith & Sons; Ltd',
+			'order_comments'                   => "Please knock; don't ring -- baby sleeping (gift)",
+		),
+	) ) )
+);
+check(
+	'RCE inside relaxed checkout field still caught',
+	null !== $waf->evaluate( waf_request( array(
+		'uri'    => '/checkout/',
+		'method' => 'POST',
+		'post'   => array( 'billing_first_name' => 'eval($_POST[x])' ),
+	) ) )
+);
+check(
+	'substring wp-json/wc path earns no relief',
+	null !== $waf->evaluate( waf_request( array(
+		'uri'    => '/anything/wp-json/wc/store/v1/items',
+		'method' => 'POST',
+		'post'   => array( 'billing_first_name' => "x' UNION SELECT password -- " ),
+	) ) )
+);
+check(
+	'anchored Store API route gets field relief',
+	null === $waf->evaluate( waf_request( array(
+		'uri'    => '/wp-json/wc/store/v1/checkout',
+		'method' => 'POST',
+		'post'   => array( 'billing_first_name' => "O'Brien", 'order_comments' => "don't ring; knock" ),
+	) ) )
+);
+check(
+	'rest_route WooCommerce route gets field relief',
+	null === $waf->evaluate( waf_request( array(
+		'uri'    => '/?rest_route=/wc/store/v1/checkout',
+		'method' => 'POST',
+		'get'    => array( 'rest_route' => '/wc/store/v1/checkout' ),
+		'post'   => array( 'billing_first_name' => "O'Brien" ),
+	) ) )
+);
+check(
+	'rest_route attack in other field caught',
+	null !== $waf->evaluate( waf_request( array(
+		'uri'    => '/?rest_route=/wc/store/v1/checkout',
+		'method' => 'POST',
+		'get'    => array( 'rest_route' => '/wc/store/v1/checkout' ),
+		'post'   => array( 'evil' => '1 UNION SELECT password' ),
+	) ) )
+);
+check(
+	'POST field named s gets no search exemption',
+	null !== $waf->evaluate( waf_request( array(
+		'uri'    => '/',
+		'method' => 'POST',
+		'post'   => array( 's' => 'union select tutorial' ),
+	) ) )
+);
+check(
+	'admin GET search gets no search exemption',
+	null !== $waf->evaluate( waf_request( array(
+		'uri' => '/wp-admin/edit.php?s=union+select+tutorial',
+		'get' => array( 's' => 'union select tutorial' ),
 	) ) )
 );
 

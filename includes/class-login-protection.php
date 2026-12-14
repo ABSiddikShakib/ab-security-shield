@@ -509,19 +509,23 @@ class LoginProtection {
 	private function atomic_increment( $ip, $canonical, $max, $now_str, $stale_str, $lock_str ) {
 		global $wpdb;
 
-		// The new-count expression is repeated rather than
-		// referencing the attempts column, because MySQL and
-		// SQLite differ on whether later assignments see updated
-		// column values. CASE/UPDATE syntax is portable.
+		// Assignment order matters: MySQL evaluates UPDATE
+		// assignments left to right using already-updated
+		// values, SQLite uses pre-update values throughout.
+		// locked_until is therefore assigned FIRST, computed
+		// from the pre-update attempts (+1 for this failure);
+		// attempts is assigned after. With attempts first,
+		// MySQL would read the new count and add 1 again,
+		// locking one attempt early. CASE/UPDATE is portable.
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom plugin table; prepared statement.
 		$updated = $wpdb->query(
 			$wpdb->prepare(
-				'UPDATE %i SET attempts = CASE WHEN last_attempt_at < %s THEN 1 ELSE attempts + 1 END, locked_until = CASE WHEN (CASE WHEN last_attempt_at < %s THEN 1 ELSE attempts + 1 END) >= %d THEN %s ELSE NULL END, last_attempt_at = %s WHERE ip_address = %s AND username = %s AND (locked_until IS NULL OR locked_until <= %s)',
+				'UPDATE %i SET locked_until = CASE WHEN (CASE WHEN last_attempt_at < %s THEN 1 ELSE attempts + 1 END) >= %d THEN %s ELSE NULL END, attempts = CASE WHEN last_attempt_at < %s THEN 1 ELSE attempts + 1 END, last_attempt_at = %s WHERE ip_address = %s AND username = %s AND (locked_until IS NULL OR locked_until <= %s)',
 				self::table_name(),
-				$stale_str,
 				$stale_str,
 				$max,
 				$lock_str,
+				$stale_str,
 				$now_str,
 				$ip,
 				$canonical,

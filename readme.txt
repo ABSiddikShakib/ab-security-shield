@@ -4,7 +4,7 @@ Tags: security, firewall, waf, login protection, hardening
 Requires at least: 6.5
 Tested up to: 7.2
 Requires PHP: 8.1
-Stable tag: 2.0.1
+Stable tag: 2.0.2
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -14,7 +14,7 @@ Lightweight security: WAF (monitor/block), login protection, hardening, file int
 
 AB Security Shield is a lightweight security plugin for small business and WooCommerce sites:
 
-* Web application firewall (WAF): inspects requests for SQL injection, XSS, code/command execution, file-inclusion/path-traversal and known scanner user agents. It starts in monitor mode — matches are counted and logged, nothing is blocked — and block mode is opt-in after you review monitor results. Administrators, allowlisted IPs, logged-in admin-ajax/admin-post (including Elementor editor saves), authenticated REST, and genuine WooCommerce AJAX/Store API/checkout POST bodies are not inspected (their URLs and query strings still are, so appending &wc-ajax=x to an attack URL does not bypass the WAF); password, nonce and token fields are never scanned or logged.
+* Web application firewall (WAF): inspects requests for SQL injection, XSS, code/command execution, file-inclusion/path-traversal and known scanner user agents. It starts in monitor mode — matches are counted and logged, nothing is blocked — and block mode is opt-in after you review monitor results. Administrators, allowlisted IPs, logged-in admin-ajax/admin-post (including Elementor editor saves), authenticated REST are not inspected; WooCommerce contexts (known wc-ajax actions, Store API routes, cart/checkout pages) get field-level relief only — address and order-note fields are checked with code-execution/file-inclusion rules only, every other field with all categories, so a checkout field name or wc-ajax action never exempts a whole request body; password, nonce and token fields are never scanned or logged.
 * Login protection with lockouts and an IP allowlist.
 * Login IP & country blocking: reject login attempts from blocklisted IPs/CIDR ranges or blocked countries (browsing and WooCommerce checkout are never blocked).
 * Safe, reversible hardening toggles.
@@ -25,7 +25,7 @@ AB Security Shield is a lightweight security plugin for small business and WooCo
 * Optional authenticator-app two-factor authentication (TOTP) with recovery codes.
 * Database check & manual cleanup: read-only health checks (table prefix, autoloaded options, expired transients, revisions, spam, orphaned meta, database size) plus conservative one-click-at-a-time cleanup of well-defined junk. Never automatic.
 
-Version 2.0.1 hardens the WAF exemption, login counting and flood handling (see changelog). Version 2.0.0 added the web application firewall (monitor mode by default). Version 1.0.0 was the first stable release. It has been tested on a local WordPress 7.2 install (activation, login lockout, IP/country blocking, hardening headers/enumeration blocks, activity log, file-integrity scan including modified-file detection, two-factor login, database cleanup, and every admin screen), locally with WooCommerce and Elementor active, and checked with the official Plugin Check tool. Honest limitations: the WAF is an in-plugin firewall — it inspects requests after WordPress and PHP have loaded, so it is not a server-level firewall and cannot stop attacks that never reach WordPress; it does not remove malware; login IP detection uses the direct connection IP, so behind some proxies/CDNs lockouts can be blunt (see the FAQ); the optional vulnerability check needs your own WPScan token and its free plan is quota-limited and non-commercial. As with any security plugin, test on staging first and keep a current backup.
+Version 2.0.2 closes remaining WAF POST-body exemption bypasses and fixes lockout counting order and Cloudflare country blocking (see changelog). Version 2.0.0 added the web application firewall (monitor mode by default). Version 1.0.0 was the first stable release. It has been tested on a local WordPress 7.2 install (activation, login lockout, IP/country blocking, hardening headers/enumeration blocks, activity log, file-integrity scan including modified-file detection, two-factor login, database cleanup, and every admin screen), locally with WooCommerce 11.3.2 and Elementor 4.4.3 active, and checked with the official Plugin Check tool. Honest limitations: the WAF is an in-plugin firewall — it inspects requests after WordPress and PHP have loaded, so it is not a server-level firewall and cannot stop attacks that never reach WordPress; it does not remove malware; login IP detection uses the direct connection IP, so behind some proxies/CDNs lockouts can be blunt (see the FAQ); the optional vulnerability check needs your own WPScan token and its free plan is quota-limited and non-commercial. As with any security plugin, test on staging first and keep a current backup.
 
 Single-site installs only. Multisite is not supported.
 
@@ -97,7 +97,7 @@ No, and any plugin claiming otherwise should be treated with suspicion. This WAF
 
 = Will the WAF break WooCommerce or Elementor? =
 
-It is designed not to. Never inspected: administrators, allowlisted IPs, logged-in admin-ajax/admin-post requests (which covers Elementor editor saves), authenticated REST requests, and WooCommerce checkout/cart POST bodies. Genuine WooCommerce wc-ajax actions and Store API requests skip POST-body inspection only — their URI, query string and user agent are still inspected, and unknown wc-ajax actions get no exemption. The core search parameter is exempt from SQL-injection rules only, so searching for SQL phrases is not blocked. Password, nonce and token fields are never scanned or logged, so strong passwords containing symbols are unaffected. Still, run monitor mode first on a live store and check the log before enabling block mode.
+It is designed not to. Never inspected: administrators, allowlisted IPs, logged-in admin-ajax/admin-post requests (which covers Elementor editor saves) and authenticated REST requests. WooCommerce requests are inspected too, with field-level relief: in a WooCommerce context (known wc-ajax action, Store API route, cart/checkout page) address and order-note fields are checked with code-execution/file-inclusion rules only so apostrophes in names and addresses do not trip SQL-injection signatures, while every other field keeps all categories. A checkout field name alone never exempts a request. The core search parameter is exempt from SQL-injection rules only on front-end GET searches, so searching for SQL phrases is not blocked. Password, nonce and token fields are never scanned or logged, so strong passwords containing symbols are unaffected. Still, run monitor mode first on a live store and check the log before enabling block mode.
 
 = Someone legitimate is being blocked by the WAF. How do I fix it? =
 
@@ -120,6 +120,9 @@ The vulnerability check contacts the WPScan API (https://wpscan.com/api/v3/) whe
 Country blocking contacts the ipapi.co API (https://ipapi.co/) only when country blocking is enabled, the submitted password has verified, and no Cloudflare CF-IPCountry header is present. Only the visitor's IP address is sent, in the request URL over HTTPS, to https://ipapi.co/{ip}/country/ ; the plain-text two-letter country code returned is cached on this site for 24 hours. Private/reserved IP addresses are never sent. If the lookup fails, the login is allowed. ipapi.co privacy policy: https://ipapi.co/privacy/ Terms of service: https://ipapi.co/terms/
 
 == Upgrade Notice ==
+
+= 2.0.2 =
+Security fixes: closes WAF POST-body exemption bypasses (checkout field names / wc-ajax actions / cart-checkout paths no longer exempt whole bodies), fixes lockout counting order on MySQL, and applies Cloudflare country blocking before password verification. Update recommended. No settings changes.
 
 = 2.0.1 =
 Hardening fixes: closes a WAF wc-ajax bypass, atomic lockout counting, flood-resistant logging, HPOS-safe database cleanup, full transient removal on uninstall. No settings changes; safe to upgrade in place.
@@ -158,6 +161,13 @@ Adds optional TOTP two-factor authentication (off by default). Test enrolment an
 QA build. Tested on local WordPress 7.2 and with Plugin Check.
 
 == Changelog ==
+
+= 2.0.2 =
+* WAF: WooCommerce POST-body exemptions are now field-level. Previously a checkout field name (add-to-cart, woocommerce_cart_nonce, woocommerce_checkout_place_order), a known wc-ajax action on any URL, a /cart/ or /checkout/ path segment, or any path containing /wp-json/wc/ skipped inspection of the whole POST body, so a payload in another field was never checked. Now, in a WooCommerce context, only address (billing_/shipping_) and order-note fields are relaxed to code-execution/file-inclusion rules; every other field is checked with all categories everywhere. REST detection is anchored to the real route (home path + /wp-json/..., or ?rest_route=), so /anything/wp-json/wc/ earns no relief.
+* WAF: the search-parameter SQL-injection exemption now applies only to front-end GET searches, not POST fields named s or wp-admin searches.
+* Login protection: the atomic lockout UPDATE now assigns locked_until before attempts. MySQL evaluates assignments left to right with updated values, so the previous order could lock an account one attempt early on MySQL (SQLite was unaffected).
+* Country blocking: the local Cloudflare CF-IPCountry header is applied on every login attempt again, including wrong-password attempts; only the external ipapi.co lookup remains gated on a verified password, so quota/latency protection is unchanged.
+* Readme: names the locally tested WooCommerce 11.3.2 / Elementor 4.4.3 versions; CSP remains report-only by design (documented in the hardening FAQ) — it is not an enforcing policy.
 
 = 2.0.1 =
 * WAF: the WooCommerce wc-ajax exemption previously exempted any request containing a wc-ajax parameter from all inspection, so appending &wc-ajax=x to an attack URL bypassed the WAF. Now only known WooCommerce wc-ajax actions skip POST-body inspection; URI, query string and user agent are always inspected and unknown actions get no exemption. Store API requests likewise skip body inspection only. The core search parameter (s) is now exempt from SQL-injection rules only, so searching for SQL phrases is not blocked in block mode (all other categories still apply).

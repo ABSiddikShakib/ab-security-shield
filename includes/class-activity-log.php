@@ -119,6 +119,38 @@ class ActivityLog {
 	}
 
 	/**
+	 * Whether an event type is known, without translating labels.
+	 *
+	 * Safe to call before init (the WAF logs at plugins_loaded
+	 * priority 1; translating there triggers WordPress's
+	 * _load_textdomain_just_in_time notice).
+	 *
+	 * @param string $event_type Event type key.
+	 * @return bool
+	 */
+	public static function is_known_event_type( $event_type ) {
+		static $keys = null;
+
+		if ( null === $keys ) {
+			$keys = array(
+				'admin_login', 'failed_login', 'lockout_created', 'lockout_unlocked',
+				'ip_blocked', 'user_created', 'user_deleted', 'user_role_changed',
+				'plugin_installed', 'plugin_activated', 'plugin_deactivated',
+				'plugin_deleted', 'plugin_updated', 'theme_installed',
+				'theme_activated', 'theme_deleted', 'theme_updated', 'core_updated',
+				'settings_changed', 'settings_reset', 'file_integrity_completed',
+				'file_integrity_issues', 'file_integrity_error', 'vulnerability_found',
+				'vulnerability_check_completed', 'vulnerability_check_error',
+				'alert_failed', 'two_factor_enabled', 'two_factor_disabled',
+				'database_cleanup', 'weekly_report_sent', 'weekly_report_failed',
+				'waf_monitored', 'waf_blocked',
+			);
+		}
+
+		return in_array( $event_type, $keys, true );
+	}
+
+	/**
 	 * Register event hooks and the daily prune schedule.
 	 *
 	 * @return void
@@ -166,7 +198,7 @@ class ActivityLog {
 	 * @return bool Whether the event was stored.
 	 */
 	public function log( $event_type, $description, array $context = array() ) {
-		if ( ! isset( self::event_types()[ $event_type ] ) ) {
+		if ( ! self::is_known_event_type( $event_type ) ) {
 			return false;
 		}
 

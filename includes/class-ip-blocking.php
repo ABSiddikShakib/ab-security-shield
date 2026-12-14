@@ -30,7 +30,9 @@
  *    header is present, AND the submitted password has already
  *    verified — unauthenticated attempts never trigger a lookup,
  *    so attackers cannot use the login form to burn the ipapi.co
- *    quota or add lookup latency. Results are cached per IP for
+ *    quota or add lookup latency. The Cloudflare header itself
+ *    is local and free, so it is applied on every attempt,
+ *    verified password or not. Results are cached per IP for
  *    24 hours; lookup failures are negative-cached for 15
  *    minutes. Private/reserved IPs are never sent.
  *
@@ -111,11 +113,12 @@ class IpBlocking {
 			return $user;
 		}
 
-		// Country detection (and any external lookup) runs only
-		// after core has verified the password: at priority 25 a
-		// user object means the credentials were correct, while
+		// External country lookup runs only after core has
+		// verified the password: at priority 25 a user object
+		// means the credentials were correct, while
 		// WP_Error/null means they were not. IP blocklist rules
-		// are local and always apply.
+		// and the local CF-IPCountry header are free and always
+		// apply, so blocked countries cannot keep guessing.
 		$password_verified = is_object( $user ) && ! ( $user instanceof WP_Error );
 		$reason            = $this->block_reason( $ip, $password_verified );
 
@@ -136,8 +139,10 @@ class IpBlocking {
 	 * Why this IP is blocked, or null when it is not.
 	 *
 	 * @param string $ip                   Valid visitor IP address.
-	 * @param bool   $allow_country_lookup Whether country detection may run
-	 *                                     (only after password verification).
+	 * @param bool   $allow_country_lookup Whether the external ipapi.co
+	 *                                     lookup may run (only after
+	 *                                     password verification). The
+	 *                                     CF-IPCountry header always applies.
 	 * @return string|null 'ip', 'country:XX', or null when allowed.
 	 */
 	public function block_reason( $ip, $allow_country_lookup = true ) {
@@ -145,11 +150,11 @@ class IpBlocking {
 			return 'ip';
 		}
 
-		if ( $allow_country_lookup && (bool) Settings::get( 'country_block_enabled', false ) ) {
+		if ( (bool) Settings::get( 'country_block_enabled', false ) ) {
 			$blocked = Settings::get( 'blocked_countries', array() );
 
 			if ( is_array( $blocked ) && ! empty( $blocked ) ) {
-				$country = $this->country_for_ip( $ip );
+				$country = $this->country_for_ip( $ip, $allow_country_lookup );
 
 				if ( null !== $country && in_array( $country, $blocked, true ) ) {
 					return 'country:' . $country;
@@ -238,10 +243,13 @@ class IpBlocking {
 	 *
 	 * Unknown always fails open at the caller.
 	 *
-	 * @param string $ip Valid visitor IP address.
+	 * @param string $ip           Valid visitor IP address.
+	 * @param bool   $allow_lookup Whether the external ipapi.co lookup
+	 *                             may run. The CF-IPCountry header and
+	 *                             the override filter always apply.
 	 * @return string|null Uppercase ISO 3166-1 alpha-2 code, or null.
 	 */
-	public function country_for_ip( $ip ) {
+	public function country_for_ip( $ip, $allow_lookup = true ) {
 		/**
 		 * Filter the detected country for an IP address.
 		 *
@@ -262,6 +270,10 @@ class IpBlocking {
 
 		if ( null !== $header ) {
 			return $header;
+		}
+
+		if ( ! $allow_lookup ) {
+			return null;
 		}
 
 		return $this->lookup_country( $ip );

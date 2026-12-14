@@ -232,9 +232,20 @@ check(
 );
 $atomic_queries = implode( "\n", $GLOBALS['wpdb']->queries );
 check(
-	'counting uses single atomic UPDATE statement',
-	false !== strpos( $atomic_queries, 'UPDATE `wp_abss_login_attempts` SET attempts = CASE' )
+	'counting uses single atomic UPDATE, locked_until assigned before attempts (MySQL order)',
+	false !== strpos( $atomic_queries, 'UPDATE `wp_abss_login_attempts` SET locked_until = CASE' )
 );
+
+// --- 2.0.2 regression: max=5 locks on the 5th failure, not 4th -------------
+Settings::update( array( 'login_max_attempts' => 5 ) );
+$_SERVER['REMOTE_ADDR'] = '203.0.113.201';
+$five = new LoginProtection();
+for ( $i = 0; $i < 4; $i++ ) {
+	$five->record_failure( 'five-user', new WP_Error( 'incorrect_password', 'nope' ) );
+}
+check( 'max=5: not locked after 4th failure', ! $five->is_locked( '203.0.113.201', 'five-user' ) );
+$five->record_failure( 'five-user', new WP_Error( 'incorrect_password', 'nope' ) );
+check( 'max=5: locked on 5th failure', $five->is_locked( '203.0.113.201', 'five-user' ) );
 
 echo $failures ? "\n{$failures} failure(s)\n" : "\nAll login protection tests passed.\n";
 exit( $failures ? 1 : 0 );

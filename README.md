@@ -2,11 +2,11 @@
 
 Lightweight WordPress security plugin for small business and WooCommerce sites, by [AB Siddik Shakib](https://absiddikshakib.com/).
 
-> **Status: 2.0.1.** Tested on a local WordPress 7.2 install (including WooCommerce and Elementor) and with the official Plugin Check tool. As with any security plugin, test on staging first and keep a current backup.
+> **Status: 2.0.2.** Tested on a local WordPress 7.2 install (including WooCommerce 11.3.2 and Elementor 4.4.3) and with the official Plugin Check tool. As with any security plugin, test on staging first and keep a current backup.
 
 ## Features
 
-- **Web application firewall (WAF)** — inspects requests early (plugins_loaded) for SQL injection, XSS, code/command execution, file-inclusion/traversal and known scanner user agents. Starts in **monitor mode** (count + log only, blocks nothing); block mode is opt-in after reviewing monitor results. Administrators, allowlisted IPs, logged-in admin-ajax/admin-post (Elementor saves), authenticated REST and WooCommerce AJAX/Store API/checkout are never inspected; password/nonce/token fields are never scanned or logged. Honest limit: an in-plugin WAF runs after WordPress loads — it is not a server-level firewall.
+- **Web application firewall (WAF)** — inspects requests early (plugins_loaded) for SQL injection, XSS, code/command execution, file-inclusion/traversal and known scanner user agents. Starts in **monitor mode** (count + log only, blocks nothing); block mode is opt-in after reviewing monitor results. Administrators, allowlisted IPs, logged-in admin-ajax/admin-post (Elementor saves), authenticated REST are never inspected; WooCommerce contexts get field-level relief only (address/order-note fields checked with RCE/LFI rules only, all other fields fully inspected); password/nonce/token fields are never scanned or logged. Honest limit: an in-plugin WAF runs after WordPress loads — it is not a server-level firewall.
 - **Login protection** — failed-login lockouts keyed by IP + username, IP allowlist, generic credential errors, emergency bypass constant.
 - **Login IP & country blocking** — login attempts from blocklisted IPv4/IPv6 addresses/CIDR ranges or (opt-in) blocked countries are rejected with a generic message; browsing/WooCommerce unaffected, allowlisted IPs exempt, unknown country fails open, country from Cloudflare header or ipapi.co lookup cached 24h.
 - **Hardening** — hide WordPress version, block author/REST user enumeration, strong administrator passwords, security headers, optional XML-RPC / file-editor / application-password disabling, report-only CSP.

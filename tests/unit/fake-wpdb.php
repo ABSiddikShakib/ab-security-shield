@@ -259,12 +259,17 @@ class ABSS_Fake_WPDB {
 		}
 
 		// Atomic login-attempt increment (single UPDATE with CASE).
-		if ( preg_match( "/UPDATE `([a-z0-9_]+)` SET attempts = CASE WHEN last_attempt_at < '([^']*)' THEN 1 ELSE attempts \+ 1 END, locked_until = CASE WHEN \(CASE WHEN last_attempt_at < '[^']*' THEN 1 ELSE attempts \+ 1 END\) >= (\d+) THEN '([^']*)' ELSE NULL END, last_attempt_at = '([^']*)' WHERE ip_address = '([^']*)' AND username = '([^']*)' AND \(locked_until IS NULL OR locked_until <= '([^']*)'\)/", $query, $m ) ) {
+		// Simulates MySQL left-to-right assignment semantics:
+		// locked_until is assigned FIRST from pre-update attempts,
+		// then attempts. If production code reverts the order,
+		// this pattern stops matching and counting breaks loudly.
+		if ( preg_match( "/UPDATE `([a-z0-9_]+)` SET locked_until = CASE WHEN \(CASE WHEN last_attempt_at < '([^']*)' THEN 1 ELSE attempts \+ 1 END\) >= (\d+) THEN '([^']*)' ELSE NULL END, attempts = CASE WHEN last_attempt_at < '[^']*' THEN 1 ELSE attempts \+ 1 END, last_attempt_at = '([^']*)' WHERE ip_address = '([^']*)' AND username = '([^']*)' AND \(locked_until IS NULL OR locked_until <= '([^']*)'\)/", $query, $m ) ) {
 			foreach ( $this->rows( $m[1] ) as $row ) {
 				if ( $row->ip_address === $m[6] && $row->username === $m[7]
 					&& ( empty( $row->locked_until ) || $row->locked_until <= $m[8] ) ) {
-					$row->attempts        = $row->last_attempt_at < $m[2] ? 1 : (int) $row->attempts + 1;
-					$row->locked_until    = $row->attempts >= (int) $m[3] ? $m[4] : null;
+					$new_attempts         = $row->last_attempt_at < $m[2] ? 1 : (int) $row->attempts + 1;
+					$row->locked_until    = $new_attempts >= (int) $m[3] ? $m[4] : null;
+					$row->attempts        = $new_attempts;
 					$row->last_attempt_at = $m[5];
 					return 1;
 				}

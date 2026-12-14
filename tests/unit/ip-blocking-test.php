@@ -221,6 +221,29 @@ check(
 		&& 1 === count( $GLOBALS['abss_test_remote_calls'] )
 );
 $GLOBALS['abss_test_remote'] = null;
+
+// --- 2.0.2 regression: CF header applies before password verification -----
+Settings::update(
+	array(
+		'country_block_enabled' => true,
+		'blocked_countries'     => array( 'RU' ),
+	)
+);
+$_SERVER['REMOTE_ADDR']           = '198.51.100.100';
+$_SERVER['HTTP_CF_IPCOUNTRY']     = 'RU';
+$GLOBALS['abss_test_remote_calls'] = array();
+$result = $blocking->check_authentication( $wrong, 'admin', 'wrong' );
+check(
+	'blocked CF country + wrong password blocked, no external lookup',
+	$result instanceof WP_Error && IpBlocking::ERROR_CODE === $result->get_error_code()
+		&& 0 === count( $GLOBALS['abss_test_remote_calls'] )
+);
+$_SERVER['HTTP_CF_IPCOUNTRY'] = 'BD';
+check(
+	'allowed CF country + wrong password passes through',
+	$blocking->check_authentication( $wrong, 'admin', 'wrong' ) === $wrong
+);
+unset( $_SERVER['HTTP_CF_IPCOUNTRY'] );
 Settings::update( array( 'country_block_enabled' => false ) );
 
 echo $failures ? "\n{$failures} failure(s)\n" : "\nAll IP blocking tests passed.\n";
