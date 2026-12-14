@@ -492,7 +492,7 @@ class SettingsPage {
 			),
 			'scans'       => array(
 				'title' => __( 'Scans', 'ab-security-shield' ),
-				'intro' => __( 'File integrity, the malware scan and the vulnerability check are active. The malware scan is report-only: plugin files are compared with official WordPress.org checksums (slug and version only are sent; themes cannot be checksum-verified) and PHP files are signature-scanned locally. Nothing is deleted automatically. The vulnerability check uses your own WPScan API token: the free plan allows 25 requests per day for non-commercial use, so checks rotate through components. Business/client sites need a paid WPScan plan — check their terms.', 'ab-security-shield' ),
+				'intro' => __( 'File integrity, the malware scan and the vulnerability check are active. The malware scan is report-only: plugin files are compared with official WordPress.org checksums (slug and version only are sent; themes cannot be checksum-verified) and PHP files are signature-scanned locally. Nothing is deleted automatically. The vulnerability check uses your own WPScan API token: the free plan allows 25 requests per day for non-commercial use, so checks rotate through components. Business/client sites need a paid WPScan plan — check their terms. Auto-update of vulnerable plugins (below) is off by default and only ever installs WordPress.org packages that fix the known vulnerability.', 'ab-security-shield' ),
 			),
 			'alerts'      => array(
 				'title' => __( 'Email alerts', 'ab-security-shield' ),
@@ -507,6 +507,20 @@ class SettingsPage {
 				'intro' => __( 'Active. Passwords, tokens, cookies and API keys are never logged. Entries older than the retention period are deleted daily.', 'ab-security-shield' ),
 			),
 		);
+	}
+
+	/**
+	 * Maintenance-hour select options: any time, or an
+	 * hour of day in site time.
+	 *
+	 * @return array<string,string>
+	 */
+	private function maintenance_hour_options() {
+		$options = array( '-1' => __( 'Any time', 'ab-security-shield' ) );
+		for ( $hour = 0; $hour < 24; $hour++ ) {
+			$options[ (string) $hour ] = sprintf( '%02d:00', $hour );
+		}
+		return $options;
 	}
 
 	/**
@@ -1469,6 +1483,65 @@ class SettingsPage {
 				'type'        => 'api_key',
 				'label'       => __( 'Vulnerability API key', 'ab-security-shield' ),
 				'description' => __( 'Your own WPScan API token from wpscan.com. It is stored in the WordPress database, sent only to wpscan.com over HTTPS, never shown back, never logged, and cleared when you reset settings.', 'ab-security-shield' ),
+			),
+			array(
+				'key'            => 'vuln_auto_update_enabled',
+				'section'        => 'scans',
+				'type'           => 'checkbox',
+				'label'          => __( 'Auto-update vulnerable plugins', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Automatically update plugins with known vulnerabilities', 'ab-security-shield' ),
+				'description'    => __( 'Off by default, and needs the vulnerability check above. When on, a daily check (and one after each vulnerability scan) updates vulnerable plugins through the WordPress upgrader — only WordPress.org packages that fix every known vulnerability, minor/patch jumps unless allowed below, at most 3 per run, never AB Security Shield itself, and only with direct filesystem access (FTP credentials are never requested). Premium/custom packages, major jumps and excluded plugins are notify-only. Pending items and results are listed under Security Shield > Vulnerabilities.', 'ab-security-shield' ),
+				'warning'        => __( 'This installs plugin updates without asking first. WordPress has no automatic rollback: if an update breaks the site you must restore from backup. Only enable with current backups and, ideally, after testing updates on staging.', 'ab-security-shield' ),
+			),
+			array(
+				'key'         => 'vuln_auto_update_delay_hours',
+				'section'     => 'scans',
+				'type'        => 'number',
+				'label'       => __( 'Auto-update delay (hours)', 'ab-security-shield' ),
+				'description' => __( 'Wait this long after a vulnerability is first seen on this site before auto-updating (0–168, default 0 = as soon as a fixing update is offered). A delay protects against a bad first release but leaves the vulnerability exposed longer.', 'ab-security-shield' ),
+				'min'         => 0,
+				'max'         => 168,
+			),
+			array(
+				'key'         => 'vuln_auto_update_exclude',
+				'section'     => 'scans',
+				'type'        => 'textarea',
+				'label'       => __( 'Auto-update exclude list (slugs)', 'ab-security-shield' ),
+				'description' => __( 'Plugin/theme slugs that must never be auto-updated, one per line (for example woocommerce). Excluded components are still reported as vulnerable.', 'ab-security-shield' ),
+				'rows'        => 4,
+			),
+			array(
+				'key'            => 'vuln_auto_update_allow_major',
+				'section'        => 'scans',
+				'type'           => 'checkbox',
+				'label'          => __( 'Allow major version jumps', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Auto-update across major versions too (for example 1.9 to 2.0)', 'ab-security-shield' ),
+				'description'    => __( 'Off by default: major jumps are notify-only because they are the most likely to break compatibility. For 0.x plugins the second version number counts as major.', 'ab-security-shield' ),
+				'warning'        => __( 'Major updates can change behaviour, settings and database structure. Only allow this with current backups.', 'ab-security-shield' ),
+			),
+			array(
+				'key'            => 'vuln_auto_update_include_themes',
+				'section'        => 'scans',
+				'type'           => 'checkbox',
+				'label'          => __( 'Include themes', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Also auto-update vulnerable themes', 'ab-security-shield' ),
+				'description'    => __( 'Off by default. Theme updates can change your site appearance; child-theme customisations in the parent theme would be overwritten by WordPress itself.', 'ab-security-shield' ),
+			),
+			array(
+				'key'            => 'vuln_auto_update_notify',
+				'section'        => 'scans',
+				'type'           => 'checkbox',
+				'label'          => __( 'Auto-update notifications', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Email me before and after auto-updates run', 'ab-security-shield' ),
+				'description'    => __( 'Sent to the alert email address (Email alerts section). Every decision is also recorded in the activity log either way.', 'ab-security-shield' ),
+			),
+			array(
+				'key'         => 'vuln_auto_update_maintenance_hour',
+				'section'     => 'scans',
+				'type'        => 'select',
+				'label'       => __( 'Auto-update maintenance hour', 'ab-security-shield' ),
+				'description' => __( 'Only auto-update during this hour (site time). The daily run is scheduled for this hour. WordPress cron runs on site visits, so on low-traffic sites the run can be late and then waits for the next day window.', 'ab-security-shield' ),
+				'options'     => $this->maintenance_hour_options(),
 			),
 
 			// Alerts.

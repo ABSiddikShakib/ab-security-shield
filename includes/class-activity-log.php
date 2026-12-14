@@ -194,6 +194,12 @@ class ActivityLog {
 			'central_site_removed'          => __( 'Central hub site removed', 'ab-security-shield' ),
 			'central_site_alert'            => __( 'Central hub site alert', 'ab-security-shield' ),
 			'central_hub_action'            => __( 'Central hub action', 'ab-security-shield' ),
+			'plugin_auto_updated'           => __( 'Vulnerable plugin auto-updated', 'ab-security-shield' ),
+			'plugin_auto_update_failed'     => __( 'Vulnerable plugin auto-update failed', 'ab-security-shield' ),
+			'plugin_auto_update_skipped'    => __( 'Vulnerable plugin auto-update skipped', 'ab-security-shield' ),
+			'theme_auto_updated'            => __( 'Vulnerable theme auto-updated', 'ab-security-shield' ),
+			'theme_auto_update_failed'      => __( 'Vulnerable theme auto-update failed', 'ab-security-shield' ),
+			'theme_auto_update_skipped'     => __( 'Vulnerable theme auto-update skipped', 'ab-security-shield' ),
 		);
 	}
 
@@ -296,6 +302,12 @@ class ActivityLog {
 				'central_site_removed',
 				'central_site_alert',
 				'central_hub_action',
+				'plugin_auto_updated',
+				'plugin_auto_update_failed',
+				'plugin_auto_update_skipped',
+				'theme_auto_updated',
+				'theme_auto_update_failed',
+				'theme_auto_update_skipped',
 			);
 		}
 

@@ -160,6 +160,35 @@ class Settings {
 			'vulnerability_check_enabled'         => false,
 			'vulnerability_api_key'               => '',
 
+			// Vulnerable-component auto-update (2.3.3).
+			// OFF by default: enabling it lets the plugin
+			// install WordPress.org updates for components
+			// the vulnerability check reports as vulnerable.
+			// Only packages from downloads.wordpress.org
+			// that fix every known vulnerability, minor/
+			// patch jumps (unless allowed below), at most
+			// three per run, never AB Security Shield
+			// itself, and only with direct filesystem
+			// access. WordPress has no automatic rollback
+			// for these updates — keep backups. The enable
+			// toggle is non-transferable: a central hub
+			// cannot switch it on for a client site.
+			'vuln_auto_update_enabled'            => false,
+			// Hours a vulnerability must be known to this
+			// site before auto-updating (0 = as soon as a
+			// fixing update is offered). A delay trades
+			// exposure time for protection against a bad
+			// first release.
+			'vuln_auto_update_delay_hours'        => 0,
+			'vuln_auto_update_exclude'            => array(),
+			'vuln_auto_update_allow_major'        => false,
+			'vuln_auto_update_include_themes'     => false,
+			'vuln_auto_update_notify'             => true,
+			// Maintenance hour in site time (0-23), or -1
+			// for any time. The daily run is scheduled for
+			// this hour when set.
+			'vuln_auto_update_maintenance_hour'   => -1,
+
 			// Activity log (Phase 4).
 			'activity_log_enabled'                => true,
 			'activity_log_retention_days'         => 30,
@@ -557,6 +586,10 @@ class Settings {
 			'bot_protect_woo_account',
 			'central_allow_private_sites',
 			'central_alerts_enabled',
+			'vuln_auto_update_enabled',
+			'vuln_auto_update_allow_major',
+			'vuln_auto_update_include_themes',
+			'vuln_auto_update_notify',
 		);
 
 		foreach ( $booleans as $key ) {
@@ -565,20 +598,25 @@ class Settings {
 				: $defaults[ $key ];
 		}
 
-		$output['login_max_attempts']          = self::clamp_int( $input, 'login_max_attempts', 3, 20, $defaults );
-		$output['login_ip_max_failures']       = self::clamp_int( $input, 'login_ip_max_failures', 0, 200, $defaults );
-		$output['login_lockout_minutes']       = self::clamp_int( $input, 'login_lockout_minutes', 1, 1440, $defaults );
-		$output['activity_log_retention_days'] = self::clamp_int( $input, 'activity_log_retention_days', 7, 365, $defaults );
-		$output['alerts_throttle_minutes']     = self::clamp_int( $input, 'alerts_throttle_minutes', 5, 1440, $defaults );
-		$output['login_captcha_after']         = self::clamp_int( $input, 'login_captcha_after', 0, 20, $defaults );
-		$output['hsts_max_age']                = self::clamp_int( $input, 'hsts_max_age', 0, 63072000, $defaults );
-		$output['activity_log_max_rows']       = self::clamp_int( $input, 'activity_log_max_rows', 100, 100000, $defaults );
-		$output['waf_max_body_kb']             = self::clamp_int( $input, 'waf_max_body_kb', 8, 1024, $defaults );
-		$output['waf_rate_limit_per_minute']   = self::clamp_int( $input, 'waf_rate_limit_per_minute', 0, 10000, $defaults );
-		$output['malware_max_file_mb']         = self::clamp_int( $input, 'malware_max_file_mb', 1, 10, $defaults );
-		$output['waf_custom_rules']            = Waf::sanitize_custom_rules( isset( $input['waf_custom_rules'] ) ? $input['waf_custom_rules'] : array() );
-		$output['waf_exclusions']              = Waf::sanitize_exclusions( isset( $input['waf_exclusions'] ) ? $input['waf_exclusions'] : array() );
-		$output['integrity_custom_paths']      = self::sanitize_custom_paths( isset( $input['integrity_custom_paths'] ) ? $input['integrity_custom_paths'] : array() );
+		$output['login_max_attempts']                = self::clamp_int( $input, 'login_max_attempts', 3, 20, $defaults );
+		$output['login_ip_max_failures']             = self::clamp_int( $input, 'login_ip_max_failures', 0, 200, $defaults );
+		$output['login_lockout_minutes']             = self::clamp_int( $input, 'login_lockout_minutes', 1, 1440, $defaults );
+		$output['activity_log_retention_days']       = self::clamp_int( $input, 'activity_log_retention_days', 7, 365, $defaults );
+		$output['alerts_throttle_minutes']           = self::clamp_int( $input, 'alerts_throttle_minutes', 5, 1440, $defaults );
+		$output['login_captcha_after']               = self::clamp_int( $input, 'login_captcha_after', 0, 20, $defaults );
+		$output['hsts_max_age']                      = self::clamp_int( $input, 'hsts_max_age', 0, 63072000, $defaults );
+		$output['activity_log_max_rows']             = self::clamp_int( $input, 'activity_log_max_rows', 100, 100000, $defaults );
+		$output['waf_max_body_kb']                   = self::clamp_int( $input, 'waf_max_body_kb', 8, 1024, $defaults );
+		$output['waf_rate_limit_per_minute']         = self::clamp_int( $input, 'waf_rate_limit_per_minute', 0, 10000, $defaults );
+		$output['malware_max_file_mb']               = self::clamp_int( $input, 'malware_max_file_mb', 1, 10, $defaults );
+		$output['vuln_auto_update_delay_hours']      = self::clamp_int( $input, 'vuln_auto_update_delay_hours', 0, 168, $defaults );
+		$output['vuln_auto_update_maintenance_hour'] = self::clamp_int( $input, 'vuln_auto_update_maintenance_hour', -1, 23, $defaults );
+		$output['vuln_auto_update_exclude']          = self::sanitize_slug_list(
+			isset( $input['vuln_auto_update_exclude'] ) ? $input['vuln_auto_update_exclude'] : array()
+		);
+		$output['waf_custom_rules']                  = Waf::sanitize_custom_rules( isset( $input['waf_custom_rules'] ) ? $input['waf_custom_rules'] : array() );
+		$output['waf_exclusions']                    = Waf::sanitize_exclusions( isset( $input['waf_exclusions'] ) ? $input['waf_exclusions'] : array() );
+		$output['integrity_custom_paths']            = self::sanitize_custom_paths( isset( $input['integrity_custom_paths'] ) ? $input['integrity_custom_paths'] : array() );
 
 		$output['bot_timing_min_seconds'] = self::clamp_int( $input, 'bot_timing_min_seconds', 0, 30, $defaults );
 		$output['bot_risk_threshold']     = self::clamp_int( $input, 'bot_risk_threshold', 1, 10, $defaults );
@@ -853,6 +891,38 @@ class Settings {
 		$prefix = (int) $parts[1];
 
 		return $prefix >= 0 && $prefix <= ( $is_v6 ? 128 : 32 );
+	}
+
+	/**
+	 * Sanitise a list of plugin/theme slugs (auto-update
+	 * exclude list). Lowercase slug characters only,
+	 * deduplicated, capped at 100.
+	 *
+	 * @param mixed $value Raw value: array, or newline/comma string.
+	 * @return string[] Valid, unique slugs.
+	 */
+	private static function sanitize_slug_list( $value ) {
+		if ( is_string( $value ) ) {
+			$value = preg_split( '/[\s,]+/', $value );
+		}
+		if ( ! is_array( $value ) ) {
+			return array();
+		}
+		$slugs = array();
+		foreach ( $value as $candidate ) {
+			if ( count( $slugs ) >= 100 ) {
+				break;
+			}
+			if ( ! is_string( $candidate ) ) {
+				continue;
+			}
+			$candidate = strtolower( trim( $candidate ) );
+			if ( 1 === preg_match( '/^[a-z0-9][a-z0-9_-]{0,99}$/', $candidate )
+				&& ! in_array( $candidate, $slugs, true ) ) {
+				$slugs[] = $candidate;
+			}
+		}
+		return $slugs;
 	}
 
 	/**

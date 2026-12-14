@@ -41,6 +41,7 @@ class Deactivator {
 		'abss_threat_ip_feed_update',
 		'abss_integrity_watchdog',
 		'abss_central_refresh',
+		'abss_vulnerable_auto_update',
 	);
 
 	/**

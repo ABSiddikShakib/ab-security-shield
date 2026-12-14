@@ -64,6 +64,7 @@ class Plugin {
 		( new FileIntegrity() )->register();
 		( new MalwareScan() )->register();
 		( new VulnerabilityCheck() )->register();
+		( new VulnerableAutoUpdate() )->register();
 		( new EmailAlerts() )->register();
 		( new WeeklyReport() )->register();
 		( new TwoFactor() )->register();
@@ -91,6 +92,8 @@ class Plugin {
 			add_action( 'admin_post_abss_baseline_delete', array( new Admin\FileIntegrityPage(), 'handle_baseline_delete' ) );
 			add_action( 'admin_post_abss_baseline_compare', array( new Admin\FileIntegrityPage(), 'handle_baseline_compare' ) );
 			add_action( 'admin_post_abss_run_vuln_check', array( new Admin\VulnerabilityPage(), 'handle_run_check' ) );
+			add_action( 'admin_post_abss_vuln_auto_update_check', array( new Admin\VulnerabilityPage(), 'handle_auto_update_check' ) );
+			add_action( 'admin_post_abss_vuln_auto_update_now', array( new Admin\VulnerabilityPage(), 'handle_auto_update_now' ) );
 			add_action( 'admin_post_abss_send_test_alert', array( new EmailAlerts(), 'handle_test_email' ) );
 			add_action( 'admin_post_abss_send_weekly_report', array( new WeeklyReport(), 'handle_send_now' ) );
 			add_action( 'admin_post_abss_database_cleanup', array( new Admin\DatabasePage(), 'handle_cleanup' ) );

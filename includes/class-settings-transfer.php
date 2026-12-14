@@ -69,11 +69,14 @@ class SettingsTransfer {
 	 * or pushed by a central-management hub. Not secrets,
 	 * but site-local trust decisions: a hub must never be
 	 * able to change a client site's central role, allow
-	 * private-site pairing on it, or silence its alerts.
+	 * private-site pairing on it, silence its alerts, or
+	 * switch on automatic updates of vulnerable
+	 * components (installing code on a client site must
+	 * be that site owner's own decision).
 	 *
 	 * @var string[]
 	 */
-	const NON_TRANSFERABLE_KEYS = array( 'central_role', 'central_allow_private_sites', 'central_alerts_enabled' );
+	const NON_TRANSFERABLE_KEYS = array( 'central_role', 'central_allow_private_sites', 'central_alerts_enabled', 'vuln_auto_update_enabled' );
 
 	/**
 	 * Signature algorithm identifier stored in exports.

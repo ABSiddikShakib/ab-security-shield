@@ -950,6 +950,7 @@ class DatabaseCheck {
 			MalwareScan::CRON_HOOK,
 			MalwareScan::CONTINUE_HOOK,
 			CentralManagement::CRON_HOOK,
+			VulnerableAutoUpdate::CRON_HOOK,
 		);
 	}
 

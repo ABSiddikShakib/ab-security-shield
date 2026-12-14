@@ -30,7 +30,7 @@ function check( $label, $condition ) {
 // Bootstrap the plugin exactly as WordPress would include it.
 require dirname( __DIR__, 2 ) . '/ab-security-shield.php';
 
-check( 'version constant defined', defined( 'ABSS_VERSION' ) && '2.3.2' === ABSS_VERSION );
+check( 'version constant defined', defined( 'ABSS_VERSION' ) && '2.3.3' === ABSS_VERSION );
 check( 'activation hook registered', isset( $GLOBALS['abss_test_hooks']['activation'] ) );
 check( 'deactivation hook registered', isset( $GLOBALS['abss_test_hooks']['deactivation'] ) );
 check( 'plugins_loaded hook registered', isset( $GLOBALS['abss_test_hooks']['plugins_loaded'] ) );
@@ -59,7 +59,7 @@ check( 'admin_init hook registered in admin', isset( $GLOBALS['abss_test_hooks']
 // Activation stores defaults + version.
 call_user_func( $GLOBALS['abss_test_hooks']['activation'] );
 check( 'activation stores settings', is_array( get_option( 'abss_settings' ) ) );
-check( 'activation stores version', '2.3.2' === get_option( 'abss_version' ) );
+check( 'activation stores version', '2.3.3' === get_option( 'abss_version' ) );
 check( 'activation creates login table via dbDelta', false !== strpos( implode( ' ', $GLOBALS['abss_test_dbdelta'] ), 'wp_abss_login_attempts' ) );
 check( 'rate-limit table created via dbDelta', false !== strpos( implode( ' ', $GLOBALS['abss_test_dbdelta'] ), 'wp_abss_rate_limits' ) );
 check( 'totp replay table created via dbDelta', false !== strpos( implode( ' ', $GLOBALS['abss_test_dbdelta'] ), 'wp_abss_totp_replay' ) );
@@ -69,7 +69,7 @@ check( 'activity log table created via dbDelta', false !== strpos( implode( ' ',
 
 // Deactivation clears cron but keeps settings and transients.
 call_user_func( $GLOBALS['abss_test_hooks']['deactivation'] );
-check( 'deactivation clears cron hooks', 16 === count( $GLOBALS['abss_test_cleared'] ) );
+check( 'deactivation clears cron hooks', 17 === count( $GLOBALS['abss_test_cleared'] ) );
 check( 'deactivation keeps transients (uninstall removes them)', 0 === count( $GLOBALS['abss_test_transients'] ) );
 check( 'deactivation keeps settings', is_array( get_option( 'abss_settings' ) ) );
 

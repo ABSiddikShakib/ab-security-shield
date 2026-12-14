@@ -601,7 +601,47 @@ class WeeklyReport {
 			);
 		}
 
+		$lines   = array_merge( $lines, $this->auto_update_lines( $actions ) );
 		$lines[] = '';
+
+		return $lines;
+	}
+
+	/**
+	 * Vulnerable-component auto-update lines (counts only,
+	 * from stored history; triggers no updates).
+	 *
+	 * @param string[] $actions Action items, appended by reference.
+	 * @return string[]
+	 */
+	private function auto_update_lines( array &$actions ) {
+		$auto   = new VulnerableAutoUpdate( $this->clock );
+		$counts = $auto->summary_counts();
+
+		if ( ! $auto->is_enabled() && 0 === $counts['updated_7d'] && 0 === $counts['failed_7d'] ) {
+			return array(
+				__( 'Auto-update of vulnerable plugins is switched off; vulnerable components need manual updates.', 'ab-security-shield' ),
+			);
+		}
+
+		$lines = array(
+			sprintf(
+				/* translators: 1: on/off, 2: updated count, 3: failed count, 4: pending count. */
+				__( 'Auto-update of vulnerable components: %1$s. Last 7 days: %2$d updated, %3$d failed. Currently pending with an update offered: %4$d.', 'ab-security-shield' ),
+				$auto->is_enabled() ? __( 'on', 'ab-security-shield' ) : __( 'off', 'ab-security-shield' ),
+				$counts['updated_7d'],
+				$counts['failed_7d'],
+				$counts['pending']
+			),
+		);
+
+		if ( $counts['failed_7d'] > 0 ) {
+			$actions[] = sprintf(
+				/* translators: %s: admin page URL. */
+				__( 'An automatic update of a vulnerable component failed; update it manually: %s', 'ab-security-shield' ),
+				$this->admin_page_url( 'ab-security-shield-vulnerabilities' )
+			);
+		}
 
 		return $lines;
 	}

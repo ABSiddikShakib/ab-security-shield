@@ -882,6 +882,7 @@ class CentralManagement {
 		$malware   = ( new MalwareScan( $this->clock ) )->get_state();
 		$integrity = ( new FileIntegrity( $this->clock ) )->get_state();
 		$vuln      = ( new VulnerabilityCheck( $this->clock ) )->get_state();
+		$auto      = new VulnerableAutoUpdate( $this->clock );
 		$watchdog  = get_option( IntegrityWatchdog::STATE_OPTION, array() );
 		$watchdog  = is_array( $watchdog ) ? $watchdog : array();
 
@@ -912,6 +913,10 @@ class CentralManagement {
 				'status'   => isset( $vuln['status'] ) ? (string) $vuln['status'] : 'never',
 				'last_run' => isset( $vuln['last_run'] ) ? (int) $vuln['last_run'] : 0,
 				'counts'   => self::int_counts( isset( $vuln['counts'] ) ? $vuln['counts'] : array() ),
+			),
+			'auto_update'       => array(
+				'enabled' => $auto->is_enabled(),
+				'counts'  => self::int_counts( $auto->summary_counts() ),
 			),
 			'lockouts_24h'      => $this->lockouts_since( $this->now() - DAY_IN_SECONDS ),
 			'lockouts_current'  => $this->current_lockouts(),
@@ -973,6 +978,8 @@ class CentralManagement {
 			'malware_found',
 			'file_integrity_issues',
 			'vulnerability_found',
+			'plugin_auto_update_failed',
+			'theme_auto_update_failed',
 			'suspicious_activity',
 			'suspicious_login',
 			'credential_stuffing',
@@ -1995,6 +2002,7 @@ class CentralManagement {
 			);
 		};
 		$watchdog = isset( $data['watchdog'] ) && is_array( $data['watchdog'] ) ? $data['watchdog'] : array();
+		$auto     = isset( $data['auto_update'] ) && is_array( $data['auto_update'] ) ? $data['auto_update'] : array();
 
 		return array(
 			'site_url'          => $text( isset( $data['site_url'] ) ? $data['site_url'] : '', 255 ),
@@ -2008,6 +2016,10 @@ class CentralManagement {
 			'malware_scan'      => $scan( isset( $data['malware_scan'] ) ? $data['malware_scan'] : array() ),
 			'file_integrity'    => $scan( isset( $data['file_integrity'] ) ? $data['file_integrity'] : array() ),
 			'vulnerabilities'   => $scan( isset( $data['vulnerabilities'] ) ? $data['vulnerabilities'] : array() ),
+			'auto_update'       => array(
+				'enabled' => ! empty( $auto['enabled'] ),
+				'counts'  => self::int_counts( isset( $auto['counts'] ) ? $auto['counts'] : array() ),
+			),
 			'lockouts_24h'      => isset( $data['lockouts_24h'] ) ? max( 0, (int) $data['lockouts_24h'] ) : 0,
 			'lockouts_current'  => isset( $data['lockouts_current'] ) ? max( 0, (int) $data['lockouts_current'] ) : 0,
 			'watchdog'          => array(
