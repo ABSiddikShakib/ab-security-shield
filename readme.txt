@@ -4,7 +4,7 @@ Tags: security, firewall, waf, login protection, hardening
 Requires at least: 6.5
 Tested up to: 7.2
 Requires PHP: 8.1
-Stable tag: 2.1.0
+Stable tag: 2.1.1
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -26,7 +26,7 @@ AB Security Shield is a lightweight security plugin for small business and WooCo
 * Optional authenticator-app two-factor authentication (TOTP) with recovery codes.
 * Database check & manual cleanup: read-only health checks (table prefix, autoloaded options, expired transients, revisions, spam, orphaned meta, database size) plus conservative one-click-at-a-time cleanup of well-defined junk. Never automatic.
 
-Version 2.1.0 adds the malware scan described above. Version 2.0.2 closed remaining WAF POST-body exemption bypasses and fixes lockout counting order and Cloudflare country blocking (see changelog). Version 2.0.0 added the web application firewall (monitor mode by default). Version 1.0.0 was the first stable release. It has been tested on a local WordPress 7.2 install (activation, login lockout, IP/country blocking, hardening headers/enumeration blocks, activity log, file-integrity scan including modified-file detection, two-factor login, database cleanup, and every admin screen), locally with WooCommerce 11.3.2 and Elementor 4.4.3 active, and checked with the official Plugin Check tool. Honest limitations: the WAF is an in-plugin firewall — it inspects requests after WordPress and PHP have loaded, so it is not a server-level firewall and cannot stop attacks that never reach WordPress; it does not remove malware (the malware scan reports findings only); login IP detection uses the direct connection IP, so behind some proxies/CDNs lockouts can be blunt (see the FAQ); the optional vulnerability check needs your own WPScan token and its free plan is quota-limited and non-commercial. As with any security plugin, test on staging first and keep a current backup.
+Version 2.1.1 fixes three trust-critical issues found in audit (see changelog). Version 2.1.0 added the malware scan described above. Version 2.0.2 closed remaining WAF POST-body exemption bypasses and fixes lockout counting order and Cloudflare country blocking (see changelog). Version 2.0.0 added the web application firewall (monitor mode by default). Version 1.0.0 was the first stable release. It has been tested on a local WordPress 7.2 install (activation, login lockout, IP/country blocking, hardening headers/enumeration blocks, activity log, file-integrity scan including modified-file detection, two-factor login, database cleanup, and every admin screen), locally with WooCommerce 11.3.2 and Elementor 4.4.3 active, and checked with the official Plugin Check tool. Honest limitations: the WAF is an in-plugin firewall — it inspects requests after WordPress and PHP have loaded, so it is not a server-level firewall and cannot stop attacks that never reach WordPress; it does not remove malware (the malware scan reports findings only); login IP detection uses the direct connection IP, so behind some proxies/CDNs lockouts can be blunt (see the FAQ); the optional vulnerability check needs your own WPScan token and its free plan is quota-limited and non-commercial. As with any security plugin, test on staging first and keep a current backup.
 
 Single-site installs only. Multisite is not supported.
 
@@ -128,6 +128,9 @@ Country blocking contacts the ipapi.co API (https://ipapi.co/) only when country
 
 == Upgrade Notice ==
 
+= 2.1.1 =
+Security/trust fixes — update promptly. Modified plugin files now count as high findings everywhere; WAF sensitive-field skip is exact names only; checksum network errors no longer cached as not-found. No settings changes.
+
 = 2.1.0 =
 Adds a report-only malware scan (weekly by default): plugin files checked against WordPress.org checksums, PHP files signature-scanned locally. Nothing is deleted automatically. Schedule/scope: Settings > Scans.
 
@@ -171,6 +174,11 @@ Adds optional TOTP two-factor authentication (off by default). Test enrolment an
 QA build. Tested on local WordPress 7.2 and with Plugin Check.
 
 == Changelog ==
+
+= 2.1.1 =
+* Malware scan counts: checksum-modified and checksum-unexpected plugin files are high-severity findings but were counted only in their own counters, so the scan page could show a green "No critical or high findings" banner, the dashboard "0 high" and the weekly report no action item while modified plugin files existed. All consumers now use effective counts that fold checksum findings into the high total (including state stored by 2.1.0).
+* WAF: the sensitive-field skip matched substrings, exempting the comment "author" field and any field name containing auth/pass/token (attacker-chosen names included) from inspection. It is now an exact field-name allowlist (core/WooCommerce password and nonce fields, two-factor code, CAPTCHA responses); real password fields are still never scanned or logged.
+* Malware scan checksums: network errors, timeouts and non-404 HTTP errors from the WordPress.org checksums service were cached for 12 hours as "not on WordPress.org", silently downgrading verification during an outage. Only a genuine 404 is cached as not-found now; fetch errors show as could-not-verify ("could not reach WordPress.org") and retry on the next scan.
 
 = 2.1.0 =
 * New malware scan (major feature), report-only, scheduled weekly by default (off/daily/weekly under Settings > Scans; run now from the new Security Shield > Malware Scan page). Plugin checksum verification against the official WordPress.org plugin-checksums service (verified endpoint: downloads.wordpress.org/plugin-checksums/{slug}/{version}.json, MD5+SHA256 per file; only slug and installed version sent, responses and not-found results cached 12 hours): modified, missing and unexpected executable files reported per plugin. WordPress.org publishes no theme checksums, so themes and premium/custom plugins are reported as could-not-verify — never as clean — and still get signature scanning.

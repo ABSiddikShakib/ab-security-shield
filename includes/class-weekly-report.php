@@ -478,7 +478,7 @@ class WeeklyReport {
 		$state = ( new MalwareScan( $this->clock ) )->get_state();
 
 		if ( 'complete' === $state['status'] ) {
-			$counts  = array_merge( MalwareScan::empty_counts(), (array) $state['counts'] );
+			$counts  = MalwareScan::effective_counts( (array) $state['counts'] );
 			$when    = ! empty( $state['finished_at'] )
 				? wp_date( get_option( 'date_format', 'Y-m-d' ) . ' ' . get_option( 'time_format', 'H:i' ), (int) $state['finished_at'] )
 				: __( 'unknown time', 'ab-security-shield' );

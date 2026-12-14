@@ -195,10 +195,10 @@ check(
 	) ) )
 );
 check(
-	'nonce and token fields never scanned',
+	'exact nonce fields never scanned',
 	null === $waf->evaluate( waf_request( array(
 		'method' => 'POST',
-		'post'   => array( '_wpnonce' => 'union select', 'api_token' => '<script>eval(1)</script>' ),
+		'post'   => array( '_wpnonce' => 'union select', 'woocommerce-login-nonce' => '<script>eval(1)</script>' ),
 	) ) )
 );
 
@@ -439,6 +439,27 @@ check(
 		'get' => array( 's' => 'union select tutorial' ),
 	) ) )
 );
+
+// 2.1.1: sensitive-field skip is exact-name only.
+foreach ( array( 'author', 'auth_token_evil', 'passage', 'tokenize', 'secret_note', 'api_key_evil' ) as $field ) {
+	check(
+		"field {$field} is inspected",
+		null !== $waf->evaluate( waf_request( array(
+			'uri'    => '/wp-comments-post.php',
+			'method' => 'POST',
+			'post'   => array( $field => '<script>alert(1)</script>' ),
+		) ) )
+	);
+}
+check(
+	'real password field still never scanned',
+	null === $waf->evaluate( waf_request( array(
+		'uri'    => '/wp-login.php',
+		'method' => 'POST',
+		'post'   => array( 'log' => 'admin', 'pwd' => "P@ss' UNION SELECT <script>" ),
+	) ) )
+);
+
 
 echo $failures ? "\n{$failures} failure(s)\n" : "\nAll WAF tests passed.\n";
 exit( $failures ? 1 : 0 );

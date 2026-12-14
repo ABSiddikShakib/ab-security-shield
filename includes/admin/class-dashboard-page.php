@@ -450,7 +450,7 @@ class DashboardPage {
 		$state = ( new MalwareScan() )->get_state();
 
 		if ( 'complete' === $state['status'] ) {
-			$counts = array_merge( MalwareScan::empty_counts(), (array) $state['counts'] );
+			$counts = MalwareScan::effective_counts( (array) $state['counts'] );
 			return sprintf(
 				/* translators: 1: scan schedule, 2: critical count, 3: high count, 4: could-not-verify count. */
 				__( 'Scheduled: %1$s. Last scan: %2$d critical, %3$d high findings; %4$d components could not be checksum-verified. See Malware Scan page.', 'ab-security-shield' ),

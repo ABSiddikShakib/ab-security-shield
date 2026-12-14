@@ -582,10 +582,39 @@ class Waf {
 	 * @return bool
 	 */
 	private static function is_sensitive_key( $key ) {
-		return 1 === preg_match(
-			'/(pass|pwd|nonce|token|secret|api[_-]?key|captcha|cookie|auth)/i',
-			$key
+		// EXACT field names only. A substring match exempted
+		// fields like "author" and any *auth*/*pass*/*token*
+		// name an attacker chose — a confirmed bypass.
+		$sensitive = array(
+			'pwd',
+			'pass',
+			'password',
+			'user_pass',
+			'pass1',
+			'pass2',
+			'new_password',
+			'confirm_password',
+			'current_password',
+			'_wpnonce',
+			'account_password',
+			'password_current',
+			'password_1',
+			'password_2',
+			'woocommerce-login-nonce',
+			'woocommerce-register-nonce',
+			'woocommerce-process-checkout-nonce',
+			'woocommerce_cart_nonce',
+			'woocommerce-add-to-cart-nonce',
+			'save-account-details-nonce',
+			'save-address-nonce',
+			'_nonce',
+			'abss_2fa_code',
+			'g-recaptcha-response',
+			'h-captcha-response',
+			'cf-turnstile-response',
 		);
+
+		return in_array( (string) $key, $sensitive, true );
 	}
 
 	/**
