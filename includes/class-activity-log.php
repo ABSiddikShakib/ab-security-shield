@@ -10,6 +10,24 @@
  * wrapped so a log failure cannot fatal a login, update or
  * settings save.
  *
+ * Hash chain (schema 3): every new row stores prev_hash (the
+ * previous row's hash) and row_hash, an HMAC-SHA256 over
+ * prev_hash plus the row's fields, keyed from the site salts.
+ * Editing, deleting or reordering a chained row breaks
+ * verify_chain(). Rows written before schema 3 have no hash:
+ * they are an unverifiable prefix, reported honestly as such,
+ * never silently treated as verified. Pruning the oldest rows
+ * likewise turns the surviving head into a prefix whose link
+ * to its (deleted) predecessor cannot be checked, although
+ * its own HMAC still verifies. Concurrent inserts can fork
+ * the chain (two rows linking to the same predecessor);
+ * verify_chain() tolerates forks whose predecessor exists,
+ * while a link to a missing predecessor still fails. The
+ * chain detects tampering
+ * by someone without the salts; an attacker who can read
+ * wp-config salts and write the database can re-chain, so
+ * this is evidence integrity, not proof against full compromise.
+ *
  * @package ABSecurityShield
  */
 
@@ -27,9 +45,10 @@ class ActivityLog {
 	/**
 	 * Schema version introducing the activity log table.
 	 * Shares the abss_db_version option with login protection:
-	 * 1 = login attempts, 2 = activity log.
+	 * 1 = login attempts, 2 = activity log,
+	 * 3 = activity log hash-chain columns.
 	 */
-	const DB_VERSION = 2;
+	const DB_VERSION = 3;
 
 	/**
 	 * Daily prune cron hook.
@@ -123,6 +142,21 @@ class ActivityLog {
 			'baseline_changes'              => __( 'Integrity baseline changes found', 'ab-security-shield' ),
 			'suspicious_activity'           => __( 'Suspicious activity (correlated events)', 'ab-security-shield' ),
 			'settings_imported'             => __( 'Settings imported', 'ab-security-shield' ),
+			'suspicious_login'              => __( 'Suspicious administrator login', 'ab-security-shield' ),
+			'credential_stuffing'           => __( 'Credential stuffing suspected', 'ab-security-shield' ),
+			'sessions_revoked'              => __( 'Sessions revoked', 'ab-security-shield' ),
+			'waf_oversized'                 => __( 'WAF oversized body', 'ab-security-shield' ),
+			'waf_rate_limited'              => __( 'WAF rate limited', 'ab-security-shield' ),
+			'waf_learning'                  => __( 'WAF learning-mode match', 'ab-security-shield' ),
+			'waf_upload_blocked'            => __( 'WAF upload blocked', 'ab-security-shield' ),
+			'malware_scan_cancelled'        => __( 'Malware scan cancelled', 'ab-security-shield' ),
+			'malware_allowlist_changed'     => __( 'Malware allowlist changed', 'ab-security-shield' ),
+			'quarantine_file'               => __( 'File quarantined', 'ab-security-shield' ),
+			'quarantine_restored'           => __( 'Quarantined file restored', 'ab-security-shield' ),
+			'quarantine_deleted'            => __( 'Quarantined file deleted', 'ab-security-shield' ),
+			'quarantine_reconcile_issue'    => __( 'Quarantine inconsistency', 'ab-security-shield' ),
+			'baseline_tampered'             => __( 'Integrity baseline signature failed', 'ab-security-shield' ),
+			'baseline_unsigned'             => __( 'Integrity baseline unsigned (legacy)', 'ab-security-shield' ),
 		);
 	}
 
@@ -183,6 +217,21 @@ class ActivityLog {
 				'baseline_changes',
 				'suspicious_activity',
 				'settings_imported',
+				'suspicious_login',
+				'credential_stuffing',
+				'sessions_revoked',
+				'waf_oversized',
+				'waf_rate_limited',
+				'waf_learning',
+				'waf_upload_blocked',
+				'malware_scan_cancelled',
+				'malware_allowlist_changed',
+				'quarantine_file',
+				'quarantine_restored',
+				'quarantine_deleted',
+				'quarantine_reconcile_issue',
+				'baseline_tampered',
+				'baseline_unsigned',
 			);
 		}
 
@@ -263,18 +312,28 @@ class ActivityLog {
 				$ip = '';
 			}
 
+			$row = array(
+				'event_type'  => $event_type,
+				'user_id'     => $user_id,
+				'user_login'  => substr( sanitize_text_field( $user_login ), 0, 191 ),
+				'ip_address'  => $ip,
+				'description' => substr( self::redact_secrets( sanitize_text_field( (string) $description ) ), 0, 255 ),
+				'created_at'  => gmdate( 'Y-m-d H:i:s', $this->now() ),
+			);
+
+			// Hash chain: link to the previous row and HMAC
+			// this row's fields. The row ID is excluded (it is
+			// not known before insert); chain order is
+			// insertion (ID) order, matching verify_chain(),
+			// so clock jumps cannot break the chain.
+			$row['prev_hash'] = $this->last_row_hash();
+			$row['row_hash']  = self::row_hash( $row['prev_hash'], $row );
+
 			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- Custom plugin table; values bound by $wpdb->insert().
 			$inserted = $wpdb->insert(
 				self::table_name(),
-				array(
-					'event_type'  => $event_type,
-					'user_id'     => $user_id,
-					'user_login'  => substr( sanitize_text_field( $user_login ), 0, 191 ),
-					'ip_address'  => $ip,
-					'description' => substr( self::redact_secrets( sanitize_text_field( (string) $description ) ), 0, 255 ),
-					'created_at'  => gmdate( 'Y-m-d H:i:s', $this->now() ),
-				),
-				array( '%s', '%d', '%s', '%s', '%s', '%s' )
+				$row,
+				array( '%s', '%d', '%s', '%s', '%s', '%s', '%s', '%s' )
 			);
 
 			if ( false === $inserted ) {
@@ -792,7 +851,7 @@ class ActivityLog {
 			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom plugin table; prepared statement.
 			$rows = $wpdb->get_results(
 				$wpdb->prepare(
-					'SELECT id, event_type, user_id, user_login, ip_address, description, created_at FROM %i WHERE event_type = %s ORDER BY created_at DESC, id DESC LIMIT %d OFFSET %d',
+					'SELECT id, event_type, user_id, user_login, ip_address, description, created_at, prev_hash, row_hash FROM %i WHERE event_type = %s ORDER BY created_at DESC, id DESC LIMIT %d OFFSET %d',
 					self::table_name(),
 					$event_type,
 					$per_page,
@@ -803,7 +862,7 @@ class ActivityLog {
 			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom plugin table; prepared statement.
 			$rows = $wpdb->get_results(
 				$wpdb->prepare(
-					'SELECT id, event_type, user_id, user_login, ip_address, description, created_at FROM %i ORDER BY created_at DESC, id DESC LIMIT %d OFFSET %d',
+					'SELECT id, event_type, user_id, user_login, ip_address, description, created_at, prev_hash, row_hash FROM %i ORDER BY created_at DESC, id DESC LIMIT %d OFFSET %d',
 					self::table_name(),
 					$per_page,
 					$offset
@@ -973,6 +1032,8 @@ class ActivityLog {
 			ip_address varchar(45) NOT NULL DEFAULT '',
 			description varchar(255) NOT NULL DEFAULT '',
 			created_at datetime NOT NULL,
+			prev_hash varchar(64) NOT NULL DEFAULT '',
+			row_hash varchar(64) NOT NULL DEFAULT '',
 			PRIMARY KEY  (id),
 			KEY event_type (event_type),
 			KEY created_at (created_at),
@@ -1024,11 +1085,13 @@ class ActivityLog {
 			$wpdb->prepare( 'SELECT COUNT(*) FROM %i', self::table_name() )
 		);
 
-		if ( $total <= self::MAX_ROWS ) {
+		$max_rows = self::max_rows();
+
+		if ( $total <= $max_rows ) {
 			return;
 		}
 
-		$excess = min( 500, $total - self::MAX_ROWS );
+		$excess = min( 500, $total - $max_rows );
 
 		// Cap eviction removes oldest failed-login entries first,
 		// so a failure flood cannot push out admin logins,
@@ -1086,6 +1149,204 @@ class ActivityLog {
 				)
 			);
 		}
+	}
+
+	/**
+	 * Effective row cap: activity_log_max_rows setting when
+	 * present (read with a fallback default until the settings
+	 * screen exposes it), clamped to a sane range, else the
+	 * built-in MAX_ROWS.
+	 *
+	 * @return int
+	 */
+	public static function max_rows() {
+		$value = Settings::get( 'activity_log_max_rows', null );
+
+		if ( null === $value ) {
+			$stored = get_option( Settings::OPTION_NAME, array() );
+			$value  = is_array( $stored ) && isset( $stored['activity_log_max_rows'] )
+				? $stored['activity_log_max_rows']
+				: self::MAX_ROWS;
+		}
+
+		return max( 100, min( 100000, (int) $value ) );
+	}
+
+	/**
+	 * HMAC for one row over its predecessor hash and fields.
+	 *
+	 * @param string              $prev_hash Previous row hash ('' for the first chained row).
+	 * @param array<string,mixed> $row       Row fields.
+	 * @return string Hex HMAC-SHA256.
+	 */
+	public static function row_hash( $prev_hash, array $row ) {
+		$key = hash( 'sha256', wp_salt( 'auth' ) . '|' . wp_salt( 'secure_auth' ) . '|abss-activity-log', true );
+
+		return hash_hmac(
+			'sha256',
+			implode(
+				'|',
+				array(
+					(string) $prev_hash,
+					isset( $row['event_type'] ) ? (string) $row['event_type'] : '',
+					isset( $row['user_id'] ) ? (string) (int) $row['user_id'] : '0',
+					isset( $row['user_login'] ) ? (string) $row['user_login'] : '',
+					isset( $row['ip_address'] ) ? (string) $row['ip_address'] : '',
+					isset( $row['description'] ) ? (string) $row['description'] : '',
+					isset( $row['created_at'] ) ? (string) $row['created_at'] : '',
+				)
+			),
+			$key
+		);
+	}
+
+	/**
+	 * Hash of the newest stored row, or '' when the log is
+	 * empty or the newest row predates the chain.
+	 *
+	 * @return string
+	 */
+	private function last_row_hash() {
+		global $wpdb;
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom plugin table; prepared statement.
+		$rows = $wpdb->get_results(
+			$wpdb->prepare(
+				'SELECT id, row_hash FROM %i WHERE id IN (SELECT MAX(id) FROM %i)',
+				self::table_name(),
+				self::table_name()
+			)
+		);
+
+		$latest = null;
+		foreach ( (array) $rows as $row ) {
+			if ( isset( $row->id ) && ( null === $latest || (int) $row->id > (int) $latest->id ) ) {
+				$latest = $row;
+			}
+		}
+
+		return null !== $latest && isset( $latest->row_hash ) && is_string( $latest->row_hash )
+			? $latest->row_hash
+			: '';
+	}
+
+	/**
+	 * Verify the hash chain over the most recent $limit
+	 * stored rows, oldest first within that window. When
+	 * older rows exist beyond the window, the window head
+	 * counts as unverifiable prefix (its predecessor link
+	 * was not checked).
+	 *
+	 * Admin-tool entry point (capability/nonce checks belong
+	 * to the calling screen).
+	 *
+	 * @param int $limit Maximum rows to check.
+	 * @return array{ok:bool,checked:int,unverifiable_prefix:int,broken_at_id:int,forks:int,message:string}
+	 *         ok is true only when every chained row verifies;
+	 *         unverifiable_prefix counts pre-chain (or pruned-
+	 *         head) rows that cannot be checked and are NOT
+	 *         claimed as verified.
+	 */
+	public function verify_chain( $limit = 10000 ) {
+		global $wpdb;
+
+		$limit = max( 1, min( 100000, (int) $limit ) );
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom plugin table; prepared statement.
+		$rows = $wpdb->get_results(
+			$wpdb->prepare(
+				'SELECT id, event_type, user_id, user_login, ip_address, description, created_at, prev_hash, row_hash FROM %i ORDER BY id DESC LIMIT %d',
+				self::table_name(),
+				$limit
+			)
+		);
+
+		$result = array(
+			'ok'                  => true,
+			'checked'             => 0,
+			'unverifiable_prefix' => 0,
+			'broken_at_id'        => 0,
+			'forks'               => 0,
+			'message'             => '',
+		);
+
+		$previous_hash = null;
+		$seen_hashes   = array();
+		$rows          = (array) $rows;
+
+		// Chain order is insertion (ID) order.
+		usort(
+			$rows,
+			static function ( $a, $b ) {
+				$a_id = isset( $a->id ) ? (int) $a->id : 0;
+				$b_id = isset( $b->id ) ? (int) $b->id : 0;
+				return $a_id - $b_id;
+			}
+		);
+
+		foreach ( $rows as $row ) {
+			$row_hash  = isset( $row->row_hash ) ? (string) $row->row_hash : '';
+			$prev_hash = isset( $row->prev_hash ) ? (string) $row->prev_hash : '';
+
+			if ( '' === $row_hash ) {
+				if ( null !== $previous_hash ) {
+					// An unhashed row after chained rows is
+					// an insertion or a stripped hash.
+					$result['ok']           = false;
+					$result['broken_at_id'] = isset( $row->id ) ? (int) $row->id : 0;
+					$result['message']      = __( 'An unhashed row appears after chained rows; the log may have been tampered with.', 'ab-security-shield' );
+					return $result;
+				}
+				++$result['unverifiable_prefix'];
+				continue;
+			}
+
+			$fields = array(
+				'event_type'  => isset( $row->event_type ) ? (string) $row->event_type : '',
+				'user_id'     => isset( $row->user_id ) ? (int) $row->user_id : 0,
+				'user_login'  => isset( $row->user_login ) ? (string) $row->user_login : '',
+				'ip_address'  => isset( $row->ip_address ) ? (string) $row->ip_address : '',
+				'description' => isset( $row->description ) ? (string) $row->description : '',
+				'created_at'  => isset( $row->created_at ) ? (string) $row->created_at : '',
+			);
+
+			if ( ! hash_equals( self::row_hash( $prev_hash, $fields ), $row_hash ) ) {
+				$result['ok']           = false;
+				$result['broken_at_id'] = isset( $row->id ) ? (int) $row->id : 0;
+				$result['message']      = __( 'A log row does not match its hash; it may have been edited.', 'ab-security-shield' );
+				return $result;
+			}
+
+			if ( null !== $previous_hash && ! hash_equals( $previous_hash, $prev_hash ) ) {
+				if ( isset( $seen_hashes[ $prev_hash ] ) ) {
+					// Concurrent inserts forked the chain:
+					// the predecessor exists, just not
+					// immediately before this row.
+					++$result['forks'];
+				} else {
+					$result['ok']           = false;
+					$result['broken_at_id'] = isset( $row->id ) ? (int) $row->id : 0;
+					$result['message']      = __( 'A log row does not link to its predecessor; rows may have been deleted or reordered.', 'ab-security-shield' );
+					return $result;
+				}
+			}
+
+			if ( null === $previous_hash && '' !== $prev_hash && 0 === $result['unverifiable_prefix'] ) {
+				// Head links to a pruned predecessor: its own
+				// HMAC verified above, the link cannot.
+				$result['unverifiable_prefix'] = 1;
+			}
+
+			$previous_hash            = $row_hash;
+			$seen_hashes[ $row_hash ] = true;
+			++$result['checked'];
+		}
+
+		$result['message'] = $result['unverifiable_prefix'] > 0
+			? __( 'Chained rows verified. Older rows predate the hash chain (or were pruned) and cannot be verified.', 'ab-security-shield' )
+			: __( 'Activity log hash chain verified.', 'ab-security-shield' );
+
+		return $result;
 	}
 
 	/**

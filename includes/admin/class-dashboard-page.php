@@ -61,8 +61,8 @@ class DashboardPage {
 					<div class="abss-card">
 						<h2><?php echo esc_html( $item['label'] ); ?></h2>
 						<p class="abss-status">
-							<span class="abss-pill <?php echo $item['configured'] ? 'abss-pill-on' : 'abss-pill-off'; ?>">
-								<?php echo esc_html( $item['configured'] ? __( 'Configured on', 'ab-security-shield' ) : __( 'Configured off', 'ab-security-shield' ) ); ?>
+							<span class="abss-pill <?php echo ! empty( $item['warning'] ) ? 'abss-pill-off' : ( $item['configured'] ? 'abss-pill-on' : 'abss-pill-off' ); ?>">
+								<?php echo esc_html( ! empty( $item['status_label'] ) ? $item['status_label'] : ( $item['configured'] ? __( 'Configured on', 'ab-security-shield' ) : __( 'Configured off', 'ab-security-shield' ) ) ); ?>
 							</span>
 							<?php if ( ! empty( $item['active'] ) ) : ?>
 								<span class="abss-pill abss-pill-on">
@@ -241,14 +241,16 @@ class DashboardPage {
 				'detail'      => $this->file_integrity_detail( $settings ),
 			),
 			array(
-				'label'       => __( 'Malware scan', 'ab-security-shield' ),
-				'configured'  => 'off' !== $settings['malware_scan_schedule'],
-				'active'      => true,
-				'phase'       => 19,
-				'section'     => 'scans',
-				'url'         => add_query_arg( array( 'page' => MalwareScanPage::SLUG ), admin_url( 'admin.php' ) ),
-				'description' => __( 'Plugin files checked against official WordPress.org checksums, plus signature scanning of PHP files for webshell patterns. Report only — nothing is deleted automatically.', 'ab-security-shield' ),
-				'detail'      => $this->malware_detail( $settings ),
+				'label'        => __( 'Malware scan', 'ab-security-shield' ),
+				'configured'   => 'off' !== $settings['malware_scan_schedule'],
+				'warning'      => 'cancelled' === ( new MalwareScan() )->get_state()['status'],
+				'status_label' => 'cancelled' === ( new MalwareScan() )->get_state()['status'] ? __( 'Scan cancelled — partial', 'ab-security-shield' ) : '',
+				'active'       => true,
+				'phase'        => 19,
+				'section'      => 'scans',
+				'url'          => add_query_arg( array( 'page' => MalwareScanPage::SLUG ), admin_url( 'admin.php' ) ),
+				'description'  => __( 'Plugin files checked against official WordPress.org checksums, plus signature scanning of PHP files for webshell patterns. Report only — nothing is deleted automatically.', 'ab-security-shield' ),
+				'detail'       => $this->malware_detail( $settings ),
 			),
 			array(
 				'label'       => __( 'Vulnerability check', 'ab-security-shield' ),
@@ -342,7 +344,7 @@ class DashboardPage {
 		return sprintf(
 			/* translators: 1: mode (monitor/block), 2: monitored today, 3: blocked today. */
 			__( 'Mode: %1$s. Today: %2$d monitored, %3$d blocked. See the activity log for rule details.', 'ab-security-shield' ),
-			'block' === $settings['waf_mode'] ? __( 'block', 'ab-security-shield' ) : __( 'monitor (nothing blocked)', 'ab-security-shield' ),
+			'block' === $settings['waf_mode'] ? __( 'block', 'ab-security-shield' ) : ( 'learning' === $settings['waf_mode'] ? __( 'learning (nothing blocked)', 'ab-security-shield' ) : __( 'monitor (nothing blocked)', 'ab-security-shield' ) ),
 			$today['monitored'],
 			$today['blocked']
 		);
@@ -435,7 +437,7 @@ class DashboardPage {
 				(int) $state['checked']
 			);
 			if ( isset( $state['baseline'] ) && is_array( $state['baseline'] ) ) {
-				$baseline_changed = (int) $state['baseline']['counts']['changed'] + (int) $state['baseline']['counts']['new'] + (int) $state['baseline']['counts']['missing'];
+				$baseline_changed = (int) $state['baseline']['counts']['changed'] + (int) $state['baseline']['counts']['new'] + (int) $state['baseline']['counts']['missing'] + ( isset( $state['baseline']['counts']['permission_changed'] ) ? (int) $state['baseline']['counts']['permission_changed'] : 0 );
 				if ( $baseline_changed > 0 ) {
 					$detail .= ' ' . sprintf(
 						/* translators: %d: plugin/theme files changed since baseline. */
@@ -485,6 +487,14 @@ class DashboardPage {
 
 		if ( 'running' === $state['status'] ) {
 			return __( 'Scan in progress. See Malware Scan page.', 'ab-security-shield' );
+		}
+
+		if ( 'cancelled' === $state['status'] ) {
+			return __( 'Last scan was cancelled — partial findings only, site not fully checked. Run it again from the Malware Scan page.', 'ab-security-shield' );
+		}
+
+		if ( 'error' === $state['status'] ) {
+			return __( 'Last scan could not verify. See Malware Scan page.', 'ab-security-shield' );
 		}
 
 		return sprintf(

@@ -21,7 +21,35 @@ defined( 'ABSPATH' ) || exit;
  * - monitor (default): matches are counted and logged, the
  *   request proceeds untouched. Nothing is blocked until the
  *   site owner switches to block mode.
- * - block: matches get a generic 403 with no rule details.
+ * - learning: like monitor, plus would-block contexts (rule,
+ *   path, parameter name, count — never values) are recorded
+ *   in the abss_waf_learning option so the owner can review
+ *   false positives and add exclusions before blocking.
+ *   Exclusions are only ever added by an administrator;
+ *   learning mode never auto-excludes anything.
+ * - block: matches get a generic 403 with no rule details
+ *   (429 for rate-limit hits).
+ *
+ * Endpoint policies: wp-login.php, xmlrpc.php, wp-admin and
+ * REST authentication routes are strict — the field-level
+ * reliefs that exist elsewhere (WooCommerce checkout fields,
+ * Gutenberg content fields, front-end search) do not apply
+ * there, because those endpoints have no legitimate need for
+ * them. Password/nonce/secret fields are still never scanned
+ * anywhere. The capability-gated Elementor editor exemption
+ * on admin-ajax is kept: Elementor saves legitimately contain
+ * markup that would otherwise false-positive on every save.
+ *
+ * Oversized bodies: a body larger than waf_max_body_kb
+ * (default 64 KB) is only partially inspected, and that is
+ * never silent — it produces a waf_oversized hit. Size alone
+ * is not an attack (a long Gutenberg post or a WooCommerce
+ * import is legitimately large), so oversized hits are
+ * monitor-only except on wp-login.php and REST auth routes,
+ * where no legitimate body is anywhere near the limit and
+ * block mode blocks them. Raise the limit if large legitimate
+ * bodies are common; the unscanned tail remains a documented
+ * evasion bound either way.
  *
  * Honest limits: this is an in-plugin WAF. It inspects requests
  * after WordPress and PHP have loaded; it is NOT a server-level
@@ -126,6 +154,93 @@ class Waf {
 	const STATS_RETENTION_DAYS = 30;
 
 	/**
+	 * Option storing learning-mode would-block contexts.
+	 */
+	const LEARNING_OPTION = 'abss_waf_learning';
+
+	/**
+	 * Maximum distinct learning-mode contexts retained.
+	 * Oldest (least recently seen) entries are dropped first.
+	 */
+	const MAX_LEARNING_ENTRIES = 100;
+
+	/**
+	 * HTTP methods a WordPress site legitimately receives.
+	 * Anything else (TRACE, CONNECT, WebDAV verbs, invented
+	 * methods) is a waf_invalid_method hit.
+	 *
+	 * @var string[]
+	 */
+	const ALLOWED_METHODS = array( 'GET', 'POST', 'HEAD', 'PUT', 'PATCH', 'DELETE', 'OPTIONS' );
+
+	/**
+	 * Upload extensions that must never reach the uploads
+	 * directory from a non-administrator, whatever the
+	 * declared MIME type says. HTML is included because an
+	 * uploaded HTML file is stored XSS when served from the
+	 * site origin; SVG is deliberately not listed (it is a
+	 * legitimate image format some sites enable on purpose,
+	 * and WordPress blocks it by default already).
+	 *
+	 * @var string[]
+	 */
+	const EXECUTABLE_EXTENSIONS = array(
+		'php',
+		'php3',
+		'php4',
+		'php5',
+		'php7',
+		'php8',
+		'phps',
+		'phtml',
+		'phar',
+		'cgi',
+		'pl',
+		'py',
+		'pyc',
+		'asp',
+		'aspx',
+		'ashx',
+		'asmx',
+		'jsp',
+		'jspx',
+		'shtml',
+		'html',
+		'htm',
+		'xhtml',
+		'htaccess',
+		'ini',
+		'sh',
+		'bash',
+		'zsh',
+		'exe',
+		'com',
+		'bat',
+		'cmd',
+		'ps1',
+		'vbs',
+		'js',
+		'mjs',
+		'jar',
+		'war',
+		'rb',
+		'go',
+		'dll',
+		'so',
+		'swf',
+	);
+
+	/**
+	 * Maximum custom firewall rules applied per request.
+	 */
+	const MAX_CUSTOM_RULES = 20;
+
+	/**
+	 * Maximum custom rule pattern length in characters.
+	 */
+	const MAX_CUSTOM_PATTERN_LENGTH = 200;
+
+	/**
 	 * WooCommerce wc-ajax actions whose POST bodies are exempt
 	 * from inspection (URI/query/UA still inspected). These are
 	 * the nopriv actions registered by WooCommerce itself
@@ -179,6 +294,11 @@ class Waf {
 		}
 
 		add_action( 'plugins_loaded', array( $this, 'inspect' ), 1 );
+		add_filter( 'wp_handle_upload_prefilter', array( $this, 'inspect_upload' ) );
+
+		// Weekly Cloudflare range refresh (only scheduled in
+		// cloudflare trusted-proxy mode; see ClientIp).
+		ClientIp::register();
 	}
 
 	/**
@@ -200,12 +320,116 @@ class Waf {
 	}
 
 	/**
-	 * Current mode: 'monitor' (default) or 'block'.
+	 * Read a setting, tolerating keys the settings sanitiser
+	 * does not know yet (pre-integration fallback): unknown
+	 * keys fall back to the raw stored value, which every
+	 * caller here validates/clamps before use. Once the keys
+	 * are added to Settings::defaults()/sanitize(), the
+	 * sanitised value wins automatically.
+	 *
+	 * @param string $key      Setting key.
+	 * @param mixed  $fallback Default when unset everywhere.
+	 * @return mixed
+	 */
+	public static function setting( $key, $fallback ) {
+		return WafRateLimit::setting( $key, $fallback );
+	}
+
+	/**
+	 * Current mode: 'monitor' (default), 'learning' or 'block'.
 	 *
 	 * @return string
 	 */
 	public function mode() {
-		return 'block' === Settings::get( 'waf_mode', 'monitor' ) ? 'block' : 'monitor';
+		$mode = Settings::get( 'waf_mode', 'monitor' );
+
+		if ( 'block' === $mode ) {
+			return 'block';
+		}
+
+		// 'learning' is not in the settings enum yet, so the
+		// sanitiser folds it back to 'monitor' and Settings::get()
+		// cannot see it; honour the raw stored value (validated
+		// against the one extra enum member) until the enum is
+		// extended, after which this branch is unreachable.
+		$raw = get_option( Settings::OPTION_NAME, array() );
+		if ( is_array( $raw ) && isset( $raw['waf_mode'] ) && 'learning' === $raw['waf_mode'] ) {
+			return 'learning';
+		}
+
+		return 'monitor';
+	}
+
+	/**
+	 * Maximum raw-body bytes inspected, from waf_max_body_kb
+	 * (default 64, clamped to 8-1024 KB).
+	 *
+	 * @return int
+	 */
+	public static function max_body_bytes() {
+		$kb = self::setting( 'waf_max_body_kb', 64 );
+		$kb = is_numeric( $kb ) ? max( 8, min( 1024, (int) $kb ) ) : 64;
+
+		return $kb * 1024;
+	}
+
+	/**
+	 * Endpoint group for rate limiting and endpoint policy.
+	 *
+	 * @param string              $path    Lowercased request path.
+	 * @param array<string,mixed> $request Request data.
+	 * @return string login|xmlrpc|rest|admin|general
+	 */
+	public static function endpoint_group( $path, array $request = array() ) {
+		$home = self::home_path();
+
+		if ( $home . '/wp-login.php' === $path ) {
+			return 'login';
+		}
+
+		if ( $home . '/xmlrpc.php' === $path ) {
+			return 'xmlrpc';
+		}
+
+		if ( null !== self::rest_route( $path, $request ) ) {
+			return 'rest';
+		}
+
+		if ( self::is_wp_admin_path( $path ) ) {
+			return 'admin';
+		}
+
+		return 'general';
+	}
+
+	/**
+	 * Whether this request targets a strict endpoint
+	 * (wp-login.php, xmlrpc.php, wp-admin, REST auth routes),
+	 * where field-level reliefs do not apply.
+	 *
+	 * @param string              $path    Lowercased request path.
+	 * @param array<string,mixed> $request Request data.
+	 * @return bool
+	 */
+	public static function is_strict_endpoint( $path, array $request = array() ) {
+		$group = self::endpoint_group( $path, $request );
+
+		if ( in_array( $group, array( 'login', 'xmlrpc', 'admin' ), true ) ) {
+			return true;
+		}
+
+		if ( 'rest' === $group ) {
+			$route = self::rest_route( $path, $request );
+
+			// Authentication-bearing REST routes: core
+			// application passwords and current-user, plus
+			// the conventional auth/token/login namespaces
+			// used by JWT and headless-login plugins.
+			return null !== $route
+				&& 1 === preg_match( '#^/(?:wp/v2/users/me|wp/v2/application-passwords)(?:/|$)|/(?:auth|token|login)(?:/|$)#', $route );
+		}
+
+		return false;
 	}
 
 	/**
@@ -240,48 +464,139 @@ class Waf {
 			$request = $this->build_request();
 		}
 
+		$mode = $this->mode();
+
+		// Rate limiting runs before rule evaluation so a flood
+		// is counted even when individual requests are clean.
+		// In monitor/learning mode an exceeded limit is logged
+		// and evaluation continues; in block mode it is a 429.
+		$rate_hit = $this->rate_limit_hit( $request );
+		if ( null !== $rate_hit ) {
+			$this->record_hit( $rate_hit, $request, $mode );
+
+			if ( 'block' === $mode ) {
+				$this->die_forbidden( $request, 429 );
+			}
+		}
+
 		$hit = $this->evaluate( $request );
 
 		if ( null === $hit ) {
-			return null;
+			return $rate_hit;
 		}
 
-		$mode = $this->mode();
 		$this->record_hit( $hit, $request, $mode );
 
-		if ( 'block' === $mode ) {
-			// Plain English, deliberately untranslated: the WAF
-			// runs at plugins_loaded priority 1, before init, and
-			// translating here triggers WordPress's
-			// _load_textdomain_just_in_time notice.
-			$message = 'Your request was blocked by this site\'s security rules. If you believe this is a mistake, please contact the site owner.';
+		// A hit blocks only in block mode, and only when the
+		// hit's own action allows blocking: monitor-action
+		// custom rules and oversized bodies outside strict
+		// auth endpoints log in every mode (see file header).
+		$blocks = 'block' === $mode
+			&& ( ! isset( $hit['action'] ) || 'monitor' !== $hit['action'] );
 
-			if ( defined( 'XMLRPC_REQUEST' ) && XMLRPC_REQUEST ) {
-				// Core's XML-RPC wp_die handler needs
-				// $wp_xmlrpc_server, which xmlrpc.php only
-				// creates after plugins_loaded; at this point
-				// wp_die() would die silently with HTTP 200.
-				// Send the generic 403 as an XML-RPC fault
-				// directly instead.
-				status_header( 403 );
-				header( 'Content-Type: text/xml; charset=UTF-8' );
-				echo '<?xml version="1.0" encoding="UTF-8"?>' . "\n"
-					. '<methodResponse><fault><value><struct>'
-					. '<member><name>faultCode</name><value><int>403</int></value></member>'
-					. '<member><name>faultString</name><value><string>' . esc_html( $message ) . '</string></value></member>'
-					. '</struct></value></fault></methodResponse>';
-				exit;
-			}
-
-			wp_die(
-				esc_html( $message ),
-				esc_html( 'Forbidden' ),
-				array( 'response' => 403 )
-			);
+		if ( $blocks ) {
+			$this->die_forbidden( $request, 403 );
 		}
 
 		return $hit;
 	}
+
+	/**
+	 * Die with a generic 403/429, with no rule details.
+	 *
+	 * @param array<string,mixed> $request Request data.
+	 * @param int                 $status  HTTP status (403 or 429).
+	 * @return void
+	 */
+	private function die_forbidden( array $request, $status ) {
+		// Plain English, deliberately untranslated: the WAF
+		// runs at plugins_loaded priority 1, before init, and
+		// translating here triggers WordPress's
+		// _load_textdomain_just_in_time notice.
+		$message = 429 === $status
+			? 'Too many requests. Please wait a moment and try again.'
+			: 'Your request was blocked by this site\'s security rules. If you believe this is a mistake, please contact the site owner.';
+
+		if ( defined( 'XMLRPC_REQUEST' ) && XMLRPC_REQUEST ) {
+			// Core's XML-RPC wp_die handler needs
+			// $wp_xmlrpc_server, which xmlrpc.php only
+			// creates after plugins_loaded; at this point
+			// wp_die() would die silently with HTTP 200.
+			// Send the generic status as an XML-RPC fault
+			// directly instead.
+			status_header( $status );
+			header( 'Content-Type: text/xml; charset=UTF-8' );
+			echo '<?xml version="1.0" encoding="UTF-8"?>' . "\n"
+				. '<methodResponse><fault><value><struct>'
+				. '<member><name>faultCode</name><value><int>' . esc_html( (string) (int) $status ) . '</int></value></member>'
+				. '<member><name>faultString</name><value><string>' . esc_html( $message ) . '</string></value></member>'
+				. '</struct></value></fault></methodResponse>';
+			exit;
+		}
+
+		if ( 429 === $status && function_exists( 'status_header' ) && ! headers_sent() ) {
+			header( 'Retry-After: 60' );
+		}
+
+		wp_die(
+			esc_html( $message ),
+			esc_html( 429 === $status ? 'Too Many Requests' : 'Forbidden' ),
+			array( 'response' => 429 === $status ? 429 : 403 )
+		);
+	}
+
+	/**
+	 * Rate-limit hit for this request, or null.
+	 *
+	 * Administrators (unless waf_inspect_admins) and
+	 * allowlisted IPs are exempt, matching rule evaluation.
+	 * Login/XML-RPC limits count POST only; REST/general
+	 * limits exist only when the owner configured them.
+	 *
+	 * @param array<string,mixed> $request Request data.
+	 * @return array<string,string>|null
+	 */
+	private function rate_limit_hit( array $request ) {
+		if ( ! $this->is_enabled() ) {
+			return null;
+		}
+
+		if ( ! empty( $request['can_manage_options'] )
+			&& ! (bool) Settings::get( 'waf_inspect_admins', false ) ) {
+			return null;
+		}
+
+		$uri    = isset( $request['uri'] ) && is_string( $request['uri'] ) ? $request['uri'] : '';
+		$method = isset( $request['method'] ) && is_string( $request['method'] )
+			? strtoupper( $request['method'] ) : 'GET';
+		$group  = self::endpoint_group( self::request_path( $uri ), $request );
+
+		// admin-ajax/admin screens count as general traffic.
+		if ( 'admin' === $group ) {
+			$group = 'general';
+		}
+
+		if ( in_array( $group, array( 'login', 'xmlrpc' ), true ) && 'POST' !== $method ) {
+			return null;
+		}
+
+		$ip     = isset( $request['ip'] ) && is_string( $request['ip'] ) ? $request['ip'] : '';
+		$result = ( new WafRateLimit( $this->clock ) )->check( $ip, $group );
+
+		if ( $result['allowed'] ) {
+			return null;
+		}
+
+		$hit = array(
+			'rule'     => 'waf_rate_limit',
+			'category' => 'rate_limit',
+			'source'   => $group,
+			'param'    => '',
+		);
+
+		return $this->is_excluded( $hit, self::request_path( $uri ) ) ? null : $hit;
+	}
+
 
 	/**
 	 * Evaluate a request against exemptions and rules.
@@ -321,6 +636,36 @@ class Waf {
 			return null;
 		}
 
+		// HTTP method validation: WordPress only ever needs
+		// the standard verbs. TRACE/CONNECT/WebDAV/invented
+		// methods are probing or smuggling attempts.
+		if ( ! in_array( $method, self::ALLOWED_METHODS, true ) ) {
+			$hit = array(
+				'rule'     => 'waf_invalid_method',
+				'category' => 'method',
+				'source'   => 'method',
+				'param'    => '',
+			);
+			return $this->is_excluded( $hit, $path ) ? null : $hit;
+		}
+
+		// Sensitive files routed through WordPress (pretty
+		// permalinks): wp-config, .env, .git, debug.log and
+		// friends. Static-file requests that never reach PHP
+		// cannot be stopped by a plugin — that needs server
+		// rules; see Hardening::sensitive_files_status().
+		if ( Hardening::is_sensitive_file_request( $path ) ) {
+			$hit = array(
+				'rule'     => 'sensitive_file_access',
+				'category' => 'lfi',
+				'source'   => 'uri',
+				'param'    => '',
+			);
+			if ( ! $this->is_excluded( $hit, $path ) ) {
+				return $hit;
+			}
+		}
+
 		$route      = self::rest_route( $path, $request );
 		$admin_ajax = self::is_admin_ajax_path( $path );
 		$can_edit   = $logged && ! empty( $request['can_edit_posts'] );
@@ -339,16 +684,27 @@ class Waf {
 		// REST/admin-ajax legitimately send code blocks with
 		// script-like text in content/title/excerpt fields.
 		// Field-level only; see the file header trade-off.
-		$content_relief = $can_edit && ( null !== $route || $admin_ajax );
+		// Strict endpoints (login, XML-RPC, wp-admin, REST
+		// auth) get no field-level relief at all: no checkout
+		// field, content field or search parameter there has a
+		// legitimate reason to carry attack-shaped text. The
+		// Elementor editor exemption above is the one kept
+		// exception (capability-gated, real endpoint only).
+		$strict = self::is_strict_endpoint( $path, $request );
+
+		// Gutenberg relief survives on admin-ajax (classic-editor
+		// autosave posts content there) but not on strict REST
+		// auth routes, login or XML-RPC.
+		$content_relief = $can_edit && ( $admin_ajax || ( null !== $route && ! $strict ) );
 
 		// WooCommerce context earns FIELD-level relief in the
 		// parameter/body scan, never whole-body exemption.
-		$woo_context = self::is_woocommerce_context( $path, $request );
+		$woo_context = ! $strict && self::is_woocommerce_context( $path, $request );
 
 		$enabled = $this->enabled_categories();
 
-		if ( empty( $enabled ) ) {
-			return null;
+		if ( empty( $enabled ) && empty( $this->custom_rules() ) ) {
+			return $this->oversized_hit( $request, $path, $strict );
 		}
 
 		// Scanner rules inspect the User-Agent only.
@@ -357,32 +713,57 @@ class Waf {
 			$hit = self::match_rules( self::normalize( $request['user_agent'] ), array( 'scanner' ) );
 			if ( null !== $hit ) {
 				$hit['source'] = 'user_agent';
-				return $hit;
+				$hit['param']  = '';
+				if ( ! $this->is_excluded( $hit, $path ) ) {
+					return $hit;
+				}
 			}
 		}
 
 		$body_categories = array_values( array_diff( $enabled, array( 'scanner' ) ) );
 
-		if ( empty( $body_categories ) ) {
-			return null;
+		if ( empty( $body_categories ) && empty( $this->custom_rules() ) ) {
+			return $this->oversized_hit( $request, $path, $strict );
 		}
 
 		// URI (path + query string). The core search parameter
 		// is removed for SQLi/LFI purposes only on front-end
 		// GET searches (see scan_params).
-		$search_exempt = 'GET' === $method
+		$search_exempt = ! $strict && 'GET' === $method
 			&& ! self::is_wp_admin_path( $path )
 			&& null === $route;
 		$uri_to_scan   = $search_exempt ? self::uri_without_search_param( $uri ) : $uri;
-		$hit           = self::match_rules( self::normalize( $uri_to_scan ), $body_categories );
+		$hit           = self::match_rules(
+			self::normalize( $uri_to_scan ),
+			$body_categories,
+			$this->excluded_rule_ids( $path, '' )
+		);
+		if ( null === $hit ) {
+			$hit = $this->match_custom_rules( self::normalize( $uri_to_scan ), $path, '' );
+		}
 		if ( null !== $hit ) {
 			$hit['source'] = 'uri';
+			$hit['param']  = isset( $hit['param'] ) ? $hit['param'] : '';
 			return $hit;
+		}
+
+		// Uploaded file names in the request itself (cheap
+		// check; the upload prefilter does the full job).
+		if ( isset( $request['files'] ) && is_array( $request['files'] ) ) {
+			foreach ( array_slice( $request['files'], 0, 20 ) as $file_name ) {
+				if ( is_string( $file_name ) ) {
+					$hit = self::upload_filename_hit( $file_name );
+					if ( null !== $hit && ! $this->is_excluded( $hit, $path ) ) {
+						$hit['source'] = 'upload';
+						return $hit;
+					}
+				}
+			}
 		}
 
 		// GET parameters (names scanned too, like POST).
 		if ( isset( $request['get'] ) && is_array( $request['get'] ) ) {
-			$hit = $this->scan_params( $request['get'], $body_categories, true, $search_exempt, false, $content_relief );
+			$hit = $this->scan_params( $request['get'], $body_categories, true, $search_exempt, false, $content_relief, $path );
 			if ( null !== $hit ) {
 				$hit['source'] = 'get';
 				return $hit;
@@ -392,7 +773,7 @@ class Waf {
 		// Form parameters on write methods.
 		if ( in_array( $method, array( 'POST', 'PUT', 'PATCH', 'DELETE' ), true )
 			&& isset( $request['post'] ) && is_array( $request['post'] ) && ! empty( $request['post'] ) ) {
-			$hit = $this->scan_params( $request['post'], $body_categories, true, false, $woo_context, $content_relief );
+			$hit = $this->scan_params( $request['post'], $body_categories, true, false, $woo_context, $content_relief, $path );
 			if ( null !== $hit ) {
 				$hit['source'] = 'post';
 				return $hit;
@@ -409,12 +790,751 @@ class Waf {
 				&& ! empty( $request['post'] );
 
 			if ( ! $form_encoded ) {
-				$hit = $this->scan_raw_body( $request['raw_body'], $content_type, $body_categories, $woo_context, $content_relief );
+				$hit = $this->scan_raw_body( $request['raw_body'], $content_type, $body_categories, $woo_context, $content_relief, $path );
 				if ( null !== $hit ) {
 					$hit['source'] = 'raw_body';
+					$hit['param']  = isset( $hit['param'] ) ? $hit['param'] : '';
 					return $hit;
 				}
 			}
+		}
+
+		// Nothing matched in the inspected portion. If the
+		// body was larger than the inspection limit, say so
+		// with a waf_oversized hit instead of silently
+		// passing a partially-inspected request.
+		return $this->oversized_hit( $request, $path, $strict );
+	}
+
+	/**
+	 * Oversized/partially-inspected body hit, or null.
+	 *
+	 * Monitor-only by default (size alone is not an attack);
+	 * on wp-login.php and REST auth routes it blocks in block
+	 * mode, because no legitimate auth body approaches the
+	 * limit. See the file header for the full decision.
+	 *
+	 * @param array<string,mixed> $request Request data.
+	 * @param string              $path    Lowercased request path.
+	 * @param bool                $strict  Whether this is a strict endpoint.
+	 * @return array<string,string>|null
+	 */
+	private function oversized_hit( array $request, $path, $strict ) {
+		$limit    = self::max_body_bytes();
+		$declared = isset( $request['content_length'] ) && is_numeric( $request['content_length'] )
+			? (int) $request['content_length'] : 0;
+		$body_len = isset( $request['raw_body'] ) && is_string( $request['raw_body'] )
+			? strlen( $request['raw_body'] ) : 0;
+
+		// Multipart bodies are not read into raw_body, and a
+		// large media upload is legitimate; upload inspection
+		// covers them instead.
+		$content_type = isset( $request['content_type'] ) && is_string( $request['content_type'] )
+			? strtolower( $request['content_type'] ) : '';
+		if ( false !== strpos( $content_type, 'multipart/' ) ) {
+			return null;
+		}
+
+		if ( empty( $request['body_truncated'] ) && $declared <= $limit && $body_len <= $limit ) {
+			return null;
+		}
+
+		$group  = self::endpoint_group( $path, $request );
+		$blocks = $strict && in_array( $group, array( 'login', 'rest' ), true );
+
+		$hit = array(
+			'rule'     => 'waf_oversized',
+			'category' => 'oversized',
+			'source'   => 'raw_body',
+			'param'    => '',
+			'action'   => $blocks ? 'block' : 'monitor',
+		);
+
+		return $this->is_excluded( $hit, $path ) ? null : $hit;
+	}
+
+	// ------------------------------------------------------------------
+	// Custom firewall rules.
+	// ------------------------------------------------------------------
+
+	/**
+	 * Validate one custom rule.
+	 *
+	 * A rule is array{pattern, action, label}. The pattern is
+	 * a regular-expression body without delimiters, matched
+	 * case-insensitively against normalized text. Validation
+	 * is deliberately strict because an admin-supplied regex
+	 * runs on every request: length cap, it must compile, no
+	 * backreferences, and a heuristic rejection of nested
+	 * quantifiers — the classic catastrophic-backtracking
+	 * shape ((a+)+, (.*)*, ([a-z]+)*, (a|aa)+). The heuristic
+	 * can reject some safe patterns; that is the right way
+	 * round for a per-request firewall rule. Matching is
+	 * additionally bounded (normalized text length, rule
+	 * count, lowered pcre.backtrack_limit).
+	 *
+	 * @param mixed $rule Candidate rule.
+	 * @return true|string True when valid, else an error message.
+	 */
+	public static function validate_custom_rule( $rule ) {
+		if ( ! is_array( $rule ) || ! isset( $rule['pattern'] ) || ! is_string( $rule['pattern'] ) ) {
+			return __( 'Each custom rule needs a pattern.', 'ab-security-shield' );
+		}
+
+		$pattern = trim( $rule['pattern'] );
+
+		if ( '' === $pattern ) {
+			return __( 'Custom rule pattern must not be empty.', 'ab-security-shield' );
+		}
+
+		if ( strlen( $pattern ) > self::MAX_CUSTOM_PATTERN_LENGTH ) {
+			return sprintf(
+				/* translators: %d: maximum pattern length. */
+				__( 'Custom rule pattern is longer than %d characters.', 'ab-security-shield' ),
+				self::MAX_CUSTOM_PATTERN_LENGTH
+			);
+		}
+
+		if ( false !== strpos( $pattern, '#' ) ) {
+			return __( 'Custom rule pattern must not contain # (write the pattern without delimiters).', 'ab-security-shield' );
+		}
+
+		if ( 1 === preg_match( '/\\\\[1-9]/', $pattern ) ) {
+			return __( 'Custom rule pattern must not use backreferences.', 'ab-security-shield' );
+		}
+
+		// Nested quantifiers: a quantified group whose body
+		// itself contains a quantifier, e.g. (a+)+ or (.*)*.
+		if ( 1 === preg_match( '/\([^()]*[+*][^()]*\)\s*(?:[+*]|\{\d*,\d*\})/', $pattern )
+			|| 1 === preg_match( '/\([^()]*\|[^()]*\)\s*(?:[+*]|\{\d*,\d*\})/', $pattern ) ) {
+			return __( 'Custom rule pattern uses nested quantifiers, which can cause catastrophic backtracking. Rewrite it without quantifying a group that already contains + or *.', 'ab-security-shield' );
+		}
+
+		$action = isset( $rule['action'] ) && is_string( $rule['action'] ) ? $rule['action'] : 'monitor';
+		if ( ! in_array( $action, array( 'monitor', 'block' ), true ) ) {
+			return __( 'Custom rule action must be monitor or block.', 'ab-security-shield' );
+		}
+
+		if ( ! self::pattern_compiles( $pattern ) ) {
+			return __( 'Custom rule pattern is not a valid regular expression.', 'ab-security-shield' );
+		}
+
+		return true;
+	}
+
+	/**
+	 * Sanitise a list of custom rules for storage: invalid
+	 * entries dropped, labels cleaned and capped, count capped.
+	 * Settings integration should call this and surface
+	 * validate_custom_rule() errors to the administrator.
+	 *
+	 * @param mixed $rules Raw rules.
+	 * @return array<int,array{pattern:string,action:string,label:string}>
+	 */
+	public static function sanitize_custom_rules( $rules ) {
+		if ( ! is_array( $rules ) ) {
+			return array();
+		}
+
+		$clean = array();
+
+		foreach ( $rules as $rule ) {
+			if ( count( $clean ) >= self::MAX_CUSTOM_RULES ) {
+				break;
+			}
+			if ( true !== self::validate_custom_rule( $rule ) ) {
+				continue;
+			}
+			$label   = isset( $rule['label'] ) && is_string( $rule['label'] )
+				? substr( sanitize_text_field( $rule['label'] ), 0, 80 ) : '';
+			$clean[] = array(
+				'pattern' => trim( $rule['pattern'] ),
+				'action'  => isset( $rule['action'] ) && 'block' === $rule['action'] ? 'block' : 'monitor',
+				'label'   => '' !== $label ? $label : 'custom rule',
+			);
+		}
+
+		return $clean;
+	}
+
+	/**
+	 * Whether a pattern body compiles, without emitting warnings.
+	 *
+	 * @param string $pattern Pattern body (no delimiters).
+	 * @return bool
+	 */
+	private static function pattern_compiles( $pattern ) {
+		$ok = true;
+		// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_set_error_handler -- Temporary handler so an invalid admin regex cannot emit warnings on every request; restored immediately.
+		set_error_handler(
+			static function () use ( &$ok ) {
+				$ok = false;
+				return true;
+			}
+		);
+		$result = preg_match( '#' . $pattern . '#i', '' );
+		restore_error_handler();
+
+		return $ok && false !== $result;
+	}
+
+	/**
+	 * Validated custom rules from settings (cached per request).
+	 *
+	 * @return array<int,array{pattern:string,action:string,label:string}>
+	 */
+	private function custom_rules() {
+		// Cached per distinct stored value, so a settings
+		// change takes effect on the next request (and in
+		// tests) without re-validating on every leaf.
+		static $cache = array();
+
+		$raw = self::setting( 'waf_custom_rules', array() );
+		$key = hash( 'sha256', is_array( $raw ) ? (string) wp_json_encode( $raw ) : '' );
+
+		if ( ! isset( $cache[ $key ] ) ) {
+			$cache = array( $key => self::sanitize_custom_rules( $raw ) );
+		}
+
+		return $cache[ $key ];
+	}
+
+	/**
+	 * First custom rule matching normalized text, or null.
+	 *
+	 * A monitor-action rule never blocks; a block-action rule
+	 * blocks only when the WAF itself is in block mode, so
+	 * adding a rule can never turn monitor mode into blocking.
+	 *
+	 * @param string $text  Normalized text.
+	 * @param string $path  Request path, for exclusions.
+	 * @param string $param Parameter name, for exclusions.
+	 * @return array<string,string>|null
+	 */
+	private function match_custom_rules( $text, $path, $param ) {
+		$rules = $this->custom_rules();
+
+		if ( empty( $rules ) || '' === $text ) {
+			return null;
+		}
+
+		$text = substr( $text, 0, self::MAX_VALUE_LENGTH );
+
+		// Bound backtracking cost per rule; restored after.
+		$previous = ini_get( 'pcre.backtrack_limit' );
+		// phpcs:ignore WordPress.PHP.IniSet.Risky, Squiz.PHP.DiscouragedFunctions.Discouraged -- Lowering (never raising) the backtrack limit for admin-supplied patterns, restored immediately after.
+		ini_set( 'pcre.backtrack_limit', '100000' );
+
+		$hit = null;
+		foreach ( $rules as $index => $rule ) {
+			$rule_id = 'custom_' . ( $index + 1 );
+			if ( in_array( $rule_id, $this->excluded_rule_ids( $path, $param ), true ) ) {
+				continue;
+			}
+			if ( 1 === preg_match( '#' . $rule['pattern'] . '#i', $text ) ) {
+				$hit = array(
+					'rule'     => $rule_id,
+					'category' => 'custom',
+					'param'    => $param,
+					'action'   => $rule['action'],
+					'label'    => $rule['label'],
+				);
+				break;
+			}
+		}
+
+		if ( false !== $previous ) {
+			// phpcs:ignore WordPress.PHP.IniSet.Risky, Squiz.PHP.DiscouragedFunctions.Discouraged -- Restoring the previous backtrack limit.
+			ini_set( 'pcre.backtrack_limit', (string) $previous );
+		}
+
+		return $hit;
+	}
+
+	// ------------------------------------------------------------------
+	// Exclusions and learning mode.
+	// ------------------------------------------------------------------
+
+	/**
+	 * Sanitise one exclusion entry.
+	 *
+	 * An exclusion is array{path, param, rule}; every non-empty
+	 * field must match for the exclusion to apply. Path is an
+	 * exact lowercased path, or a prefix when it ends in *.
+	 * At least one field must be set — an all-empty exclusion
+	 * would disable the WAF and is rejected.
+	 *
+	 * @param mixed $entry Candidate entry.
+	 * @return array{path:string,param:string,rule:string}|null
+	 */
+	public static function sanitize_exclusion( $entry ) {
+		if ( ! is_array( $entry ) ) {
+			return null;
+		}
+
+		$path  = isset( $entry['path'] ) && is_string( $entry['path'] )
+			? substr( strtolower( trim( $entry['path'] ) ), 0, 200 ) : '';
+		$param = isset( $entry['param'] ) && is_string( $entry['param'] )
+			? substr( trim( $entry['param'] ), 0, 100 ) : '';
+		$rule  = isset( $entry['rule'] ) && is_string( $entry['rule'] )
+			? substr( sanitize_key( $entry['rule'] ), 0, 100 ) : '';
+
+		if ( '' === $path && '' === $param && '' === $rule ) {
+			return null;
+		}
+
+		if ( '' !== $path && '/' !== $path[0] ) {
+			return null;
+		}
+
+		return array(
+			'path'  => $path,
+			'param' => $param,
+			'rule'  => $rule,
+		);
+	}
+
+	/**
+	 * Sanitise a list of exclusions for storage.
+	 *
+	 * @param mixed $entries Raw entries.
+	 * @return array<int,array{path:string,param:string,rule:string}>
+	 */
+	public static function sanitize_exclusions( $entries ) {
+		if ( ! is_array( $entries ) ) {
+			return array();
+		}
+
+		$clean = array();
+		foreach ( array_slice( $entries, 0, 100 ) as $entry ) {
+			$exclusion = self::sanitize_exclusion( $entry );
+			if ( null !== $exclusion && ! in_array( $exclusion, $clean, true ) ) {
+				$clean[] = $exclusion;
+			}
+		}
+
+		return $clean;
+	}
+
+	/**
+	 * Current exclusions from settings.
+	 *
+	 * @return array<int,array{path:string,param:string,rule:string}>
+	 */
+	public static function exclusions() {
+		// Cached per distinct stored value: this is consulted
+		// for every scanned leaf.
+		static $cache = array();
+
+		$raw = self::setting( 'waf_exclusions', array() );
+		$key = hash( 'sha256', is_array( $raw ) ? (string) wp_json_encode( $raw ) : '' );
+
+		if ( ! isset( $cache[ $key ] ) ) {
+			$cache = array( $key => self::sanitize_exclusions( $raw ) );
+		}
+
+		return $cache[ $key ];
+	}
+
+	/**
+	 * Add an exclusion (administrator action; the caller must
+	 * also verify a nonce). Never called automatically —
+	 * learning mode records contexts, a human decides.
+	 *
+	 * @param array<string,string> $entry Exclusion entry.
+	 * @return bool Whether it was added.
+	 */
+	public static function add_exclusion( array $entry ) {
+		if ( function_exists( 'current_user_can' ) && ! current_user_can( 'manage_options' ) ) {
+			return false;
+		}
+
+		$exclusion = self::sanitize_exclusion( $entry );
+		if ( null === $exclusion ) {
+			return false;
+		}
+
+		$exclusions = self::exclusions();
+		if ( in_array( $exclusion, $exclusions, true ) ) {
+			return true;
+		}
+		$exclusions[] = $exclusion;
+
+		return self::store_exclusions( $exclusions );
+	}
+
+	/**
+	 * Remove an exclusion by index (administrator action;
+	 * the caller must also verify a nonce).
+	 *
+	 * @param int $index Index from exclusions().
+	 * @return bool Whether it was removed.
+	 */
+	public static function remove_exclusion( $index ) {
+		if ( function_exists( 'current_user_can' ) && ! current_user_can( 'manage_options' ) ) {
+			return false;
+		}
+
+		$exclusions = self::exclusions();
+		if ( ! isset( $exclusions[ (int) $index ] ) ) {
+			return false;
+		}
+		unset( $exclusions[ (int) $index ] );
+
+		return self::store_exclusions( array_values( $exclusions ) );
+	}
+
+	/**
+	 * Persist exclusions into the settings option. Writes the
+	 * raw option (preserving every other key untouched) until
+	 * waf_exclusions is a known settings key, after which
+	 * Settings::sanitize() must preserve it via
+	 * sanitize_exclusions().
+	 *
+	 * @param array<int,array{path:string,param:string,rule:string}> $exclusions Exclusions.
+	 * @return bool
+	 */
+	private static function store_exclusions( array $exclusions ) {
+		$raw = get_option( Settings::OPTION_NAME, array() );
+		$raw = is_array( $raw ) ? $raw : array();
+
+		$raw['waf_exclusions'] = self::sanitize_exclusions( $exclusions );
+
+		return update_option( Settings::OPTION_NAME, $raw, false );
+	}
+
+	/**
+	 * Whether a hit is excluded for this path.
+	 *
+	 * @param array<string,string> $hit  Hit (rule, param).
+	 * @param string               $path Lowercased request path.
+	 * @return bool
+	 */
+	private function is_excluded( array $hit, $path ) {
+		$param = isset( $hit['param'] ) ? (string) $hit['param'] : '';
+
+		return in_array( $hit['rule'], $this->excluded_rule_ids( $path, $param ), true )
+			|| in_array( '*', $this->excluded_rule_ids( $path, $param ), true );
+	}
+
+	/**
+	 * Rule IDs excluded for a path + parameter combination.
+	 * '*' means every rule is excluded in this context.
+	 *
+	 * @param string $path  Lowercased request path.
+	 * @param string $param Parameter name ('' for URI-level).
+	 * @return string[]
+	 */
+	private function excluded_rule_ids( $path, $param ) {
+		$ids = array();
+
+		foreach ( self::exclusions() as $exclusion ) {
+			if ( '' !== $exclusion['path'] ) {
+				$pattern = $exclusion['path'];
+				$matches = '*' === substr( $pattern, -1 )
+					? 0 === strpos( $path, substr( $pattern, 0, -1 ) )
+					: $path === $pattern;
+				if ( ! $matches ) {
+					continue;
+				}
+			}
+			if ( '' !== $exclusion['param'] && $exclusion['param'] !== $param ) {
+				continue;
+			}
+			$ids[] = '' !== $exclusion['rule'] ? $exclusion['rule'] : '*';
+		}
+
+		return $ids;
+	}
+
+	/**
+	 * Learning-mode would-block contexts, most recent first.
+	 *
+	 * @return array<int,array{rule:string,path:string,param:string,count:int,first_seen:int,last_seen:int}>
+	 */
+	public static function learning_entries() {
+		$stored  = get_option( self::LEARNING_OPTION, array() );
+		$entries = array();
+
+		if ( is_array( $stored ) ) {
+			foreach ( $stored as $entry ) {
+				if ( is_array( $entry ) && isset( $entry['rule'], $entry['path'] ) ) {
+					$entries[] = array(
+						'rule'       => substr( sanitize_key( (string) $entry['rule'] ), 0, 100 ),
+						'path'       => substr( (string) $entry['path'], 0, 200 ),
+						'param'      => isset( $entry['param'] ) ? substr( (string) $entry['param'], 0, 100 ) : '',
+						'count'      => isset( $entry['count'] ) ? max( 1, (int) $entry['count'] ) : 1,
+						'first_seen' => isset( $entry['first_seen'] ) ? (int) $entry['first_seen'] : 0,
+						'last_seen'  => isset( $entry['last_seen'] ) ? (int) $entry['last_seen'] : 0,
+					);
+				}
+			}
+		}
+
+		usort(
+			$entries,
+			static function ( $a, $b ) {
+				return $b['last_seen'] <=> $a['last_seen'];
+			}
+		);
+
+		return $entries;
+	}
+
+	/**
+	 * Clear learning-mode contexts (administrator action;
+	 * the caller must also verify a nonce).
+	 *
+	 * @return bool
+	 */
+	public static function clear_learning_entries() {
+		if ( function_exists( 'current_user_can' ) && ! current_user_can( 'manage_options' ) ) {
+			return false;
+		}
+
+		return delete_option( self::LEARNING_OPTION );
+	}
+
+	/**
+	 * Record one would-block context in learning mode.
+	 * Rule, path and parameter name only — never values.
+	 *
+	 * @param array<string,string> $hit     Hit.
+	 * @param array<string,mixed>  $request Request data.
+	 * @return void
+	 */
+	private function record_learning( array $hit, array $request ) {
+		$path  = substr( self::request_path( isset( $request['uri'] ) ? (string) $request['uri'] : '' ), 0, 200 );
+		$param = isset( $hit['param'] ) ? substr( (string) $hit['param'], 0, 100 ) : '';
+		$key   = hash( 'sha256', $hit['rule'] . '|' . $path . '|' . $param );
+		$now   = $this->now();
+
+		$stored = get_option( self::LEARNING_OPTION, array() );
+		$stored = is_array( $stored ) ? $stored : array();
+
+		if ( isset( $stored[ $key ] ) && is_array( $stored[ $key ] ) ) {
+			$stored[ $key ]['count']     = ( isset( $stored[ $key ]['count'] ) ? (int) $stored[ $key ]['count'] : 0 ) + 1;
+			$stored[ $key ]['last_seen'] = $now;
+		} else {
+			$stored[ $key ] = array(
+				'rule'       => $hit['rule'],
+				'path'       => '' !== $path ? $path : '/',
+				'param'      => $param,
+				'count'      => 1,
+				'first_seen' => $now,
+				'last_seen'  => $now,
+			);
+		}
+
+		if ( count( $stored ) > self::MAX_LEARNING_ENTRIES ) {
+			uasort(
+				$stored,
+				static function ( $a, $b ) {
+					$a_seen = is_array( $a ) && isset( $a['last_seen'] ) ? (int) $a['last_seen'] : 0;
+					$b_seen = is_array( $b ) && isset( $b['last_seen'] ) ? (int) $b['last_seen'] : 0;
+					return $b_seen <=> $a_seen;
+				}
+			);
+			$stored = array_slice( $stored, 0, self::MAX_LEARNING_ENTRIES, true );
+		}
+
+		update_option( self::LEARNING_OPTION, $stored, false );
+	}
+
+	// ------------------------------------------------------------------
+	// Upload inspection.
+	// ------------------------------------------------------------------
+
+	/**
+	 * Hit for a dangerous upload file name, or null.
+	 *
+	 * Catches a final executable extension (shell.php), a
+	 * double extension with an executable segment anywhere
+	 * (shell.php.jpg, shell.php.123 — some servers execute
+	 * the middle segment), and dotfiles (.htaccess).
+	 * Ordinary multi-dot names (archive.tar.gz,
+	 * my.photo.2024.jpg) pass.
+	 *
+	 * @param string $file_name Uploaded file name.
+	 * @return array<string,string>|null
+	 */
+	public static function upload_filename_hit( $file_name ) {
+		$name = strtolower( basename( str_replace( '\\', '/', (string) $file_name ) ) );
+		$name = trim( $name );
+
+		if ( '' === $name ) {
+			return null;
+		}
+
+		$hit = array(
+			'rule'     => 'waf_upload_executable',
+			'category' => 'upload',
+			'param'    => 'file',
+		);
+
+		if ( '.htaccess' === $name || '.user.ini' === $name || 0 === strpos( $name, '.env' ) ) {
+			return $hit;
+		}
+
+		$parts = explode( '.', $name );
+
+		// No extension at all: WordPress rejects these for
+		// non-admins already; not this check's job.
+		if ( count( $parts ) < 2 ) {
+			return null;
+		}
+
+		$extensions = array_slice( $parts, 1 );
+
+		foreach ( $extensions as $extension ) {
+			if ( in_array( $extension, self::EXECUTABLE_EXTENSIONS, true ) ) {
+				// A double extension gets its own rule ID so
+				// logs/learning distinguish the two shapes.
+				if ( end( $extensions ) !== $extension ) {
+					$hit['rule'] = 'waf_upload_double_extension';
+				}
+				return $hit;
+			}
+		}
+
+		return null;
+	}
+
+	/**
+	 * Upload prefilter callback (wp_handle_upload_prefilter):
+	 * inspect uploads
+	 * from non-administrators (administrators are exempt
+	 * unless waf_inspect_admins is on, matching the WAF).
+	 *
+	 * Monitor/learning mode logs and lets the upload proceed
+	 * (WordPress's own extension checks still apply); block
+	 * mode rejects executable/double extensions and clear
+	 * MIME mismatches with a generic error. This is a second
+	 * layer over core's checks, not a replacement: core
+	 * already blocks .php for most users, but plugins that
+	 * widen allowed types can reopen the hole.
+	 *
+	 * @param array<string,mixed> $file Upload array (name/type/tmp_name/error/size).
+	 * @return array<string,mixed>
+	 */
+	public function inspect_upload( $file ) {
+		if ( ! is_array( $file ) || ! $this->is_enabled() ) {
+			return $file;
+		}
+
+		if ( ! empty( $file['error'] ) || ! isset( $file['name'] ) || ! is_string( $file['name'] ) ) {
+			return $file;
+		}
+
+		$is_admin = function_exists( 'current_user_can' ) && current_user_can( 'manage_options' );
+		if ( $is_admin && ! (bool) Settings::get( 'waf_inspect_admins', false ) ) {
+			return $file;
+		}
+
+		$ip = LoginProtection::current_ip();
+		if ( '' !== $ip && ( new LoginProtection() )->is_allowlisted( $ip ) ) {
+			return $file;
+		}
+
+		$hit = self::upload_filename_hit( $file['name'] );
+
+		if ( null === $hit ) {
+			$hit = self::upload_mime_hit( $file );
+		}
+
+		if ( null === $hit ) {
+			return $file;
+		}
+
+		$request = array(
+			'uri' => '/wp-admin/upload.php',
+			'ip'  => $ip,
+		);
+		$mode    = $this->mode();
+		$this->record_hit( $hit, $request, $mode );
+
+		if ( 'block' === $mode ) {
+			$file['error'] = __( 'This file type is not allowed for security reasons.', 'ab-security-shield' );
+		}
+
+		return $file;
+	}
+
+	/**
+	 * Clear MIME mismatch hit, or null. Conservative on
+	 * purpose: only flags when the declared or detected type
+	 * is an executable/HTML type hiding behind a harmless
+	 * extension, or a detected type from a completely
+	 * different family than the extension claims. Browser
+	 * quirks (image/jpg, application/x-zip-compressed,
+	 * octet-stream) are not mismatches.
+	 *
+	 * @param array<string,mixed> $file Upload array.
+	 * @return array<string,string>|null
+	 */
+	private static function upload_mime_hit( array $file ) {
+		$name      = strtolower( (string) $file['name'] );
+		$extension = false !== strrpos( $name, '.' ) ? substr( $name, strrpos( $name, '.' ) + 1 ) : '';
+
+		$expected = array(
+			'jpg'  => 'image/',
+			'jpeg' => 'image/',
+			'png'  => 'image/',
+			'gif'  => 'image/',
+			'webp' => 'image/',
+			'avif' => 'image/',
+			'pdf'  => 'application/pdf',
+			'zip'  => 'application/zip',
+			'txt'  => 'text/plain',
+			'mp3'  => 'audio/',
+			'mp4'  => 'video/',
+		);
+
+		if ( ! isset( $expected[ $extension ] ) ) {
+			return null;
+		}
+
+		$declared = isset( $file['type'] ) && is_string( $file['type'] )
+			? strtolower( trim( $file['type'] ) ) : '';
+		$detected = '';
+		if ( isset( $file['tmp_name'] ) && is_string( $file['tmp_name'] )
+			&& '' !== $file['tmp_name'] && is_readable( $file['tmp_name'] )
+			&& function_exists( 'mime_content_type' ) ) {
+			$mime     = mime_content_type( $file['tmp_name'] );
+			$detected = is_string( $mime ) ? strtolower( $mime ) : '';
+		}
+
+		$dangerous = array(
+			'application/x-httpd-php',
+			'application/x-php',
+			'text/x-php',
+			'text/html',
+			'application/xhtml+xml',
+			'application/x-executable',
+			'application/x-sh',
+		);
+
+		foreach ( array( $declared, $detected ) as $mime ) {
+			if ( '' !== $mime && in_array( $mime, $dangerous, true ) ) {
+				return array(
+					'rule'     => 'waf_upload_mime_mismatch',
+					'category' => 'upload',
+					'param'    => 'file',
+				);
+			}
+		}
+
+		// Detected family completely different from the claim
+		// (e.g. a text file renamed to .png). octet-stream
+		// means "unknown" and is not evidence either way.
+		if ( '' !== $detected && 'application/octet-stream' !== $detected
+			&& 0 !== strpos( $detected, $expected[ $extension ] )
+			&& ! ( 'zip' === $extension && 'application/x-zip' === substr( $detected, 0, 17 ) ) ) {
+			return array(
+				'rule'     => 'waf_upload_mime_mismatch',
+				'category' => 'upload',
+				'param'    => 'file',
+			);
 		}
 
 		return null;
@@ -592,14 +1712,43 @@ class Waf {
 		// (php://input is empty for them anyway) and form-encoded
 		// bodies are already in $_POST. The body is inspected
 		// only — never output, stored or logged.
-		$raw_body = '';
+		$raw_body       = '';
+		$body_truncated = false;
+		$max_body       = self::max_body_bytes();
 		if ( in_array( $method, array( 'POST', 'PUT', 'PATCH', 'DELETE' ), true )
 			&& false === strpos( strtolower( $content_type ), 'multipart/' ) ) {
-			$body = file_get_contents( 'php://input', false, null, 0, self::MAX_BODY_LENGTH );
+			// Read one byte past the limit so an oversized
+			// body is detected (waf_oversized) rather than
+			// silently partially inspected.
+			$body = file_get_contents( 'php://input', false, null, 0, $max_body + 1 );
 			if ( is_string( $body ) ) {
-				$raw_body = $body;
+				$body_truncated = strlen( $body ) > $max_body;
+				$raw_body       = substr( $body, 0, $max_body );
 			}
 		}
+
+		// Declared body size, for oversized detection when the
+		// body itself is not read (e.g. form-encoded posts).
+		// phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Cast to int and compared to the inspection limit only.
+		$content_length = isset( $_SERVER['CONTENT_LENGTH'] ) ? (int) $_SERVER['CONTENT_LENGTH'] : 0;
+
+		// Uploaded file names only (never contents), for the
+		// cheap filename check in evaluate().
+		$file_names = array();
+		// phpcs:disable WordPress.Security.NonceVerification.Missing -- Read-only inspection of file names; a nonce cannot exist on attacker requests.
+		if ( isset( $_FILES ) && is_array( $_FILES ) ) {
+			foreach ( $_FILES as $upload ) {
+				if ( is_array( $upload ) && isset( $upload['name'] ) ) {
+					$names = is_array( $upload['name'] ) ? $upload['name'] : array( $upload['name'] );
+					foreach ( $names as $name ) {
+						if ( is_string( $name ) && count( $file_names ) < 20 ) {
+							$file_names[] = substr( $name, 0, 255 );
+						}
+					}
+				}
+			}
+		}
+		// phpcs:enable WordPress.Security.NonceVerification.Missing
 
 		return array(
 			'uri'                => $uri,
@@ -607,6 +1756,9 @@ class Waf {
 			// phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized,WordPress.Security.NonceVerification.Missing -- Read-only inspection; a nonce cannot exist on attacker requests. Values are never output or stored.
 			'post'               => isset( $_POST ) && is_array( $_POST ) ? wp_unslash( $_POST ) : array(), // phpcs:ignore WordPress.Security.NonceVerification.Missing -- See above.
 			'raw_body'           => $raw_body,
+			'body_truncated'     => $body_truncated,
+			'content_length'     => $content_length,
+			'files'              => $file_names,
 			'content_type'       => $content_type,
 			// phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Matched against scanner names only; never output or stored.
 			'user_agent'         => isset( $_SERVER['HTTP_USER_AGENT'] ) ? substr( (string) wp_unslash( $_SERVER['HTTP_USER_AGENT'] ), 0, 512 ) : '',
@@ -632,13 +1784,14 @@ class Waf {
 	 * @param bool                $search_exempt  Front-end GET search: s exempt from SQLi/LFI.
 	 * @param bool                $woo_context    WooCommerce context: checkout fields RCE/LFI only.
 	 * @param bool                $content_relief Editor content/title/excerpt fields skipped.
+	 * @param string              $path           Request path, for exclusions.
 	 * @return array<string,string>|null
 	 */
-	private function scan_params( array $params, array $categories, $scan_keys = false, $search_exempt = false, $woo_context = false, $content_relief = false ) {
+	private function scan_params( array $params, array $categories, $scan_keys = false, $search_exempt = false, $woo_context = false, $content_relief = false, $path = '' ) {
 		$leaves = array();
 		$this->collect_leaves( $params, $leaves );
 
-		return $this->scan_leaves( $leaves, $categories, $scan_keys, $search_exempt, $woo_context, $content_relief );
+		return $this->scan_leaves( $leaves, $categories, $scan_keys, $search_exempt, $woo_context, $content_relief, $path );
 	}
 
 	/**
@@ -650,9 +1803,10 @@ class Waf {
 	 * @param bool                            $search_exempt  Search-parameter relief.
 	 * @param bool                            $woo_context    Checkout-field relief.
 	 * @param bool                            $content_relief Editor content-field relief.
+	 * @param string                          $path           Request path, for exclusions.
 	 * @return array<string,string>|null
 	 */
-	private function scan_leaves( array $leaves, array $categories, $scan_keys = false, $search_exempt = false, $woo_context = false, $content_relief = false ) {
+	private function scan_leaves( array $leaves, array $categories, $scan_keys = false, $search_exempt = false, $woo_context = false, $content_relief = false, $path = '' ) {
 		if ( count( $leaves ) > self::MAX_PARAMS ) {
 			// First 100 + last 100: front-padding a request with
 			// clean fields cannot push the payload out of the
@@ -695,9 +1849,20 @@ class Waf {
 				$leaf_categories = array_values( array_intersect( $leaf_categories, array( 'rce', 'lfi' ) ) );
 			}
 
-			$hit = self::match_rules( self::normalize( $text, self::MAX_VALUE_LENGTH + 200 ), $leaf_categories );
+			$param      = isset( $leaf['top_key'] ) ? (string) $leaf['top_key'] : (string) $leaf['key'];
+			$normalized = self::normalize( $text, self::MAX_VALUE_LENGTH + 200 );
+			$hit        = self::match_rules(
+				$normalized,
+				$leaf_categories,
+				$this->excluded_rule_ids( $path, $param )
+			);
+
+			if ( null === $hit ) {
+				$hit = $this->match_custom_rules( $normalized, $path, $param );
+			}
 
 			if ( null !== $hit ) {
+				$hit['param'] = $param;
 				return $hit;
 			}
 		}
@@ -723,10 +1888,11 @@ class Waf {
 	 * @param string[] $categories     Enabled categories.
 	 * @param bool     $woo_context    Checkout-field relief.
 	 * @param bool     $content_relief Editor content-field relief.
+	 * @param string   $path           Request path, for exclusions.
 	 * @return array<string,string>|null
 	 */
-	private function scan_raw_body( $raw_body, $content_type, array $categories, $woo_context, $content_relief ) {
-		$body    = substr( $raw_body, 0, self::MAX_BODY_LENGTH );
+	private function scan_raw_body( $raw_body, $content_type, array $categories, $woo_context, $content_relief, $path = '' ) {
+		$body    = substr( $raw_body, 0, self::max_body_bytes() );
 		$trimmed = ltrim( $body );
 		$is_json = false !== strpos( $content_type, 'json' )
 			|| ( '' !== $trimmed && ( '{' === $trimmed[0] || '[' === $trimmed[0] ) );
@@ -737,21 +1903,25 @@ class Waf {
 			$decoded = json_decode( $body, true, 64 );
 
 			if ( is_array( $decoded ) ) {
-				return $this->scan_params( $decoded, $categories, true, false, $woo_context, $content_relief );
+				return $this->scan_params( $decoded, $categories, true, false, $woo_context, $content_relief, $path );
 			}
 
 			if ( is_string( $decoded ) ) {
-				return self::match_rules( self::normalize( $decoded ), $categories );
+				$hit = self::match_rules( self::normalize( $decoded ), $categories, $this->excluded_rule_ids( $path, '' ) );
+				return null !== $hit ? $hit : $this->match_custom_rules( self::normalize( $decoded ), $path, '' );
 			}
 
 			// Parse failure: inspect the raw text, bounded,
 			// with sensitive assignments removed.
 			$body = self::strip_sensitive_assignments( $body );
-			return self::match_rules_chunked( $body, $categories );
+			$hit  = self::match_rules_chunked( $body, $categories );
+			return null !== $hit && ! $this->is_excluded( $hit, $path )
+				? $hit
+				: $this->match_custom_rules( self::normalize( $body ), $path, '' );
 		}
 
 		if ( $is_xml ) {
-			return $this->scan_xml_body( $body, $categories, $woo_context, $content_relief );
+			return $this->scan_xml_body( $body, $categories, $woo_context, $content_relief, $path );
 		}
 
 		// Plain text / form-encoded without parsed params.
@@ -759,11 +1929,14 @@ class Waf {
 			$parsed = array();
 			parse_str( $body, $parsed );
 			if ( ! empty( $parsed ) ) {
-				return $this->scan_params( $parsed, $categories, true, false, $woo_context, $content_relief );
+				return $this->scan_params( $parsed, $categories, true, false, $woo_context, $content_relief, $path );
 			}
 		}
 
-		return self::match_rules_chunked( self::strip_sensitive_assignments( $body ), $categories );
+		$hit = self::match_rules_chunked( self::strip_sensitive_assignments( $body ), $categories );
+		return null !== $hit && ! $this->is_excluded( $hit, $path )
+			? $hit
+			: $this->match_custom_rules( self::normalize( self::strip_sensitive_assignments( $body ) ), $path, '' );
 	}
 
 	/**
@@ -773,9 +1946,10 @@ class Waf {
 	 * @param string[] $categories     Enabled categories.
 	 * @param bool     $woo_context    Checkout-field relief.
 	 * @param bool     $content_relief Editor content-field relief.
+	 * @param string   $path           Request path, for exclusions.
 	 * @return array<string,string>|null
 	 */
-	private function scan_xml_body( $body, array $categories, $woo_context, $content_relief ) {
+	private function scan_xml_body( $body, array $categories, $woo_context, $content_relief, $path = '' ) {
 		// XML-RPC struct members: drop whole members whose name
 		// is a sensitive field (e.g. the password member), so
 		// the value under <string> is never scanned.
@@ -792,7 +1966,7 @@ class Waf {
 		// XXE probe (file:///etc/passwd etc.) is still caught.
 		if ( 1 === preg_match( '/<!DOCTYPE|<!ENTITY/i', $body ) ) {
 			$hit = self::match_rules_chunked( self::strip_sensitive_assignments( $body ), $categories );
-			if ( null !== $hit ) {
+			if ( null !== $hit && ! $this->is_excluded( $hit, $path ) ) {
 				return $hit;
 			}
 		}
@@ -848,10 +2022,11 @@ class Waf {
 		if ( empty( $leaves ) ) {
 			// Nothing extractable (e.g. payload split by tags):
 			// fall back to bounded raw-text scanning.
-			return self::match_rules_chunked( self::strip_sensitive_assignments( $body ), $categories );
+			$hit = self::match_rules_chunked( self::strip_sensitive_assignments( $body ), $categories );
+			return null !== $hit && ! $this->is_excluded( $hit, $path ) ? $hit : null;
 		}
 
-		return $this->scan_leaves( $leaves, $categories, true, false, $woo_context, $content_relief );
+		return $this->scan_leaves( $leaves, $categories, true, false, $woo_context, $content_relief, $path );
 	}
 
 	/**
@@ -1013,11 +2188,12 @@ class Waf {
 	/**
 	 * First rule matching normalized text, or null.
 	 *
-	 * @param string   $text       Normalized text.
-	 * @param string[] $categories Categories to test.
+	 * @param string   $text              Normalized text.
+	 * @param string[] $categories        Categories to test.
+	 * @param string[] $excluded_rule_ids Rule IDs excluded for this context.
 	 * @return array<string,string>|null
 	 */
-	private static function match_rules( $text, array $categories ) {
+	private static function match_rules( $text, array $categories, array $excluded_rule_ids = array() ) {
 		if ( '' === $text ) {
 			return null;
 		}
@@ -1030,6 +2206,9 @@ class Waf {
 			}
 
 			foreach ( $rules[ $category ] as $rule_id => $pattern ) {
+				if ( in_array( $rule_id, $excluded_rule_ids, true ) ) {
+					continue;
+				}
 				if ( 1 === preg_match( $pattern, $text ) ) {
 					return array(
 						'rule'     => $rule_id,
@@ -1396,7 +2575,14 @@ class Waf {
 	 * @return void
 	 */
 	private function record_hit( array $hit, array $request, $mode ) {
-		$this->record_stat( 'block' === $mode ? 'blocked' : 'monitored' );
+		$blocks = 'block' === $mode
+			&& ( ! isset( $hit['action'] ) || 'monitor' !== $hit['action'] );
+
+		$this->record_stat( $blocks ? 'blocked' : 'monitored' );
+
+		if ( 'learning' === $mode ) {
+			$this->record_learning( $hit, $request );
+		}
 
 		$ip = isset( $request['ip'] ) && is_string( $request['ip'] ) ? $request['ip'] : '';
 
@@ -1414,7 +2600,7 @@ class Waf {
 		// Untranslated category key: see wp_die note above.
 		$label = $hit['category'];
 
-		if ( 'block' === $mode ) {
+		if ( $blocks ) {
 			$description = sprintf(
 				'WAF blocked request: rule %1$s (%2$s) on path %3$s from IP %4$s.',
 				$hit['rule'],
@@ -1425,13 +2611,32 @@ class Waf {
 			$event       = 'waf_blocked';
 		} else {
 			$description = sprintf(
-				'WAF monitor: request matching rule %1$s (%2$s) on path %3$s from IP %4$s was allowed (monitor mode).',
+				'WAF %1$s: request matching rule %2$s (%3$s) on path %4$s from IP %5$s was allowed (%1$s mode).',
+				$mode,
 				$hit['rule'],
 				$label,
 				$path,
 				'' !== $ip ? $ip : 'unknown'
 			);
 			$event       = 'waf_monitored';
+		}
+
+		// Prefer the specific event types once the activity
+		// log knows them; until then the generic WAF events
+		// carry the rule ID in the description, so nothing is
+		// lost and no unknown event is silently dropped.
+		$specific = array(
+			'waf_oversized'  => 'waf_oversized',
+			'waf_rate_limit' => 'waf_rate_limited',
+		);
+		if ( isset( $specific[ $hit['rule'] ] )
+			&& ActivityLog::is_known_event_type( $specific[ $hit['rule'] ] ) ) {
+			$event = $specific[ $hit['rule'] ];
+		} elseif ( 'learning' === $mode && ActivityLog::is_known_event_type( 'waf_learning' ) ) {
+			$event = 'waf_learning';
+		} elseif ( 'upload' === $hit['category'] && $blocks
+			&& ActivityLog::is_known_event_type( 'waf_upload_blocked' ) ) {
+			$event = 'waf_upload_blocked';
 		}
 
 		( new ActivityLog() )->log(

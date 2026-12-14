@@ -32,6 +32,7 @@ class Deactivator {
 		'abss_vulnerability_check',
 		'abss_prune_activity_log',
 		'abss_weekly_report',
+		'abss_cf_ranges_update',
 	);
 
 	/**

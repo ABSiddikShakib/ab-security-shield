@@ -41,6 +41,7 @@ foreach ( $GLOBALS['abss_test_hooks']['plugins_loaded'] as $callback ) {
 use ABSecurityShield\Settings;
 use ABSecurityShield\LoginProtection;
 use ABSecurityShield\Admin\LockoutsPage;
+use ABSecurityShield\SessionManager;
 
 check( 'authenticate filter registered at priority 30', 30 === $GLOBALS['abss_test_filters']['authenticate'][0]['priority'] );
 check( 'wp_login_failed hook registered', isset( $GLOBALS['abss_test_hooks']['wp_login_failed'] ) );
@@ -74,6 +75,9 @@ $now        = time();
 $protection = new LoginProtection(
 	static function () use ( &$now ) {
 		return $now;
+	},
+	static function ( $seconds ) {
+		// No real sleep in tests.
 	}
 );
 $bad_password = new WP_Error( 'incorrect_password', 'The password you entered is incorrect.' );
@@ -212,7 +216,7 @@ $GLOBALS['abss_test_can'] = true;
 
 // --- M3 regression (2.0.1): atomic increment caps at maximum --------------
 $_SERVER['REMOTE_ADDR'] = '203.0.113.200';
-$atomic                 = new LoginProtection();
+$atomic                 = new LoginProtection( null, static function ( $seconds ) {} );
 for ( $i = 0; $i < 12; $i++ ) {
 	$atomic->record_failure( 'atomic-user', new WP_Error( 'incorrect_password', 'nope' ) );
 }
@@ -239,7 +243,7 @@ check(
 // --- 2.0.2 regression: max=5 locks on the 5th failure, not 4th -------------
 Settings::update( array( 'login_max_attempts' => 5 ) );
 $_SERVER['REMOTE_ADDR'] = '203.0.113.201';
-$five = new LoginProtection();
+$five = new LoginProtection( null, static function ( $seconds ) {} );
 for ( $i = 0; $i < 4; $i++ ) {
 	$five->record_failure( 'five-user', new WP_Error( 'incorrect_password', 'nope' ) );
 }
@@ -258,7 +262,7 @@ Settings::update( array(
 ) );
 $_SERVER['REMOTE_ADDR'] = '203.0.113.210';
 $dist_now = time();
-$dist = new LoginProtection( static function () use ( &$dist_now ) { return $dist_now; } );
+$dist = new LoginProtection( static function () use ( &$dist_now ) { return $dist_now; }, static function ( $seconds ) {} );
 // Username rotation: 6 different usernames, none hits per-user max 5.
 for ( $i = 1; $i <= 6; $i++ ) {
 	$dist->record_failure( 'rotated-user-' . $i, $bad_password );
@@ -315,6 +319,158 @@ for ( $i = 1; $i <= 10; $i++ ) {
 check( 'per-IP limit disabled at 0', ! $dist->is_ip_locked( '203.0.113.214' ) );
 Settings::update( array( 'login_ip_max_failures' => 20 ) );
 $_SERVER['REMOTE_ADDR'] = '203.0.113.10';
+
+
+// --- Batch C: progressive delay, CAPTCHA, stuffing, suspicious login -------
+check( 'delay cap is 5 seconds', 5 === LoginProtection::delay_seconds( 99 ) );
+check( 'delay scales with failures', 3 === LoginProtection::delay_seconds( 3 ) );
+check( 'delay never negative', 0 === LoginProtection::delay_seconds( -2 ) );
+
+Settings::update( array(
+	'login_protection_enabled' => true,
+	'login_max_attempts'       => 5,
+	'login_lockout_minutes'    => 15,
+	'login_ip_max_failures'    => 20,
+	'login_allowlist'          => array(),
+) );
+$c_now  = time();
+$delays = array();
+$cp     = new LoginProtection(
+	static function () use ( &$c_now ) { return $c_now; },
+	static function ( $seconds ) use ( &$delays ) { $delays[] = $seconds; }
+);
+$_SERVER['REMOTE_ADDR'] = '203.0.113.220';
+$cp->record_failure( 'captcha-user', $bad_password );
+$cp->record_failure( 'captcha-user', $bad_password );
+check( 'progressive delay recorded 1s then 2s', array( 1, 2 ) === $delays );
+check( 'captcha not required below 3 failures', ! $cp->captcha_required( '203.0.113.220', 'captcha-user' ) );
+$html = capture( array( $cp, 'render_captcha_field' ) );
+check( 'no captcha field below threshold', false === strpos( $html, 'abss_captcha_answer' ) );
+$cp->record_failure( 'captcha-user', $bad_password );
+check( 'captcha required after 3 failures from IP', $cp->captcha_required( '203.0.113.220', 'captcha-user' ) );
+$html = capture( array( $cp, 'render_captcha_field' ) );
+check( 'captcha math question rendered', 1 === preg_match( '/what is (\d+) \+ (\d+)\?/', $html, $qm ) );
+check( 'captcha honeypot rendered', false !== strpos( $html, 'name="abss_website"' ) );
+preg_match( '/name="abss_captcha_token" value="([^"]+)"/', $html, $tm );
+preg_match( '/name="abss_captcha_signature" value="([^"]+)"/', $html, $sm );
+// Wrong answer rejected on form submission.
+$_POST = array(
+	'log'                      => 'captcha-user',
+	'abss_captcha_token'       => $tm[1],
+	'abss_captcha_signature'   => $sm[1],
+	'abss_captcha_answer'      => (string) ( (int) $qm[1] + (int) $qm[2] + 1 ),
+	'abss_website'             => '',
+);
+$result = $cp->check_authentication( $fake_user, 'captcha-user', 'correct-password' );
+check( 'wrong captcha answer rejected', $result instanceof WP_Error && 'abss_captcha_failed' === $result->get_error_code() );
+// Correct answer passes; challenge is single-use.
+$html = capture( array( $cp, 'render_captcha_field' ) );
+preg_match( '/what is (\d+) \+ (\d+)\?/', $html, $qm );
+preg_match( '/name="abss_captcha_token" value="([^"]+)"/', $html, $tm );
+preg_match( '/name="abss_captcha_signature" value="([^"]+)"/', $html, $sm );
+$_POST = array(
+	'log'                      => 'captcha-user',
+	'abss_captcha_token'       => $tm[1],
+	'abss_captcha_signature'   => $sm[1],
+	'abss_captcha_answer'      => (string) ( (int) $qm[1] + (int) $qm[2] ),
+	'abss_website'             => '',
+);
+check( 'correct captcha answer passes', $fake_user === $cp->check_authentication( $fake_user, 'captcha-user', 'correct-password' ) );
+$result = $cp->check_authentication( $fake_user, 'captcha-user', 'correct-password' );
+check( 'captcha challenge single-use', $result instanceof WP_Error && 'abss_captcha_failed' === $result->get_error_code() );
+// Honeypot filled rejects even with a fresh correct answer.
+$html = capture( array( $cp, 'render_captcha_field' ) );
+preg_match( '/what is (\d+) \+ (\d+)\?/', $html, $qm );
+preg_match( '/name="abss_captcha_token" value="([^"]+)"/', $html, $tm );
+preg_match( '/name="abss_captcha_signature" value="([^"]+)"/', $html, $sm );
+$_POST = array(
+	'username'                 => 'captcha-user',
+	'abss_captcha_token'       => $tm[1],
+	'abss_captcha_signature'   => $sm[1],
+	'abss_captcha_answer'      => (string) ( (int) $qm[1] + (int) $qm[2] ),
+	'abss_website'             => 'http://spam.example',
+);
+$result = $cp->check_authentication( $fake_user, 'captcha-user', 'correct-password' );
+check( 'filled honeypot rejected (Woo form shape)', $result instanceof WP_Error && 'abss_captcha_failed' === $result->get_error_code() );
+// API-style auth (no form fields) is not captcha-challenged.
+$_POST = array();
+check( 'non-form auth not captcha challenged', $fake_user === $cp->check_authentication( $fake_user, 'captcha-user', 'correct-password' ) );
+// captcha_after = 0 disables.
+$opts = get_option( Settings::OPTION_NAME );
+$opts['login_captcha_after'] = 0;
+update_option( Settings::OPTION_NAME, $opts );
+check( 'captcha disabled at 0', ! $cp->captcha_required( '203.0.113.220', 'captcha-user' ) );
+unset( $opts['login_captcha_after'] );
+update_option( Settings::OPTION_NAME, $opts );
+// Progressive delay can be switched off.
+$opts['login_progressive_delay'] = false;
+update_option( Settings::OPTION_NAME, $opts );
+$delays_before = count( $delays );
+$cp->record_failure( 'delay-off-user', $bad_password );
+check( 'progressive delay off means no wait', count( $delays ) === $delays_before );
+unset( $opts['login_progressive_delay'] );
+update_option( Settings::OPTION_NAME, $opts );
+
+// Credential stuffing: many usernames from one IP.
+$stuffing_actions = static function ( $subject ) {
+	return count( array_filter(
+		$GLOBALS['abss_test_actions_fired'],
+		static function ( $a ) use ( $subject ) {
+			return 'abss_credential_stuffing_detected' === $a[0] && $subject === $a[1][0];
+		}
+	) );
+};
+$_SERVER['REMOTE_ADDR'] = '203.0.113.221';
+for ( $i = 1; $i <= 9; $i++ ) {
+	$cp->record_failure( 'stuffed-name-' . $i, $bad_password );
+}
+check( 'stuffing not flagged at 9 usernames', 0 === $stuffing_actions( 'ip:203.0.113.221' ) );
+$cp->record_failure( 'stuffed-name-10', $bad_password );
+check( 'stuffing flagged at 10 usernames from one IP', 1 === $stuffing_actions( 'ip:203.0.113.221' ) );
+$cp->record_failure( 'stuffed-name-11', $bad_password );
+check( 'stuffing alert deduplicated per hour', 1 === $stuffing_actions( 'ip:203.0.113.221' ) );
+// Credential stuffing: many IPs against one account.
+for ( $i = 1; $i <= 9; $i++ ) {
+	$_SERVER['REMOTE_ADDR'] = '198.51.100.' . $i;
+	$cp->record_failure( 'stuffed-account', $bad_password );
+}
+check( 'stuffing not flagged at 9 IPs per account', 0 === $stuffing_actions( 'account:stuffed-account' ) );
+$_SERVER['REMOTE_ADDR'] = '198.51.100.10';
+$cp->record_failure( 'stuffed-account', $bad_password );
+check( 'stuffing flagged at 10 IPs per account', 1 === $stuffing_actions( 'account:stuffed-account' ) );
+
+// Suspicious admin login: new IP+UA combo alerts, trusted device suppresses.
+$suspicious_actions = static function () {
+	return count( array_filter(
+		$GLOBALS['abss_test_actions_fired'],
+		static function ( $a ) { return 'abss_suspicious_login' === $a[0]; }
+	) );
+};
+$boss = (object) array( 'ID' => 42, 'user_login' => 'boss', 'roles' => array( 'administrator' ) );
+$_SERVER['HTTP_USER_AGENT'] = 'TestBrowser/1.0';
+$_SERVER['REMOTE_ADDR']     = '203.0.113.222';
+$before_suspicious = $suspicious_actions();
+$cp->record_success( 'boss', $boss );
+check( 'first admin combo seeds silently', $before_suspicious === $suspicious_actions() );
+$cp->record_success( 'boss', $boss );
+check( 'known admin combo does not alert', $before_suspicious === $suspicious_actions() );
+$_SERVER['REMOTE_ADDR'] = '203.0.113.223';
+$cp->record_success( 'boss', $boss );
+check( 'new IP combo alerts', $before_suspicious + 1 === $suspicious_actions() );
+$known_meta = get_user_meta( 42, SessionManager::META_KNOWN_LOGINS, true );
+check( 'raw user agent never stored', false === strpos( implode( ',', (array) $known_meta ), 'TestBrowser' ) );
+$trusted_token = ( new SessionManager( static function () use ( &$c_now ) { return $c_now; } ) )->issue_trusted_device( 42 );
+$_COOKIE[ SessionManager::COOKIE_NAME ] = $trusted_token;
+$_SERVER['REMOTE_ADDR'] = '203.0.113.224';
+$cp->record_success( 'boss', $boss );
+check( 'trusted device suppresses suspicious alert', $before_suspicious + 1 === $suspicious_actions() );
+unset( $_COOKIE[ SessionManager::COOKIE_NAME ] );
+$_SERVER['REMOTE_ADDR'] = '203.0.113.225';
+$cp->record_success( 'boss', $boss );
+check( 'without trusted cookie new combo alerts again', $before_suspicious + 2 === $suspicious_actions() );
+unset( $_SERVER['HTTP_USER_AGENT'] );
+$_SERVER['REMOTE_ADDR'] = '203.0.113.10';
+$_POST = array();
 
 
 echo $failures ? "\n{$failures} failure(s)\n" : "\nAll login protection tests passed.\n";

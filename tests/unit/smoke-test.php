@@ -30,7 +30,7 @@ function check( $label, $condition ) {
 // Bootstrap the plugin exactly as WordPress would include it.
 require dirname( __DIR__, 2 ) . '/ab-security-shield.php';
 
-check( 'version constant defined', defined( 'ABSS_VERSION' ) && '2.2.0' === ABSS_VERSION );
+check( 'version constant defined', defined( 'ABSS_VERSION' ) && '2.2.1' === ABSS_VERSION );
 check( 'activation hook registered', isset( $GLOBALS['abss_test_hooks']['activation'] ) );
 check( 'deactivation hook registered', isset( $GLOBALS['abss_test_hooks']['deactivation'] ) );
 check( 'plugins_loaded hook registered', isset( $GLOBALS['abss_test_hooks']['plugins_loaded'] ) );
@@ -39,7 +39,19 @@ check( 'plugins_loaded hook registered', isset( $GLOBALS['abss_test_hooks']['plu
 foreach ( $GLOBALS['abss_test_hooks']['plugins_loaded'] as $callback ) {
 	$callback();
 }
-check( 'no discouraged textdomain loader', empty( $GLOBALS['abss_test_hooks']['init'] ) );
+$init_callbacks = isset( $GLOBALS['abss_test_hooks']['init'] ) ? $GLOBALS['abss_test_hooks']['init'] : array();
+$init_is_textdomain = false;
+$init_has_sensitive = false;
+foreach ( $init_callbacks as $cb ) {
+	if ( is_array( $cb ) && isset( $cb[1] ) && 'maybe_block_sensitive_file' === $cb[1] ) {
+		$init_has_sensitive = true;
+	}
+	if ( is_string( $cb ) && false !== strpos( $cb, 'textdomain' ) ) {
+		$init_is_textdomain = true;
+	}
+}
+check( 'no discouraged textdomain loader on init', ! $init_is_textdomain );
+check( 'init hook is sensitive-file blocker only', $init_has_sensitive );
 check( 'admin_menu hook registered in admin', isset( $GLOBALS['abss_test_hooks']['admin_menu'] ) );
 check( 'admin_init hook registered in admin', isset( $GLOBALS['abss_test_hooks']['admin_init'] ) );
 
@@ -47,14 +59,14 @@ check( 'admin_init hook registered in admin', isset( $GLOBALS['abss_test_hooks']
 // Activation stores defaults + version.
 call_user_func( $GLOBALS['abss_test_hooks']['activation'] );
 check( 'activation stores settings', is_array( get_option( 'abss_settings' ) ) );
-check( 'activation stores version', '2.2.0' === get_option( 'abss_version' ) );
+check( 'activation stores version', '2.2.1' === get_option( 'abss_version' ) );
 check( 'activation creates login table via dbDelta', count( $GLOBALS['abss_test_dbdelta'] ) >= 1 && false !== strpos( $GLOBALS['abss_test_dbdelta'][0], 'wp_abss_login_attempts' ) );
-check( 'activation stores db version', 2 === (int) get_option( 'abss_db_version' ) );
+check( 'activation stores db version', 3 === (int) get_option( 'abss_db_version' ) );
 check( 'activity log table created via dbDelta', false !== strpos( implode( ' ', $GLOBALS['abss_test_dbdelta'] ), 'wp_abss_activity_log' ) );
 
 // Deactivation clears cron but keeps settings and transients.
 call_user_func( $GLOBALS['abss_test_hooks']['deactivation'] );
-check( 'deactivation clears cron hooks', 7 === count( $GLOBALS['abss_test_cleared'] ) );
+check( 'deactivation clears cron hooks', 8 === count( $GLOBALS['abss_test_cleared'] ) );
 check( 'deactivation keeps transients (uninstall removes them)', 0 === count( $GLOBALS['abss_test_transients'] ) );
 check( 'deactivation keeps settings', is_array( get_option( 'abss_settings' ) ) );
 

@@ -17,6 +17,17 @@
  * Accepted values then pass through Settings::sanitize()
  * like every other write. The current API key is kept.
  *
+ * Signed exports (format 2): the payload carries an
+ * HMAC-SHA256 signature over its canonical JSON, keyed
+ * from the site salts. Import verifies the signature
+ * before anything else: tampered and unsigned exports are
+ * rejected, including pre-signing format-1 exports.
+ * Consequence, deliberately strict: an export only
+ * verifies on the site that made it (same salts), so this
+ * is same-site recovery, not a cross-site move format,
+ * and rotating salts invalidates old exports. Re-export
+ * after either change instead of weakening verification.
+ *
  * Capability/nonce checks belong to the admin handlers.
  *
  * @package ABSecurityShield
@@ -39,7 +50,7 @@ class SettingsTransfer {
 	/**
 	 * Export format version.
 	 */
-	const FORMAT_VERSION = 1;
+	const FORMAT_VERSION = 2;
 
 	/**
 	 * Maximum accepted import size in bytes.
@@ -52,6 +63,11 @@ class SettingsTransfer {
 	 * @var string[]
 	 */
 	const SECRET_KEYS = array( 'vulnerability_api_key' );
+
+	/**
+	 * Signature algorithm identifier stored in exports.
+	 */
+	const SIGNATURE_ALGORITHM = 'HMAC-SHA256';
 
 	/**
 	 * Clock callback. Injectable for tests.
@@ -76,19 +92,94 @@ class SettingsTransfer {
 	 */
 	public function build_export() {
 		$settings = Settings::all();
-		foreach ( self::SECRET_KEYS as $key ) {
-			unset( $settings[ $key ] );
+		foreach ( array_keys( $settings ) as $key ) {
+			// Belt and braces: named secret keys plus any
+			// key that merely looks secret-bearing never
+			// leave the site, even if a future setting is
+			// added before this list is updated.
+			if ( in_array( $key, self::SECRET_KEYS, true ) || self::looks_secret_key( $key ) ) {
+				unset( $settings[ $key ] );
+			}
 		}
 
-		return array(
-			'format'         => self::FORMAT,
-			'format_version' => self::FORMAT_VERSION,
-			'exported_at'    => gmdate( 'Y-m-d\TH:i:s\Z', $this->now() ),
-			'site_url'       => home_url( '/' ),
-			'plugin_version' => defined( 'ABSS_VERSION' ) ? ABSS_VERSION : '',
-			'settings'       => $settings,
-			'scan_state'     => $this->scan_state_summary(),
+		$payload = array(
+			'format'              => self::FORMAT,
+			'format_version'      => self::FORMAT_VERSION,
+			'exported_at'         => gmdate( 'Y-m-d\TH:i:s\Z', $this->now() ),
+			'site_url'            => home_url( '/' ),
+			'plugin_version'      => defined( 'ABSS_VERSION' ) ? ABSS_VERSION : '',
+			'settings'            => $settings,
+			'scan_state'          => $this->scan_state_summary(),
+			'signature_algorithm' => self::SIGNATURE_ALGORITHM,
 		);
+
+		$payload['signature'] = self::sign_payload( $payload );
+
+		return $payload;
+	}
+
+	/**
+	 * Whether a settings key name looks secret-bearing.
+	 *
+	 * @param string $key Setting key.
+	 * @return bool
+	 */
+	private static function looks_secret_key( $key ) {
+		return 1 === preg_match( '/(api[_-]?key|secret|token|password|passwd|private[_-]?key)/i', (string) $key );
+	}
+
+	/**
+	 * HMAC-SHA256 over the canonical JSON of a payload
+	 * without its signature field, keyed from the salts.
+	 * The signature itself is never an input.
+	 *
+	 * @param array<string,mixed> $payload Export payload.
+	 * @return string Hex signature.
+	 */
+	public static function sign_payload( array $payload ) {
+		unset( $payload['signature'] );
+
+		$key = hash( 'sha256', wp_salt( 'auth' ) . '|' . wp_salt( 'secure_auth' ) . '|abss-settings-export', true );
+
+		return hash_hmac( 'sha256', self::canonical_json( $payload ), $key );
+	}
+
+	/**
+	 * Canonical JSON: associative keys sorted recursively,
+	 * list order preserved, so signing and verifying agree
+	 * after a JSON round trip.
+	 *
+	 * @param mixed $value Value to encode.
+	 * @return string
+	 */
+	private static function canonical_json( $value ) {
+		$json = wp_json_encode( self::canonicalise( $value ) );
+
+		return is_string( $json ) ? $json : '';
+	}
+
+	/**
+	 * Recursively sort associative arrays by key.
+	 *
+	 * @param mixed $value Value to canonicalise.
+	 * @return mixed
+	 */
+	private static function canonicalise( $value ) {
+		if ( ! is_array( $value ) ) {
+			return $value;
+		}
+
+		$is_list = array_keys( $value ) === range( 0, count( $value ) - 1 );
+
+		if ( ! $is_list ) {
+			ksort( $value );
+		}
+
+		foreach ( $value as $key => $item ) {
+			$value[ $key ] = self::canonicalise( $item );
+		}
+
+		return $value;
 	}
 
 	/**
@@ -157,7 +248,7 @@ class SettingsTransfer {
 			'changes'  => array(),
 		);
 
-		$json = (string) $json;
+		$json = is_string( $json ) ? $json : '';
 		if ( '' === trim( $json ) ) {
 			$result['errors'][] = __( 'No import data was provided. Paste the export JSON or choose the export file.', 'ab-security-shield' );
 			return $result;
@@ -181,6 +272,18 @@ class SettingsTransfer {
 			$result['errors'][] = __( 'This export was made by a newer version of the plugin. Update the plugin first, then import.', 'ab-security-shield' );
 			return $result;
 		}
+		if ( ! isset( $decoded['signature'] ) || ! is_string( $decoded['signature'] ) || '' === $decoded['signature'] ) {
+			$result['errors'][] = __( 'This export is not signed. Unsigned exports are rejected; create a fresh export on this site and import that.', 'ab-security-shield' );
+			return $result;
+		}
+		if ( isset( $decoded['signature_algorithm'] ) && self::SIGNATURE_ALGORITHM !== $decoded['signature_algorithm'] ) {
+			$result['errors'][] = __( 'This export uses an unknown signature algorithm and was rejected.', 'ab-security-shield' );
+			return $result;
+		}
+		if ( ! hash_equals( self::sign_payload( $decoded ), $decoded['signature'] ) ) {
+			$result['errors'][] = __( 'This export failed signature verification: it was changed after export, or it was made by a different site. The import was rejected and nothing was applied.', 'ab-security-shield' );
+			return $result;
+		}
 		if ( ! isset( $decoded['settings'] ) || ! is_array( $decoded['settings'] ) ) {
 			$result['errors'][] = __( 'The export contains no settings.', 'ab-security-shield' );
 			return $result;
@@ -191,7 +294,7 @@ class SettingsTransfer {
 		$enums    = Settings::enum_options();
 
 		foreach ( $incoming as $key => $value ) {
-			if ( in_array( $key, self::SECRET_KEYS, true ) ) {
+			if ( in_array( $key, self::SECRET_KEYS, true ) || self::looks_secret_key( $key ) ) {
 				$result['errors'][] = sprintf(
 					/* translators: %s: setting key name. */
 					__( 'Setting %s can never be imported (secrets stay on the site they belong to). Remove it and try again.', 'ab-security-shield' ),
@@ -320,8 +423,20 @@ class SettingsTransfer {
 				return false;
 			}
 			foreach ( $value as $item ) {
-				if ( ! is_string( $item ) ) {
+				// Lists of strings, plus WAF custom rules /
+				// exclusions (lists of string maps). Their
+				// contents are strictly validated by
+				// Settings::sanitize() via Waf sanitizers.
+				if ( is_string( $item ) ) {
+					continue;
+				}
+				if ( ! is_array( $item ) ) {
 					return false;
+				}
+				foreach ( $item as $sub_key => $sub_value ) {
+					if ( ! is_string( $sub_key ) || ! is_string( $sub_value ) ) {
+						return false;
+					}
 				}
 			}
 			return true;

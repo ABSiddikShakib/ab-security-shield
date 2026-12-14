@@ -45,7 +45,7 @@ class FileIntegrityPage {
 		<div class="wrap abss-wrap">
 			<h1><?php echo esc_html__( 'File Integrity', 'ab-security-shield' ); ?></h1>
 
-			<p><?php echo esc_html__( 'Compares WordPress core files against the official checksums published by WordPress.org for your exact version and locale. Only your WordPress version and locale are sent to WordPress.org. wp-content is not checked. This plugin reports findings only — it never repairs or deletes files.', 'ab-security-shield' ); ?></p>
+			<p><?php echo esc_html__( 'Compares WordPress core files against the official checksums published by WordPress.org for your exact version and locale. Only your WordPress version and locale are sent to WordPress.org. wp-content is not checked. This plugin reports findings only — it never repairs or deletes core files automatically. For a changed core file, reinstall WordPress from Dashboard > Updates or restore from a known-clean backup; quarantine (Malware Scan page) is for non-core files and refuses core-critical files and wp-config.php.', 'ab-security-shield' ); ?></p>
 
 			<?php if ( $just_ran ) : ?>
 				<div class="notice notice-info is-dismissible">
@@ -198,13 +198,41 @@ class FileIntegrityPage {
 							?>
 						</td>
 					</tr>
+					<tr>
+						<th scope="row"><?php echo esc_html__( 'Baseline signature (HMAC)', 'ab-security-shield' ); ?></th>
+						<td>
+							<?php
+							$hmac_status = isset( $summary['hmac_status'] ) ? (string) $summary['hmac_status'] : 'unsigned-legacy';
+							echo esc_html(
+								'valid' === $hmac_status
+									? __( 'Valid — manifest matches its signature.', 'ab-security-shield' )
+									: ( 'invalid' === $hmac_status
+										? __( 'INVALID — the stored baseline was modified outside this plugin, or site salts were rotated. Comparison is refused. If you rotated salts, recreate the baseline; otherwise treat this as a possible compromise.', 'ab-security-shield' )
+										: __( 'Unsigned (created before baseline signing). Please recreate the baseline so tampering can be detected.', 'ab-security-shield' ) )
+							);
+							?>
+						</td>
+					</tr>
+					<?php if ( ! empty( $summary['custom_rejected'] ) ) : ?>
+						<tr>
+							<th scope="row"><?php echo esc_html__( 'Rejected custom paths', 'ab-security-shield' ); ?></th>
+							<td>
+								<?php foreach ( (array) $summary['custom_rejected'] as $rejected ) : ?>
+									<code><?php echo esc_html( (string) $rejected['path'] ); ?></code> — <?php echo esc_html( (string) $rejected['reason'] ); ?><br />
+								<?php endforeach; ?>
+							</td>
+						</tr>
+					<?php endif; ?>
 					<?php if ( null !== $result ) : ?>
 						<tr>
 							<th scope="row"><?php echo esc_html__( 'Last comparison', 'ab-security-shield' ); ?></th>
 							<td>
 								<?php
-								/* translators: 1: comparison time, 2: changed count, 3: new count, 4: missing count. */
-								echo esc_html( sprintf( __( '%1$s — %2$d changed, %3$d new, %4$d missing since the baseline.', 'ab-security-shield' ), $this->format_time( (int) $result['checked_at'] ), (int) $result['counts']['changed'], (int) $result['counts']['new'], (int) $result['counts']['missing'] ) );
+								/* translators: 1: comparison time, 2: changed count, 3: new count, 4: missing count, 5: permission-changed count. */
+								echo esc_html( sprintf( __( '%1$s — %2$d changed, %3$d new, %4$d missing, %5$d permission-changed since the baseline.', 'ab-security-shield' ), $this->format_time( (int) $result['checked_at'] ), (int) $result['counts']['changed'], (int) $result['counts']['new'], (int) $result['counts']['missing'], isset( $result['counts']['permission_changed'] ) ? (int) $result['counts']['permission_changed'] : 0 ) );
+								if ( ! empty( $result['error'] ) ) {
+									echo ' ' . esc_html( (string) $result['error'] );
+								}
 								?>
 							</td>
 						</tr>
@@ -212,24 +240,32 @@ class FileIntegrityPage {
 				</tbody>
 			</table>
 
-			<?php if ( null !== $result && ( $result['counts']['changed'] + $result['counts']['new'] + $result['counts']['missing'] ) > 0 ) : ?>
+			<?php if ( null !== $result && ! empty( $result['custom_rejected'] ) ) : ?>
+				<div class="notice notice-warning"><p>
+					<?php echo esc_html__( 'Some custom monitored paths were rejected:', 'ab-security-shield' ); ?>
+					<?php foreach ( (array) $result['custom_rejected'] as $rejected ) : ?>
+						<code><?php echo esc_html( (string) $rejected['path'] ); ?></code> (<?php echo esc_html( (string) $rejected['reason'] ); ?>)
+					<?php endforeach; ?>
+				</p></div>
+			<?php endif; ?>
+			<?php if ( null !== $result && ( $result['counts']['changed'] + $result['counts']['new'] + $result['counts']['missing'] + ( isset( $result['counts']['permission_changed'] ) ? $result['counts']['permission_changed'] : 0 ) ) > 0 ) : ?>
 				<table class="widefat striped" style="max-width:900px;margin-top:12px;">
 					<thead>
 						<tr>
 							<th scope="col"><?php echo esc_html__( 'Component', 'ab-security-shield' ); ?></th>
 							<th scope="col"><?php echo esc_html__( 'Version (baseline → now)', 'ab-security-shield' ); ?></th>
-							<th scope="col"><?php echo esc_html__( 'Changed / new / missing', 'ab-security-shield' ); ?></th>
+							<th scope="col"><?php echo esc_html__( 'Changed / new / missing / permission-changed', 'ab-security-shield' ); ?></th>
 						</tr>
 					</thead>
 					<tbody>
 						<?php foreach ( $result['components'] as $component ) : ?>
-							<?php if ( 0 === $component['changed'] + $component['new'] + $component['missing'] && $component['version_before'] === $component['version_after'] ) : ?>
+							<?php if ( 0 === $component['changed'] + $component['new'] + $component['missing'] + ( isset( $component['permission_changed'] ) ? $component['permission_changed'] : 0 ) && $component['version_before'] === $component['version_after'] ) : ?>
 								<?php continue; ?>
 							<?php endif; ?>
 							<tr>
 								<td><?php echo esc_html( $component['type'] . ': ' . $component['slug'] ); ?></td>
 								<td><?php echo esc_html( ( '' !== $component['version_before'] ? $component['version_before'] : '—' ) . ' → ' . ( '' !== $component['version_after'] ? $component['version_after'] : '—' ) ); ?></td>
-								<td><?php echo esc_html( (int) $component['changed'] . ' / ' . (int) $component['new'] . ' / ' . (int) $component['missing'] ); ?></td>
+								<td><?php echo esc_html( (int) $component['changed'] . ' / ' . (int) $component['new'] . ' / ' . (int) $component['missing'] . ' / ' . ( isset( $component['permission_changed'] ) ? (int) $component['permission_changed'] : 0 ) ); ?></td>
 							</tr>
 						<?php endforeach; ?>
 					</tbody>
@@ -238,7 +274,11 @@ class FileIntegrityPage {
 				$this->render_findings( __( 'Changed since baseline', 'ab-security-shield' ), $result['findings']['changed'], (int) $result['counts']['changed'] );
 				$this->render_findings( __( 'New since baseline', 'ab-security-shield' ), $result['findings']['new'], (int) $result['counts']['new'] );
 				$this->render_findings( __( 'Missing since baseline', 'ab-security-shield' ), $result['findings']['missing'], (int) $result['counts']['missing'] );
+				if ( isset( $result['findings']['permission_changed'], $result['counts']['permission_changed'] ) ) {
+					$this->render_findings( __( 'Permission-changed since baseline', 'ab-security-shield' ), $result['findings']['permission_changed'], (int) $result['counts']['permission_changed'] );
+				}
 				?>
+				<p class="description"><?php echo esc_html__( 'Guidance: updates legitimately change plugin/theme files — compare version changes first. For a file you cannot explain, restore that plugin/theme from its official source or a known-clean backup, or quarantine the single file from the Malware Scan page. Permission changes (e.g. a file becoming writable/executable) deserve the same scrutiny. Never restore wp-config.php or core files from an unofficial source.', 'ab-security-shield' ); ?></p>
 			<?php elseif ( null !== $result ) : ?>
 				<div class="notice notice-success"><p><?php echo esc_html__( 'No plugin/theme files have changed since the baseline. That means unchanged since the snapshot — not proof the snapshot itself was clean.', 'ab-security-shield' ); ?></p></div>
 			<?php endif; ?>

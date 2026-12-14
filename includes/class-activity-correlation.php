@@ -16,6 +16,12 @@
  * (d) settings_plus_new_admin: a settings change and a new
  *     administrator within 30 minutes (same IP when both
  *     are known).
+ * (e) two_factor_disabled_admin_login: two-factor disabled
+ *     and an administrator login for the same user within
+ *     30 minutes (weakening then using the account).
+ * (f) lockout_burst_multi_ip: 3+ lockouts for one username
+ *     from 2+ different IPs within one hour (distributed
+ *     guessing against a single account).
  *
  * A hit records a suspicious_activity event, which the
  * existing throttled email-alert system picks up. Hits are
@@ -57,6 +63,7 @@ class ActivityCorrelation {
 		'settings_changed',
 		'settings_reset',
 		'settings_imported',
+		'two_factor_disabled',
 	);
 
 	/**
@@ -66,6 +73,8 @@ class ActivityCorrelation {
 	const WINDOW_ADMIN_LOGIN  = 3600;
 	const WINDOW_PLUGIN_ADMIN = 600;
 	const WINDOW_SETTINGS     = 1800;
+	const WINDOW_TWO_FACTOR   = 1800;
+	const WINDOW_MULTI_IP     = 3600;
 
 	/**
 	 * Hard cap on events fetched per check.
@@ -217,6 +226,16 @@ class ActivityCorrelation {
 		}
 
 		$hit = self::rule_settings_plus_new_admin( $rows, $trigger_row, (int) $now );
+		if ( null !== $hit ) {
+			$hits[] = $hit;
+		}
+
+		$hit = self::rule_two_factor_disabled_admin_login( $rows, $trigger_row, (int) $now );
+		if ( null !== $hit ) {
+			$hits[] = $hit;
+		}
+
+		$hit = self::rule_lockout_burst_multi_ip( $rows, $trigger_row, (int) $now );
 		if ( null !== $hit ) {
 			$hits[] = $hit;
 		}
@@ -411,6 +430,93 @@ class ActivityCorrelation {
 				/* translators: %s: administrator username. */
 				__( 'Suspicious activity: Security Shield settings changed and new administrator %s was created within 30 minutes. If you did not do both, review settings and users now.', 'ab-security-shield' ),
 				$admin_event['user_login']
+			),
+		);
+	}
+
+	/**
+	 * Rule (e): two-factor disabled + admin login, same user, 30 min.
+	 *
+	 * @param array<int,array<string,mixed>> $rows    Recent events.
+	 * @param array<string,mixed>            $trigger Trigger event.
+	 * @param int                            $now     Current timestamp.
+	 * @return array<string,mixed>|null
+	 */
+	private static function rule_two_factor_disabled_admin_login( array $rows, array $trigger, $now ) {
+		if ( ! in_array( $trigger['event_type'], array( 'two_factor_disabled', 'admin_login' ), true ) ) {
+			return null;
+		}
+
+		$disabled = null;
+		$login    = null;
+
+		foreach ( self::within( $rows, $now - self::WINDOW_TWO_FACTOR, $now ) as $row ) {
+			if ( null === $disabled && 'two_factor_disabled' === $row['event_type'] ) {
+				$disabled = $row;
+			}
+			if ( null === $login && 'admin_login' === $row['event_type'] ) {
+				$login = $row;
+			}
+		}
+
+		if ( null === $disabled || null === $login
+			|| '' === $disabled['user_login']
+			|| $disabled['user_login'] !== $login['user_login'] ) {
+			return null;
+		}
+
+		return array(
+			'rule'        => 'two_factor_disabled_admin_login',
+			'subject'     => $login['user_login'],
+			'window'      => self::WINDOW_TWO_FACTOR,
+			'description' => sprintf(
+				/* translators: %s: administrator username. */
+				__( 'Suspicious activity: two-factor authentication was disabled for administrator %s and the account logged in within 30 minutes. If you did not do both, re-enable two-factor and change the password.', 'ab-security-shield' ),
+				$login['user_login']
+			),
+		);
+	}
+
+	/**
+	 * Rule (f): 3+ lockouts, one username, 2+ IPs, one hour.
+	 *
+	 * @param array<int,array<string,mixed>> $rows    Recent events.
+	 * @param array<string,mixed>            $trigger Trigger event.
+	 * @param int                            $now     Current timestamp.
+	 * @return array<string,mixed>|null
+	 */
+	private static function rule_lockout_burst_multi_ip( array $rows, array $trigger, $now ) {
+		if ( 'lockout_created' !== $trigger['event_type'] || '' === $trigger['user_login'] ) {
+			return null;
+		}
+
+		$lockouts = 0;
+		$ips      = array();
+
+		foreach ( self::within( $rows, $now - self::WINDOW_MULTI_IP, $now ) as $row ) {
+			if ( 'lockout_created' !== $row['event_type'] || $row['user_login'] !== $trigger['user_login'] ) {
+				continue;
+			}
+			++$lockouts;
+			if ( '' !== $row['ip_address'] ) {
+				$ips[ $row['ip_address'] ] = true;
+			}
+		}
+
+		if ( $lockouts < 3 || count( $ips ) < 2 ) {
+			return null;
+		}
+
+		return array(
+			'rule'        => 'lockout_burst_multi_ip',
+			'subject'     => $trigger['user_login'],
+			'window'      => self::WINDOW_MULTI_IP,
+			'description' => sprintf(
+				/* translators: 1: username, 2: lockout count, 3: distinct IP count. */
+				__( 'Suspicious activity: account %1$s was locked out %2$d times from %3$d different IP addresses within one hour (distributed guessing). Review the activity log and consider a stronger password and two-factor authentication.', 'ab-security-shield' ),
+				$trigger['user_login'],
+				$lockouts,
+				count( $ips )
 			),
 		);
 	}

@@ -163,5 +163,76 @@ check( 'allowlist matches IPv4-mapped form', $protection->is_allowlisted( '::fff
 check( 'allowlist rejects other IP', ! $protection->is_allowlisted( '203.0.113.11' ) );
 Settings::update( array( 'login_allowlist' => array() ) );
 
+
+// --- v2.2.1 Batch A: Cloudflare ranges, diagnostics, warnings --------------
+delete_option( ClientIp::CF_RANGES_OPTION );
+check( 'CF ranges bundled by default', 'bundled' === ClientIp::cloudflare_ranges()['source'] );
+
+$cf_v4 = implode( "\n", ClientIp::CLOUDFLARE_IPV4 ) . "\n";
+$cf_v6 = implode( "\n", ClientIp::CLOUDFLARE_IPV6 ) . "\n";
+$parsed = ClientIp::parse_cloudflare_ranges( $cf_v4, $cf_v6 );
+check( 'CF bundled lists validate as fetched lists', null !== $parsed && count( ClientIp::CLOUDFLARE_IPV4 ) === count( $parsed['ipv4'] ) );
+check( 'CF list with 0.0.0.0/0 rejected', null === ClientIp::parse_cloudflare_ranges( $cf_v4 . "0.0.0.0/0\n", $cf_v6 ) );
+check( 'CF list with private range rejected', null === ClientIp::parse_cloudflare_ranges( $cf_v4 . "10.0.0.0/8\n", $cf_v6 ) );
+check( 'CF list with host address rejected', null === ClientIp::parse_cloudflare_ranges( $cf_v4 . "104.16.0.5/13\n", $cf_v6 ) );
+check( 'CF list with junk line rejected', null === ClientIp::parse_cloudflare_ranges( $cf_v4 . "not-a-cidr\n", $cf_v6 ) );
+check( 'CF truncated list rejected', null === ClientIp::parse_cloudflare_ranges( "104.16.0.0/13\n", $cf_v6 ) );
+check( 'CF v6 in v4 list rejected', null === ClientIp::parse_cloudflare_ranges( $cf_v4 . "2606:4700::/32\n", $cf_v6 ) );
+
+$fetcher = static function ( $url ) use ( $cf_v4, $cf_v6 ) {
+	return array( 'code' => 200, 'body' => false !== strpos( $url, 'ips-v6' ) ? $cf_v6 : $cf_v4 );
+};
+$result = ClientIp::update_cloudflare_ranges( $fetcher );
+check( 'CF update stores fetched ranges', true === $result['updated'] && 'fetched' === ClientIp::cloudflare_ranges()['source'] );
+check( 'CF fetched ranges still recognise edge', ClientIp::is_cloudflare_ip( '104.16.0.5' ) );
+
+$bad_fetcher = static function ( $url ) {
+	return array( 'code' => 500, 'body' => 'error' );
+};
+$result = ClientIp::update_cloudflare_ranges( $bad_fetcher );
+check( 'CF update failure keeps previous ranges', false === $result['updated'] && 'fetched' === ClientIp::cloudflare_ranges()['source'] );
+
+$evil_fetcher = static function ( $url ) use ( $cf_v6 ) {
+	return array( 'code' => 200, 'body' => false !== strpos( $url, 'ips-v6' ) ? $cf_v6 : "0.0.0.0/0\n104.16.0.0/13\n103.21.244.0/22\n103.22.200.0/22\n103.31.4.0/22\n141.101.64.0/18\n" );
+};
+$result = ClientIp::update_cloudflare_ranges( $evil_fetcher );
+check( 'CF update rejects trust-widening list', false === $result['updated'] && ! ClientIp::is_cloudflare_ip( '203.0.113.10' ) );
+delete_option( ClientIp::CF_RANGES_OPTION );
+check( 'CF ranges fall back to bundled', 'bundled' === ClientIp::cloudflare_ranges()['source'] && ClientIp::is_cloudflare_ip( '104.16.0.5' ) );
+
+// Cron registration only in cloudflare mode.
+Settings::update( array( 'trusted_proxy_mode' => 'cloudflare' ) );
+ClientIp::register();
+check( 'CF weekly cron scheduled in cloudflare mode', isset( $GLOBALS['abss_test_schedules'][ ClientIp::CF_CRON_HOOK ] ) && 'weekly' === $GLOBALS['abss_test_schedules'][ ClientIp::CF_CRON_HOOK ] );
+check( 'CF cron callback registered', isset( $GLOBALS['abss_test_hooks'][ ClientIp::CF_CRON_HOOK ] ) );
+
+// Diagnostics + warnings.
+$diag = ClientIp::diagnostics( array(
+	'REMOTE_ADDR'           => '104.16.0.5',
+	'HTTP_CF_CONNECTING_IP' => '198.51.100.7',
+) );
+check( 'diagnostics CF trusted decision', 'cf_header_trusted' === $diag['trust_decision'] && '198.51.100.7' === $diag['detected_ip'] && true === $diag['remote_is_cloudflare'] );
+$diag = ClientIp::diagnostics( array(
+	'REMOTE_ADDR'           => '203.0.113.10',
+	'HTTP_CF_CONNECTING_IP' => '198.51.100.7',
+) );
+check( 'diagnostics direct-origin decision', 'cf_header_ignored_direct_origin' === $diag['trust_decision'] && '203.0.113.10' === $diag['detected_ip'] );
+check( 'warning: direct origin with CF header', count( $diag['warnings'] ) >= 1 );
+Settings::update( array( 'trusted_proxy_mode' => 'off' ) );
+$warnings = ClientIp::config_warnings( array(
+	'REMOTE_ADDR'          => '203.0.113.10',
+	'HTTP_X_FORWARDED_FOR' => '198.51.100.7',
+) );
+check( 'warning: forwarded headers while mode off', 1 === count( $warnings ) );
+Settings::update( array( 'trusted_proxy_mode' => 'custom', 'trusted_proxy_cidrs' => array() ) );
+$warnings = ClientIp::config_warnings( array( 'REMOTE_ADDR' => '203.0.113.10' ) );
+check( 'warning: custom mode with no CIDRs', 1 === count( $warnings ) );
+Settings::update( array( 'trusted_proxy_mode' => 'custom', 'trusted_proxy_cidrs' => array( '0.0.0.0/0' ) ) );
+$warnings = ClientIp::config_warnings( array( 'REMOTE_ADDR' => '203.0.113.10' ) );
+check( 'warning: overly broad trusted range', count( $warnings ) >= 1 );
+Settings::update( array( 'trusted_proxy_mode' => 'off', 'trusted_proxy_cidrs' => array() ) );
+check( 'no warnings for plain direct setup', array() === ClientIp::config_warnings( array( 'REMOTE_ADDR' => '203.0.113.10' ) ) );
+
+
 echo $failures ? "\n{$failures} failure(s)\n" : "\nAll client IP tests passed.\n";
 exit( $failures ? 1 : 0 );

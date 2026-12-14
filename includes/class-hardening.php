@@ -7,8 +7,12 @@
  * is stored beyond the existing settings.
  *
  * Safe options default ON. Risky options (XML-RPC, file editor,
- * application passwords, CSP, Cross-Origin-Opener-Policy)
- * default OFF and carry breakage warnings in the settings UI.
+ * application passwords, CSP, Cross-Origin-Opener-Policy,
+ * HSTS) default OFF and carry breakage warnings in the
+ * settings UI. HSTS is HTTPS-only and off by default because
+ * a wrong HSTS policy (especially includeSubDomains/preload)
+ * can make subdomains unreachable for a long time and is
+ * hard to undo; see hsts_warnings().
  * The conservative Permissions-Policy preset defaults ON
  * because it excludes payment/geolocation/fullscreen/autoplay
  * and so cannot break WooCommerce or Elementor. CSP enforce
@@ -120,10 +124,13 @@ class Hardening {
 		add_action( 'login_init', array( $this, 'send_security_headers' ) );
 		add_action( 'admin_init', array( $this, 'send_security_headers' ) );
 
+		// Sensitive files routed through WordPress.
+		add_action( 'init', array( $this, 'maybe_block_sensitive_file' ), 1 );
+
 		// XML-RPC.
 		add_filter( 'xmlrpc_enabled', array( $this, 'filter_xmlrpc_enabled' ) );
 		add_filter( 'xmlrpc_methods', array( $this, 'filter_xmlrpc_methods' ) );
-		if ( $this->enabled( 'hardening_disable_xmlrpc' ) ) {
+		if ( 'disable_all' === $this->xmlrpc_mode() ) {
 			remove_action( 'wp_head', 'rsd_link' );
 			remove_action( 'wp_head', 'wlwmanifest_link' );
 		}
@@ -550,9 +557,10 @@ class Hardening {
 	 *
 	 * @param array<string,mixed> $settings Current settings.
 	 * @param string              $context  'frontend', 'admin' or 'login'.
+	 * @param bool                $is_https Whether this request is HTTPS.
 	 * @return array<string,string> Header name => value.
 	 */
-	public static function headers_to_send( array $settings, $context = 'frontend' ) {
+	public static function headers_to_send( array $settings, $context = 'frontend', $is_https = false ) {
 		$headers = array();
 
 		if ( ! empty( $settings['hardening_security_headers'] ) ) {
@@ -585,6 +593,27 @@ class Hardening {
 			if ( in_array( $coop, array( 'same-origin', 'same-origin-allow-popups', 'unsafe-none' ), true ) ) {
 				$headers['Cross-Origin-Opener-Policy'] = $coop;
 			}
+		}
+
+		// HSTS: independent of the security-headers master
+		// toggle (like CSP), HTTPS only — browsers ignore it
+		// over HTTP anyway, and sending it there only creates
+		// a false sense of coverage. Preload is emitted only
+		// when the preload-list requirements are actually met
+		// (max-age >= 1 year and includeSubDomains); claiming
+		// preload without them is invalid.
+		if ( $is_https && ! empty( $settings['hsts_enabled'] ) ) {
+			$max_age = isset( $settings['hsts_max_age'] ) && is_numeric( $settings['hsts_max_age'] )
+				? max( 0, min( 63072000, (int) $settings['hsts_max_age'] ) )
+				: 31536000;
+			$hsts    = 'max-age=' . $max_age;
+			if ( ! empty( $settings['hsts_include_subdomains'] ) ) {
+				$hsts .= '; includeSubDomains';
+				if ( ! empty( $settings['hsts_preload'] ) && $max_age >= 31536000 ) {
+					$hsts .= '; preload';
+				}
+			}
+			$headers['Strict-Transport-Security'] = $hsts;
 		}
 
 		$csp_mode = isset( $settings['hardening_csp_mode'] )
@@ -656,8 +685,24 @@ class Hardening {
 			return;
 		}
 
+		$settings = Settings::all();
+
+		// HSTS keys may not be known to the settings sanitiser
+		// yet; fall back to the raw stored values (validated
+		// in headers_to_send()) until they are.
+		$raw = get_option( Settings::OPTION_NAME, array() );
+		if ( is_array( $raw ) ) {
+			foreach ( array( 'hsts_enabled', 'hsts_max_age', 'hsts_include_subdomains', 'hsts_preload' ) as $key ) {
+				if ( ! array_key_exists( $key, $settings ) && array_key_exists( $key, $raw ) ) {
+					$settings[ $key ] = $raw[ $key ];
+				}
+			}
+		}
+
+		$is_https = function_exists( 'is_ssl' ) && is_ssl();
+
 		$headers = self::filter_new_headers(
-			self::headers_to_send( Settings::all(), self::request_context() ),
+			self::headers_to_send( $settings, self::request_context(), $is_https ),
 			headers_list()
 		);
 
@@ -706,24 +751,62 @@ class Hardening {
 	// ------------------------------------------------------------------
 
 	/**
-	 * Disable XML-RPC authentication when the toggle is on.
+	 * XML-RPC mode: 'default', 'disable_pingback' or
+	 * 'disable_all'.
+	 *
+	 * Compatibility: the legacy hardening_disable_xmlrpc
+	 * toggle still means disable_all. An explicit
+	 * disable_pingback/disable_all mode wins; 'default' with
+	 * the legacy toggle on stays disable_all, so upgrading
+	 * can never silently re-enable XML-RPC. Settings
+	 * integration should keep the two in sync on save.
+	 *
+	 * @return string
+	 */
+	public function xmlrpc_mode() {
+		$mode = WafRateLimit::setting( 'xmlrpc_mode', 'default' );
+		$mode = is_string( $mode ) ? sanitize_key( $mode ) : 'default';
+
+		if ( in_array( $mode, array( 'disable_pingback', 'disable_all' ), true ) ) {
+			return $mode;
+		}
+
+		return $this->enabled( 'hardening_disable_xmlrpc' ) ? 'disable_all' : 'default';
+	}
+
+	/**
+	 * Disable XML-RPC authentication in disable_all mode.
+	 * Pingback-only mode keeps authenticated methods working
+	 * (Jetpack, mobile apps) while removing the pingback
+	 * amplification surface.
 	 *
 	 * @param bool $enabled Whether XML-RPC is enabled.
 	 * @return bool
 	 */
 	public function filter_xmlrpc_enabled( $enabled ) {
-		return $this->enabled( 'hardening_disable_xmlrpc' ) ? false : $enabled;
+		return 'disable_all' === $this->xmlrpc_mode() ? false : $enabled;
 	}
 
 	/**
-	 * Remove all XML-RPC methods when the toggle is on, so pingbacks
-	 * and unauthenticated methods are blocked too, not just logins.
+	 * XML-RPC methods for the current mode: none in
+	 * disable_all, pingback methods removed in
+	 * disable_pingback, untouched otherwise.
 	 *
 	 * @param array<string,mixed> $methods XML-RPC methods.
 	 * @return array<string,mixed>
 	 */
 	public function filter_xmlrpc_methods( $methods ) {
-		return $this->enabled( 'hardening_disable_xmlrpc' ) ? array() : $methods;
+		$mode = $this->xmlrpc_mode();
+
+		if ( 'disable_all' === $mode ) {
+			return array();
+		}
+
+		if ( 'disable_pingback' === $mode && is_array( $methods ) ) {
+			unset( $methods['pingback.ping'], $methods['pingback.extensions.getPingbacks'] );
+		}
+
+		return $methods;
 	}
 
 	/**
@@ -767,5 +850,186 @@ class Hardening {
 	 */
 	public function filter_app_passwords_available( $available ) {
 		return $this->enabled( 'hardening_disable_app_passwords' ) ? false : $available;
+	}
+
+	// ------------------------------------------------------------------
+	// HSTS warnings, sensitive files, directory browsing.
+	// ------------------------------------------------------------------
+
+	/**
+	 * Warnings about an HSTS configuration, for the settings UI.
+	 *
+	 * @param array<string,mixed> $settings Current settings.
+	 * @param bool                $is_https Whether the site is served over HTTPS.
+	 * @return string[]
+	 */
+	public static function hsts_warnings( array $settings, $is_https ) {
+		$warnings = array();
+
+		if ( empty( $settings['hsts_enabled'] ) ) {
+			return $warnings;
+		}
+
+		if ( ! $is_https ) {
+			$warnings[] = __( 'HSTS is enabled but this site is not served over HTTPS, so the header will not be sent. Enable HTTPS (with a valid certificate) first.', 'ab-security-shield' );
+		}
+
+		$max_age = isset( $settings['hsts_max_age'] ) && is_numeric( $settings['hsts_max_age'] )
+			? (int) $settings['hsts_max_age'] : 31536000;
+
+		if ( 0 === $max_age ) {
+			$warnings[] = __( 'HSTS max-age is 0, which tells browsers to forget the policy. That removes HSTS protection instead of adding it.', 'ab-security-shield' );
+		} elseif ( $max_age < 86400 ) {
+			$warnings[] = __( 'HSTS max-age is under a day, so protection lapses quickly between visits. Start short while testing, then raise it to a year.', 'ab-security-shield' );
+		}
+
+		if ( ! empty( $settings['hsts_include_subdomains'] ) ) {
+			$warnings[] = __( 'includeSubDomains forces HTTPS on every subdomain. Any subdomain without a valid certificate (mail, staging, legacy tools) will become unreachable in browsers that have seen this header.', 'ab-security-shield' );
+		}
+
+		if ( ! empty( $settings['hsts_preload'] ) ) {
+			if ( empty( $settings['hsts_include_subdomains'] ) || $max_age < 31536000 ) {
+				$warnings[] = __( 'Preload requires includeSubDomains and a max-age of at least one year, so the preload directive will not be sent until both are set.', 'ab-security-shield' );
+			} else {
+				$warnings[] = __( 'Preload is effectively permanent: once the domain is on browser preload lists, removing it takes months. Only enable it when HTTPS is certain for the domain and all subdomains, and submit the domain at hstspreload.org to complete it.', 'ab-security-shield' );
+			}
+		}
+
+		return $warnings;
+	}
+
+	/**
+	 * Whether a request path targets a sensitive file that
+	 * must never be served: wp-config (and backups), .env,
+	 * .git/.svn internals, .htaccess, debug.log, SQL dumps.
+	 *
+	 * Anchored to real file names at a path-segment boundary,
+	 * so a blog slug like /blog/fix-wp-config-php-errors/ or
+	 * a search for "wp-config.php" does not match.
+	 *
+	 * @param string $path Lowercased request path.
+	 * @return bool
+	 */
+	public static function is_sensitive_file_request( $path ) {
+		$path = strtolower( (string) $path );
+
+		return 1 === preg_match(
+			'#(?:^|/)(?:wp-config\.php(?:\.\w+)?|wp-config\.bak|\.env(?:\.\w+)?|\.htaccess|\.user\.ini|debug\.log|[^/]+\.sql(?:\.gz)?)$#',
+			$path
+		) || 1 === preg_match( '#(?:^|/)\.(?:git|svn|hg)(?:/|$)#', $path );
+	}
+
+	/**
+	 * Block sensitive-file requests that reach WordPress
+	 * (pretty-permalink routing). Requests the web server
+	 * serves as static files never load WordPress, so a
+	 * plugin cannot stop those — the server must deny them;
+	 * sensitive_files_status() reports what exists so the
+	 * owner can check. Toggle: hardening_block_sensitive_files
+	 * (default on).
+	 *
+	 * @return void
+	 */
+	public function maybe_block_sensitive_file() {
+		if ( ! (bool) WafRateLimit::setting( 'hardening_block_sensitive_files', true ) ) {
+			return;
+		}
+
+		// phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Path is matched against fixed sensitive-file patterns only; never output.
+		$uri  = isset( $_SERVER['REQUEST_URI'] ) ? (string) wp_unslash( $_SERVER['REQUEST_URI'] ) : '';
+		$path = wp_parse_url( $uri, PHP_URL_PATH );
+
+		if ( is_string( $path ) && self::is_sensitive_file_request( urldecode( $path ) ) ) {
+			wp_die(
+				esc_html__( 'Not found.', 'ab-security-shield' ),
+				esc_html__( 'Not Found', 'ab-security-shield' ),
+				array( 'response' => 404 )
+			);
+		}
+	}
+
+	/**
+	 * Sensitive-file status for the admin UI: which sensitive
+	 * files exist under the site root and whether the WAF /
+	 * hardening path check would block a request for them.
+	 * File contents are never read.
+	 *
+	 * @param string|null $root Site root; null uses ABSPATH.
+	 * @return array<string,array{exists:bool,blocked_by_plugin:bool,note:string}>
+	 */
+	public static function sensitive_files_status( $root = null ) {
+		$root = null === $root ? ABSPATH : $root;
+		$root = rtrim( (string) $root, '/\\' ) . '/';
+
+		$files = array(
+			'wp-config.php'        => 'WordPress configuration with database credentials. It must exist, but must never be downloadable; the server should deny it and ideally it lives one level above the web root.',
+			'.env'                 => 'Environment file, often holding secrets. It should not be in the web root at all.',
+			'.git'                 => 'Git repository directory. Deploy without it, or deny access at the server.',
+			'.htaccess'            => 'Apache configuration. Normal on Apache; the server should never serve it as a download.',
+			'wp-content/debug.log' => 'Debug log, can contain paths and errors. Disable WP_DEBUG_LOG in production or move the log outside the web root.',
+		);
+
+		$status = array();
+		foreach ( $files as $relative => $note ) {
+			$status[ $relative ] = array(
+				'exists'            => file_exists( $root . $relative ),
+				'blocked_by_plugin' => self::is_sensitive_file_request( '/' . $relative ),
+				'note'              => $note,
+			);
+		}
+
+		return $status;
+	}
+
+	/**
+	 * Directory-browsing check: whether key directories
+	 * contain an index file, which prevents a directory
+	 * listing on servers with autoindex enabled.
+	 *
+	 * Honest limit: PHP cannot reliably detect whether the
+	 * server would actually list a directory (that depends
+	 * on server configuration), so this reports the index
+	 * file mitigation only. The server should also have
+	 * autoindex off (Apache: Options -Indexes).
+	 *
+	 * @param array<string,string>|null $dirs Label => directory; null uses site dirs.
+	 * @return array<string,array{directory:string,index_file:string|null,protected:bool}>
+	 */
+	public static function check_directory_browsing( $dirs = null ) {
+		if ( null === $dirs ) {
+			$dirs = array(
+				'site_root'  => ABSPATH,
+				'wp_content' => defined( 'WP_CONTENT_DIR' ) ? WP_CONTENT_DIR : ABSPATH . 'wp-content',
+				'plugins'    => defined( 'WP_PLUGIN_DIR' ) ? WP_PLUGIN_DIR : ABSPATH . 'wp-content/plugins',
+				'themes'     => ABSPATH . 'wp-content/themes',
+				'uploads'    => ABSPATH . 'wp-content/uploads',
+			);
+
+			if ( function_exists( 'wp_upload_dir' ) ) {
+				$uploads = wp_upload_dir( null, false );
+				if ( is_array( $uploads ) && ! empty( $uploads['basedir'] ) ) {
+					$dirs['uploads'] = $uploads['basedir'];
+				}
+			}
+		}
+
+		$result = array();
+		foreach ( $dirs as $label => $directory ) {
+			$directory  = rtrim( (string) $directory, '/\\' ) . '/';
+			$index_file = null;
+			foreach ( array( 'index.php', 'index.html', 'index.htm' ) as $candidate ) {
+				if ( file_exists( $directory . $candidate ) ) {
+					$index_file = $candidate;
+					break;
+				}
+			}
+			$result[ (string) $label ] = array(
+				'directory'  => $directory,
+				'index_file' => $index_file,
+				'protected'  => null !== $index_file,
+			);
+		}
+
+		return $result;
 	}
 }

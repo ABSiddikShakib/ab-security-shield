@@ -52,6 +52,7 @@ class Plugin {
 		// Keep the stored version current across zip upgrades
 		// that never re-run the activation hook.
 		if ( ABSS_VERSION !== get_option( Settings::VERSION_OPTION ) ) {
+			Settings::ensure_defaults();
 			update_option( Settings::VERSION_OPTION, ABSS_VERSION, false );
 		}
 
@@ -65,8 +66,18 @@ class Plugin {
 		( new EmailAlerts() )->register();
 		( new WeeklyReport() )->register();
 		( new TwoFactor() )->register();
+		( new SessionManager() )->register();
+		ClientIp::register();
+		// Cloudflare-range refresh only while cloudflare mode
+		// is selected; clear it when the mode changes away.
+		add_action( 'update_option_' . Settings::OPTION_NAME, array( $this, 'sync_cf_cron' ), 10, 2 );
+		if ( 'cloudflare' !== Settings::get( 'trusted_proxy_mode', 'off' )
+			&& function_exists( 'wp_next_scheduled' ) && wp_next_scheduled( ClientIp::CF_CRON_HOOK ) ) {
+			wp_clear_scheduled_hook( ClientIp::CF_CRON_HOOK );
+		}
 
 		if ( is_admin() ) {
+			( new Quarantine() )->register();
 			add_action( 'admin_post_abss_run_file_scan', array( new Admin\FileIntegrityPage(), 'handle_run_scan' ) );
 			add_action( 'admin_post_abss_run_malware_scan', array( new Admin\MalwareScanPage(), 'handle_run_scan' ) );
 			add_action( 'admin_post_abss_baseline_create', array( new Admin\FileIntegrityPage(), 'handle_baseline_create' ) );
@@ -83,6 +94,23 @@ class Plugin {
 		if ( is_admin() ) {
 			( new Admin\AdminMenu() )->register();
 			( new Admin\TwoFactorProfile() )->register();
+		}
+	}
+	/**
+	 * Keep the Cloudflare-range refresh cron in sync with
+	 * the trusted-proxy mode.
+	 *
+	 * @param mixed $old_value Previous settings.
+	 * @param mixed $new_value New settings.
+	 * @return void
+	 */
+	public function sync_cf_cron( $old_value, $new_value ) {
+		$mode = is_array( $new_value ) && isset( $new_value['trusted_proxy_mode'] )
+			? $new_value['trusted_proxy_mode'] : 'off';
+		if ( 'cloudflare' === $mode ) {
+			ClientIp::register();
+		} elseif ( function_exists( 'wp_clear_scheduled_hook' ) ) {
+			wp_clear_scheduled_hook( ClientIp::CF_CRON_HOOK );
 		}
 	}
 }

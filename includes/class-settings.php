@@ -50,6 +50,11 @@ class Settings {
 			// one-hour window locks the IP for the lockout
 			// duration. 0 disables the per-IP limit.
 			'login_ip_max_failures'               => 20,
+			// Progressive delay + arithmetic CAPTCHA after
+			// repeated failures, suspicious-login alerts.
+			'login_progressive_delay'             => true,
+			'login_captcha_after'                 => 3,
+			'login_suspicious_alerts'             => true,
 
 			// Trusted proxy / real visitor IP. Off by default:
 			// only REMOTE_ADDR is trusted and forwarded headers
@@ -102,10 +107,19 @@ class Settings {
 			'hardening_csp_policy'                => Hardening::STARTER_CSP_POLICY,
 			'hardening_csp_enforce_admin'         => false,
 			'hardening_csp_report_only'           => false,
+			// XML-RPC mode; legacy boolean kept in sync.
+			'xmlrpc_mode'                         => 'default',
+			'hardening_block_sensitive_files'     => true,
+			// HSTS off by default (hard to undo).
+			'hsts_enabled'                        => false,
+			'hsts_max_age'                        => 31536000,
+			'hsts_include_subdomains'             => false,
+			'hsts_preload'                        => false,
 
 			// File integrity (Phase 5).
 			'file_integrity_enabled'              => true,
 			'file_integrity_schedule'             => 'daily',
+			'integrity_custom_paths'              => array(),
 
 			// Vulnerability check (Phase 6). API key is supplied by the
 			// site owner, stored in the WordPress database, never in code.
@@ -120,6 +134,7 @@ class Settings {
 			// adds a log entry plus a throttled alert, it
 			// never blocks anything.
 			'activity_correlation_enabled'        => true,
+			'activity_log_max_rows'               => 10000,
 
 			// Email alerts (Phase 7).
 			'alerts_enabled'                      => true,
@@ -161,6 +176,11 @@ class Settings {
 			// code-like content). Turning this on inspects
 			// administrators too; expect false positives.
 			'waf_inspect_admins'                  => false,
+			'waf_max_body_kb'                     => 64,
+			'waf_custom_rules'                    => array(),
+			'waf_exclusions'                      => array(),
+			'waf_rate_limit_enabled'              => true,
+			'waf_rate_limit_per_minute'           => 0,
 
 			// Malware scan (Phase 19). Report-only; weekly by
 			// default. Plugin checksums contact WordPress.org
@@ -168,6 +188,8 @@ class Settings {
 			'malware_scan_schedule'               => 'weekly',
 			'malware_checksums_enabled'           => true,
 			'malware_signatures_enabled'          => true,
+			'malware_max_file_mb'                 => 1,
+			'malware_db_scan_enabled'             => true,
 		);
 	}
 
@@ -199,6 +221,9 @@ class Settings {
 		if ( ! isset( $stored['hardening_csp_mode'] ) && ! empty( $stored['hardening_csp_report_only'] ) ) {
 			$stored['hardening_csp_mode'] = 'report-only';
 		}
+		if ( ! isset( $stored['xmlrpc_mode'] ) && ! empty( $stored['hardening_disable_xmlrpc'] ) ) {
+			$stored['xmlrpc_mode'] = 'disable_all';
+		}
 
 		return $stored;
 	}
@@ -218,7 +243,8 @@ class Settings {
 			'hardening_coop'               => array( 'off', 'same-origin', 'same-origin-allow-popups', 'unsafe-none' ),
 			'hardening_csp_mode'           => array( 'off', 'report-only', 'enforce' ),
 			'weekly_report_day'            => array( 'mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun' ),
-			'waf_mode'                     => array( 'monitor', 'block' ),
+			'waf_mode'                     => array( 'monitor', 'learning', 'block' ),
+			'xmlrpc_mode'                  => array( 'default', 'disable_pingback', 'disable_all' ),
 			'malware_scan_schedule'        => array( 'off', 'daily', 'weekly' ),
 			'file_integrity_schedule'      => array( 'twicedaily', 'daily', 'weekly' ),
 		);
@@ -250,6 +276,11 @@ class Settings {
 		// no mode is given, so older code still works.
 		if ( isset( $values['hardening_csp_report_only'] ) && ! isset( $values['hardening_csp_mode'] ) ) {
 			$values['hardening_csp_mode'] = $values['hardening_csp_report_only'] ? 'report-only' : 'off';
+		}
+		if ( isset( $values['xmlrpc_mode'] ) && ! isset( $values['hardening_disable_xmlrpc'] ) ) {
+			$values['hardening_disable_xmlrpc'] = 'disable_all' === $values['xmlrpc_mode'];
+		} elseif ( isset( $values['hardening_disable_xmlrpc'] ) && ! isset( $values['xmlrpc_mode'] ) ) {
+			$values['xmlrpc_mode'] = $values['hardening_disable_xmlrpc'] ? 'disable_all' : 'default';
 		}
 
 		$merged = array_merge( self::all(), $values );
@@ -330,6 +361,14 @@ class Settings {
 			'waf_inspect_admins',
 			'malware_checksums_enabled',
 			'malware_signatures_enabled',
+			'login_progressive_delay',
+			'login_suspicious_alerts',
+			'hardening_block_sensitive_files',
+			'hsts_enabled',
+			'hsts_include_subdomains',
+			'hsts_preload',
+			'waf_rate_limit_enabled',
+			'malware_db_scan_enabled',
 		);
 
 		foreach ( $booleans as $key ) {
@@ -343,6 +382,15 @@ class Settings {
 		$output['login_lockout_minutes']       = self::clamp_int( $input, 'login_lockout_minutes', 1, 1440, $defaults );
 		$output['activity_log_retention_days'] = self::clamp_int( $input, 'activity_log_retention_days', 7, 365, $defaults );
 		$output['alerts_throttle_minutes']     = self::clamp_int( $input, 'alerts_throttle_minutes', 5, 1440, $defaults );
+		$output['login_captcha_after']         = self::clamp_int( $input, 'login_captcha_after', 0, 20, $defaults );
+		$output['hsts_max_age']                = self::clamp_int( $input, 'hsts_max_age', 0, 63072000, $defaults );
+		$output['activity_log_max_rows']       = self::clamp_int( $input, 'activity_log_max_rows', 100, 100000, $defaults );
+		$output['waf_max_body_kb']             = self::clamp_int( $input, 'waf_max_body_kb', 8, 1024, $defaults );
+		$output['waf_rate_limit_per_minute']   = self::clamp_int( $input, 'waf_rate_limit_per_minute', 0, 10000, $defaults );
+		$output['malware_max_file_mb']         = self::clamp_int( $input, 'malware_max_file_mb', 1, 10, $defaults );
+		$output['waf_custom_rules']            = Waf::sanitize_custom_rules( isset( $input['waf_custom_rules'] ) ? $input['waf_custom_rules'] : array() );
+		$output['waf_exclusions']              = Waf::sanitize_exclusions( isset( $input['waf_exclusions'] ) ? $input['waf_exclusions'] : array() );
+		$output['integrity_custom_paths']      = self::sanitize_custom_paths( isset( $input['integrity_custom_paths'] ) ? $input['integrity_custom_paths'] : array() );
 
 		$output['login_allowlist'] = self::sanitize_ip_list(
 			isset( $input['login_allowlist'] ) ? $input['login_allowlist'] : array()
@@ -373,6 +421,14 @@ class Settings {
 		}
 		$output['hardening_csp_report_only'] = 'report-only' === $output['hardening_csp_mode'];
 
+		// XML-RPC legacy sync: explicit disable modes win;
+		// 'default' with the legacy toggle on stays
+		// disable_all so an upgrade never re-enables it.
+		if ( 'default' === $output['xmlrpc_mode'] && ! empty( $output['hardening_disable_xmlrpc'] ) ) {
+			$output['xmlrpc_mode'] = 'disable_all';
+		}
+		$output['hardening_disable_xmlrpc'] = 'disable_all' === $output['xmlrpc_mode'];
+
 		// Header policy values are validated by Hardening:
 		// whitespace (including any CRLF) is collapsed so
 		// header injection is impossible, control/non-ASCII
@@ -400,6 +456,44 @@ class Settings {
 
 		// Return in defaults order so stored values compare cleanly.
 		return array_merge( $defaults, $output );
+	}
+
+	/**
+	 * Sanitise integrity custom paths: strings only, trimmed,
+	 * no NUL/control characters, deduplicated, capped at 50.
+	 * Existence / inside-ABSPATH validation happens in
+	 * IntegrityBaseline::validate_custom_paths(), which
+	 * reports rejected paths in the UI instead of silently
+	 * dropping them here.
+	 *
+	 * @param mixed $value Raw value: array, or newline/comma string.
+	 * @return string[]
+	 */
+	private static function sanitize_custom_paths( $value ) {
+		if ( is_string( $value ) ) {
+			$value = preg_split( '/[\r\n,]+/', $value );
+		}
+		if ( ! is_array( $value ) ) {
+			return array();
+		}
+		$paths = array();
+		foreach ( $value as $candidate ) {
+			if ( count( $paths ) >= 50 ) {
+				break;
+			}
+			if ( ! is_string( $candidate ) ) {
+				continue;
+			}
+			$candidate = trim( str_replace( '\\', '/', $candidate ) );
+			if ( '' === $candidate || strlen( $candidate ) > 255
+				|| 1 === preg_match( '/[\x00-\x1F\x7F]/', $candidate ) ) {
+				continue;
+			}
+			if ( ! in_array( $candidate, $paths, true ) ) {
+				$paths[] = $candidate;
+			}
+		}
+		return $paths;
 	}
 
 	/**

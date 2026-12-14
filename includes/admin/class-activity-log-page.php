@@ -53,11 +53,41 @@ class ActivityLogPage {
 		$page        = min( $page, $total_pages );
 		$events      = $log->get_events( $page, self::PER_PAGE, $filter );
 
+		// phpcs:disable WordPress.Security.NonceVerification.Recommended -- Read-only status flags after a nonce-verified verify redirect; values cast/compared only.
+		$chain         = isset( $_GET['abss-chain'] ) ? sanitize_key( wp_unslash( $_GET['abss-chain'] ) ) : '';
+		$chain_checked = isset( $_GET['abss-chain-checked'] ) ? absint( wp_unslash( $_GET['abss-chain-checked'] ) ) : 0;
+		$chain_prefix  = isset( $_GET['abss-chain-prefix'] ) ? absint( wp_unslash( $_GET['abss-chain-prefix'] ) ) : 0;
+		$chain_broken  = isset( $_GET['abss-chain-broken'] ) ? absint( wp_unslash( $_GET['abss-chain-broken'] ) ) : 0;
+		// phpcs:enable WordPress.Security.NonceVerification.Recommended
+
 		?>
 		<div class="wrap abss-wrap">
 			<h1><?php echo esc_html__( 'Activity Log', 'ab-security-shield' ); ?></h1>
 
 			<p><?php echo esc_html__( 'Security events recorded by this plugin. Passwords, tokens and API keys are never logged. Entries are deleted automatically after the retention period in settings.', 'ab-security-shield' ); ?></p>
+
+			<?php if ( 'ok' === $chain ) : ?>
+				<div class="notice notice-success is-dismissible"><p>
+					<?php
+					/* translators: 1: verified row count, 2: unverifiable older row count. */
+					echo esc_html( sprintf( __( 'Hash chain verified for %1$d row(s). %2$d older row(s) predate the chain (or were pruned) and cannot be verified — they are not claimed as verified.', 'ab-security-shield' ), $chain_checked, $chain_prefix ) );
+					?>
+				</p></div>
+			<?php elseif ( 'broken' === $chain ) : ?>
+				<div class="notice notice-error is-dismissible"><p>
+					<?php
+					/* translators: %d: log row ID where verification failed. */
+					echo esc_html( sprintf( __( 'Hash chain verification FAILED at row #%d: a row was edited, deleted or reordered, or its hash was stripped. Treat this as possible tampering and investigate. (An attacker with the site salts and database write access could re-chain, so a passing check is evidence integrity, not proof against full compromise.)', 'ab-security-shield' ), $chain_broken ) );
+					?>
+				</p></div>
+			<?php endif; ?>
+
+			<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="margin-bottom:12px;">
+				<input type="hidden" name="action" value="abss_verify_log_chain" />
+				<?php wp_nonce_field( 'abss_verify_log_chain' ); ?>
+				<?php submit_button( __( 'Verify hash chain', 'ab-security-shield' ), 'secondary', 'submit', false ); ?>
+				<span class="description"><?php echo esc_html__( 'Checks that stored rows have not been edited, deleted or reordered since they were written.', 'ab-security-shield' ); ?></span>
+			</form>
 
 			<form method="get" action="<?php echo esc_url( admin_url( 'admin.php' ) ); ?>">
 				<input type="hidden" name="page" value="<?php echo esc_attr( self::SLUG ); ?>" />
@@ -128,6 +158,34 @@ class ActivityLogPage {
 			<?php endif; ?>
 		</div>
 		<?php
+	}
+
+	/**
+	 * Verify the hash chain: capability, nonce, verify, redirect.
+	 *
+	 * @return void
+	 */
+	public function handle_verify_chain() {
+		if ( ! current_user_can( AdminMenu::CAPABILITY ) ) {
+			wp_die( esc_html__( 'You do not have permission to do this.', 'ab-security-shield' ) );
+		}
+		check_admin_referer( 'abss_verify_log_chain' );
+
+		$result = ( new ActivityLog() )->verify_chain();
+
+		wp_safe_redirect(
+			add_query_arg(
+				array(
+					'page'               => self::SLUG,
+					'abss-chain'         => ! empty( $result['ok'] ) ? 'ok' : 'broken',
+					'abss-chain-checked' => (int) $result['checked'],
+					'abss-chain-prefix'  => (int) $result['unverifiable_prefix'],
+					'abss-chain-broken'  => (int) $result['broken_at_id'],
+				),
+				admin_url( 'admin.php' )
+			)
+		);
+		exit;
 	}
 
 	/**

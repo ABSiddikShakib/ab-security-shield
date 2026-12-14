@@ -716,5 +716,260 @@ check( 'deep nesting depth 6 scanned', null !== $waf->evaluate( waf_request( arr
 ) ) ) );
 
 
+
+// --- v2.2.1 Batch A ---------------------------------------------------------
+use ABSecurityShield\WafRateLimit;
+
+function waf_set_raw( $key, $value ) {
+	$raw         = get_option( 'abss_settings', array() );
+	$raw         = is_array( $raw ) ? $raw : array();
+	$raw[ $key ] = $value;
+	update_option( 'abss_settings', $raw );
+}
+function waf_unset_raw( $key ) {
+	$raw = get_option( 'abss_settings', array() );
+	unset( $raw[ $key ] );
+	update_option( 'abss_settings', $raw );
+}
+
+// Method validation.
+foreach ( array( 'GET', 'POST', 'HEAD', 'PUT', 'PATCH', 'DELETE', 'OPTIONS' ) as $method ) {
+	check( "method {$method} allowed", null === $waf->evaluate( waf_request( array( 'method' => $method ) ) ) );
+}
+foreach ( array( 'TRACE', 'CONNECT', 'PROPFIND', 'BREW' ) as $method ) {
+	$hit = $waf->evaluate( waf_request( array( 'method' => $method ) ) );
+	check( "method {$method} flagged", null !== $hit && 'waf_invalid_method' === $hit['rule'] );
+}
+
+// Endpoint policies: strict endpoints get no field relief.
+check( 'strict: login endpoint group', 'login' === Waf::endpoint_group( '/wp-login.php' ) );
+check( 'strict: xmlrpc endpoint group', 'xmlrpc' === Waf::endpoint_group( '/xmlrpc.php' ) );
+check( 'strict: rest auth route strict', Waf::is_strict_endpoint( '/wp-json/wp/v2/application-passwords', waf_request( array( 'uri' => '/wp-json/wp/v2/application-passwords' ) ) ) );
+check( 'strict: ordinary rest route not strict', ! Waf::is_strict_endpoint( '/wp-json/wp/v2/posts', waf_request( array( 'uri' => '/wp-json/wp/v2/posts' ) ) ) );
+check(
+	'strict: search relief does not apply on wp-login.php',
+	null !== $waf->evaluate( waf_request( array(
+		'uri' => '/wp-login.php?s=union+select+tutorial',
+		'get' => array( 's' => 'union select tutorial' ),
+	) ) )
+);
+check(
+	'strict: checkout-field relief does not apply on wp-admin',
+	null !== $waf->evaluate( waf_request( array(
+		'uri'    => '/wp-admin/admin-post.php',
+		'method' => 'POST',
+		'post'   => array( 'billing_first_name' => "1' OR 1=1 -- " ),
+	) ) )
+);
+check(
+	'strict: content relief does not apply on REST auth route',
+	null !== $waf->evaluate( waf_request( array(
+		'uri'            => '/wp-json/wp/v2/application-passwords',
+		'method'         => 'POST',
+		'logged_in'      => true,
+		'can_edit_posts' => true,
+		'post'           => array( 'content' => '<script>alert(1)</script>' ),
+	) ) )
+);
+check(
+	'strict: password field still never scanned on login',
+	null === $waf->evaluate( waf_request( array(
+		'uri'    => '/wp-login.php',
+		'method' => 'POST',
+		'post'   => array( 'log' => 'admin', 'pwd' => '1 UNION SELECT <script>' ),
+	) ) )
+);
+
+// Oversized bodies.
+$big_body = str_repeat( 'a', 70000 );
+$hit      = $waf->evaluate( waf_request( array(
+	'uri'          => '/wp-json/wp/v2/posts',
+	'method'       => 'POST',
+	'raw_body'     => $big_body,
+	'content_type' => 'application/json',
+) ) );
+check( 'oversized body produces waf_oversized hit', null !== $hit && 'waf_oversized' === $hit['rule'] );
+check( 'oversized outside strict auth is monitor-action', null !== $hit && 'monitor' === $hit['action'] );
+$hit = $waf->evaluate( waf_request( array(
+	'uri'            => '/wp-login.php',
+	'method'         => 'POST',
+	'raw_body'       => $big_body,
+	'content_type'   => 'application/x-www-form-urlencoded',
+	'content_length' => 70000,
+) ) );
+check( 'oversized login body is block-action', null !== $hit && 'waf_oversized' === $hit['rule'] && 'block' === $hit['action'] );
+check(
+	'oversized multipart upload not flagged for size',
+	null === $waf->evaluate( waf_request( array(
+		'uri'            => '/wp-admin/async-upload.php',
+		'method'         => 'POST',
+		'content_type'   => 'multipart/form-data; boundary=x',
+		'content_length' => 5000000,
+	) ) )
+);
+waf_set_raw( 'waf_max_body_kb', 128 );
+check( 'waf_max_body_kb honoured', 128 * 1024 === Waf::max_body_bytes() );
+check(
+	'body under raised limit not oversized',
+	null === $waf->evaluate( waf_request( array(
+		'uri'          => '/wp-json/wp/v2/posts',
+		'method'       => 'POST',
+		'raw_body'     => '{"title":"hello"}',
+		'content_type' => 'application/json',
+	) ) )
+);
+waf_set_raw( 'waf_max_body_kb', 99999 );
+check( 'waf_max_body_kb clamped to 1024', 1024 * 1024 === Waf::max_body_bytes() );
+waf_unset_raw( 'waf_max_body_kb' );
+
+// Sensitive files.
+foreach ( array( '/wp-config.php', '/.env', '/.git/config', '/.git/refs/heads/main', '/wp-content/debug.log', '/backup.sql' ) as $path ) {
+	$hit = $waf->evaluate( waf_request( array( 'uri' => $path ) ) );
+	check( "sensitive file {$path} flagged", null !== $hit && 'sensitive_file_access' === $hit['rule'] );
+}
+check( 'wp-config blog slug still passes', null === $waf->evaluate( waf_request( array( 'uri' => '/blog/fix-wp-config-php-errors/' ) ) ) );
+
+// Upload inspection.
+check( 'upload shell.php flagged', 'waf_upload_executable' === Waf::upload_filename_hit( 'shell.php' )['rule'] );
+check( 'upload double extension flagged', 'waf_upload_double_extension' === Waf::upload_filename_hit( 'shell.php.jpg' )['rule'] );
+check( 'upload .htaccess flagged', null !== Waf::upload_filename_hit( '.htaccess' ) );
+check( 'upload photo.jpg passes', null === Waf::upload_filename_hit( 'photo.jpg' ) );
+check( 'upload archive.tar.gz passes', null === Waf::upload_filename_hit( 'archive.tar.gz' ) );
+check( 'upload my.photo.2024.jpg passes', null === Waf::upload_filename_hit( 'my.photo.2024.jpg' ) );
+check(
+	'upload filename in request flagged',
+	null !== $waf->evaluate( waf_request( array(
+		'uri'    => '/wp-admin/async-upload.php',
+		'method' => 'POST',
+		'files'  => array( 'evil.php' ),
+	) ) )
+);
+
+$GLOBALS['abss_test_can'] = false;
+Settings::update( array( 'waf_mode' => 'monitor' ) );
+$file   = array( 'name' => 'shell.php', 'type' => 'application/x-php', 'tmp_name' => '', 'error' => 0, 'size' => 10 );
+$result = $waf->inspect_upload( $file );
+check( 'upload monitor mode logs but allows', empty( $result['error'] ) );
+Settings::update( array( 'waf_mode' => 'block' ) );
+$result = $waf->inspect_upload( $file );
+check( 'upload block mode rejects php', ! empty( $result['error'] ) );
+$file   = array( 'name' => 'photo.jpg', 'type' => 'text/html', 'tmp_name' => '', 'error' => 0, 'size' => 10 );
+$result = $waf->inspect_upload( $file );
+check( 'upload MIME mismatch rejected in block mode', ! empty( $result['error'] ) );
+$file   = array( 'name' => 'photo.jpg', 'type' => 'image/jpeg', 'tmp_name' => '', 'error' => 0, 'size' => 10 );
+$result = $waf->inspect_upload( $file );
+check( 'upload clean image passes in block mode', empty( $result['error'] ) );
+$GLOBALS['abss_test_can'] = true;
+$file   = array( 'name' => 'shell.php', 'type' => 'application/x-php', 'tmp_name' => '', 'error' => 0, 'size' => 10 );
+$result = $waf->inspect_upload( $file );
+check( 'upload admin exempt by default', empty( $result['error'] ) );
+Settings::update( array( 'waf_inspect_admins' => true ) );
+$result = $waf->inspect_upload( $file );
+check( 'upload admin inspected when waf_inspect_admins on', ! empty( $result['error'] ) );
+Settings::update( array( 'waf_inspect_admins' => false, 'waf_mode' => 'monitor' ) );
+
+// Custom rules.
+check( 'custom rule valid', true === Waf::validate_custom_rule( array( 'pattern' => 'evilbot', 'action' => 'block', 'label' => 'bot' ) ) );
+check( 'custom rule invalid regex rejected', true !== Waf::validate_custom_rule( array( 'pattern' => '([a-z', 'action' => 'block' ) ) );
+check( 'custom rule catastrophic rejected', true !== Waf::validate_custom_rule( array( 'pattern' => '(a+)+$', 'action' => 'block' ) ) );
+check( 'custom rule catastrophic .* rejected', true !== Waf::validate_custom_rule( array( 'pattern' => '(.*)*x', 'action' => 'block' ) ) );
+check( 'custom rule too long rejected', true !== Waf::validate_custom_rule( array( 'pattern' => str_repeat( 'a', 201 ), 'action' => 'block' ) ) );
+check( 'custom rule bad action rejected', true !== Waf::validate_custom_rule( array( 'pattern' => 'x', 'action' => 'destroy' ) ) );
+check( 'custom rule backreference rejected', true !== Waf::validate_custom_rule( array( 'pattern' => '(a)\\1', 'action' => 'block' ) ) );
+waf_set_raw( 'waf_custom_rules', array(
+	array( 'pattern' => 'evilbot', 'action' => 'block', 'label' => 'Evil bot' ),
+	array( 'pattern' => '(a+)+$', 'action' => 'block', 'label' => 'bad' ),
+) );
+$hit = waf_get( 'hello evilbot world' );
+check( 'custom rule matches with block action', null !== $hit && 'custom_1' === $hit['rule'] && 'block' === $hit['action'] );
+check( 'custom rule clean value passes', null === waf_get( 'hello world' ) );
+waf_unset_raw( 'waf_custom_rules' );
+
+// Rate limiting.
+$limiter = new WafRateLimit( static function () { return 1700000000; } );
+check( 'rate limit login default 30', 30 === $limiter->limit_for_group( 'login' ) );
+check( 'rate limit general off by default', 0 === $limiter->limit_for_group( 'general' ) );
+$last = null;
+for ( $i = 0; $i < 31; $i++ ) {
+	$last = $limiter->check( '198.51.100.9', 'login' );
+}
+check( 'rate limit triggers after limit', false === $last['allowed'] && 31 === $last['count'] && $last['retry_after'] > 0 );
+check( 'rate limit other IP unaffected', true === $limiter->check( '198.51.100.10', 'login' )['allowed'] );
+Settings::update( array( 'login_allowlist' => array( '198.51.100.11' ) ) );
+for ( $i = 0; $i < 35; $i++ ) {
+	$last = $limiter->check( '198.51.100.11', 'login' );
+}
+check( 'rate limit allowlisted IP exempt', true === $last['allowed'] && true === $last['exempt'] );
+Settings::update( array( 'login_allowlist' => array() ) );
+waf_set_raw( 'waf_rate_limit_per_minute', 5 );
+check( 'rate limit configured applies to general', 5 === $limiter->limit_for_group( 'general' ) );
+waf_set_raw( 'waf_rate_limit_enabled', false );
+check( 'rate limit can be disabled', 0 === $limiter->limit_for_group( 'login' ) );
+waf_unset_raw( 'waf_rate_limit_per_minute' );
+waf_unset_raw( 'waf_rate_limit_enabled' );
+
+// Learning mode + exclusions.
+delete_option( Waf::LEARNING_OPTION );
+waf_set_raw( 'waf_mode', 'learning' );
+check( 'learning mode recognised', 'learning' === $waf->mode() );
+$hit = $waf->inspect( waf_request( array( 'uri' => '/search/', 'get' => array( 'q' => '<script>x</script>' ) ) ) );
+check( 'learning mode allows request', null !== $hit );
+$entries = Waf::learning_entries();
+check( 'learning entry recorded with param', 1 === count( $entries ) && 'q' === $entries[0]['param'] && '/search/' === $entries[0]['path'] );
+$waf->inspect( waf_request( array( 'uri' => '/search/', 'get' => array( 'q' => '<script>y</script>' ) ) ) );
+$entries = Waf::learning_entries();
+check( 'learning entry count increments', 1 === count( $entries ) && 2 === $entries[0]['count'] );
+check( 'exclusion added by admin', Waf::add_exclusion( array( 'path' => '/search/', 'param' => 'q', 'rule' => 'xss_script_tag' ) ) );
+check(
+	'exclusion honoured',
+	null === $waf->evaluate( waf_request( array( 'uri' => '/search/', 'get' => array( 'q' => '<script>x</script>' ) ) ) )
+);
+check(
+	'exclusion does not cover other params',
+	null !== $waf->evaluate( waf_request( array( 'uri' => '/search/', 'get' => array( 'other' => '<script>x</script>' ) ) ) )
+);
+check( 'all-empty exclusion rejected', null === Waf::sanitize_exclusion( array() ) );
+$GLOBALS['abss_test_can'] = false;
+check( 'exclusion add requires manage_options', false === Waf::add_exclusion( array( 'path' => '/x/' ) ) );
+$GLOBALS['abss_test_can'] = true;
+check( 'exclusion removed', Waf::remove_exclusion( 0 ) && array() === Waf::exclusions() );
+check( 'learning entries cleared', Waf::clear_learning_entries() && array() === Waf::learning_entries() );
+Settings::update( array( 'waf_mode' => 'monitor' ) );
+
+
+
+// Block-mode enforcement decisions.
+Settings::update( array( 'waf_mode' => 'block' ) );
+$hit = $waf->inspect( waf_request( array(
+	'uri'          => '/wp-json/wp/v2/posts',
+	'method'       => 'POST',
+	'raw_body'     => str_repeat( 'a', 70000 ),
+	'content_type' => 'application/json',
+) ) );
+check( 'oversized general body does not block in block mode', null !== $hit && 'waf_oversized' === $hit['rule'] );
+waf_set_raw( 'waf_custom_rules', array( array( 'pattern' => 'evilbot', 'action' => 'monitor', 'label' => 'bot' ) ) );
+$hit = $waf->inspect( waf_request( array( 'get' => array( 'q' => 'evilbot' ) ) ) );
+check( 'monitor-action custom rule does not block in block mode', null !== $hit && 'custom_1' === $hit['rule'] );
+waf_unset_raw( 'waf_custom_rules' );
+waf_set_raw( 'waf_rate_limit_per_minute', 2 );
+$login_post = waf_request( array(
+	'uri'    => '/wp-login.php',
+	'method' => 'POST',
+	'ip'     => '198.51.100.99',
+	'post'   => array( 'log' => 'someone' ),
+) );
+$waf->inspect( $login_post );
+$waf->inspect( $login_post );
+$rate_blocked = false;
+try {
+	$waf->inspect( $login_post );
+} catch ( ABSS_Test_WP_Die $e ) {
+	$rate_blocked = true;
+}
+check( 'rate limit blocks with 429 die in block mode', $rate_blocked );
+waf_unset_raw( 'waf_rate_limit_per_minute' );
+Settings::update( array( 'waf_mode' => 'monitor' ) );
+
+
 echo $failures ? "\n{$failures} failure(s)\n" : "\nAll WAF tests passed.\n";
 exit( $failures ? 1 : 0 );

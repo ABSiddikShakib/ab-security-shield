@@ -15,7 +15,16 @@
  *
  * Fail-safe rule: anything that cannot be verified is reported as
  * "could not verify" — never as clean and never as infected.
- * No file is repaired or deleted automatically.
+ * No file is repaired or deleted automatically. Safe
+ * restoration means exactly two things: restoring a file an
+ * administrator previously quarantined (Quarantine::restore,
+ * hash-verified), or the administrator manually replacing a
+ * file from an official WordPress/plugin/theme release or a
+ * known-good backup. This plugin never downloads a
+ * replacement file from the internet and never auto-restores:
+ * an automated "repair" fetched over the network would be a
+ * code-execution channel if the source or connection were
+ * compromised, and would destroy evidence of the intrusion.
  *
  * @package ABSecurityShield
  */
@@ -153,6 +162,33 @@ class FileIntegrity {
 		if ( null !== $result ) {
 			$state['baseline'] = $result;
 		}
+	}
+
+	/**
+	 * Safe-restoration guidance for integrity findings.
+	 *
+	 * @return string
+	 */
+	public static function restoration_guidance() {
+		return __( 'Restore only from quarantine (a file you quarantined earlier, hash-verified on restore) or by manually replacing the file from an official WordPress.org release or a known-good backup, then re-run the scan. This plugin never downloads replacement files from the internet and never auto-restores: an automated repair channel would itself be an attack surface, and overwriting files destroys evidence of how the site was compromised.', 'ab-security-shield' );
+	}
+
+	/**
+	 * Restore a quarantined file (the only restore path this
+	 * class offers). Delegates to Quarantine, which verifies
+	 * hashes and refuses overwrites without explicit
+	 * confirmation. Callers from the web must check
+	 * capability + nonce first (Quarantine's admin_post
+	 * handler does).
+	 *
+	 * @param string          $quarantine_id     Quarantine item ID.
+	 * @param bool            $confirm_overwrite Explicit overwrite confirmation.
+	 * @param Quarantine|null $quarantine        Optional instance for tests.
+	 * @return array<string,mixed> Quarantine::restore() result.
+	 */
+	public function restore_from_quarantine( $quarantine_id, $confirm_overwrite = false, $quarantine = null ) {
+		$quarantine = null !== $quarantine ? $quarantine : new Quarantine( $this->clock, $this->base_path );
+		return $quarantine->restore( $quarantine_id, $confirm_overwrite );
 	}
 
 	/**

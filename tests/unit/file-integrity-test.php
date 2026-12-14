@@ -266,7 +266,7 @@ $summary = $baseline->create();
 check( 'baseline created with file count', 4 === $summary['total_files'] && $baseline->exists() );
 check( 'baseline metadata has creator and versions', $summary['created_at'] === $now && '1.0' === $summary['components'][0]['version'] );
 $stored_baseline = get_option( IntegrityBaseline::OPTION_NAME );
-check( 'baseline manifest stores sha256:size', 1 === preg_match( '/^[a-f0-9]{64}:\d+$/', $stored_baseline['components']['plugin:my-plugin']['files']['my-plugin.php'] ) );
+check( 'baseline manifest stores sha256:size:perms', 1 === preg_match( '/^[a-f0-9]{64}:\d+:[0-7]{4}$/', $stored_baseline['components']['plugin:my-plugin']['files']['my-plugin.php'] ) );
 
 $clean_compare = $baseline->compare();
 check( 'baseline compare clean when unchanged', 0 === $clean_compare['counts']['changed'] + $clean_compare['counts']['new'] + $clean_compare['counts']['missing'] );
@@ -314,6 +314,85 @@ check( 'baseline changes logged', count( $bl_log ) >= 1 );
 
 check( 'baseline delete works', true === $baseline->delete() && ! $baseline->exists() );
 check( 'baseline delete when absent is false', false === $baseline->delete() );
+
+
+// --- v2.2.1 Batch B: HMAC, permissions, custom paths, guidance ---
+check( 'restoration guidance says never download/auto-restore', false !== strpos( FileIntegrity::restoration_guidance(), 'never downloads' ) && false !== strpos( FileIntegrity::restoration_guidance(), 'quarantine' ) );
+
+// Restore fixture content, recreate a clean signed baseline.
+file_put_contents( $bl_base . 'wp-content/themes/my-theme/functions.php', "<?php // theme\n" );
+file_put_contents( $bl_base . 'wp-content/plugins/my-plugin/lib/helper.php', "<?php // helper\n" );
+if ( file_exists( $bl_base . 'wp-content/plugins/my-plugin/evil.php' ) ) {
+	unlink( $bl_base . 'wp-content/plugins/my-plugin/evil.php' );
+}
+$baseline->create();
+$stored_signed = get_option( IntegrityBaseline::OPTION_NAME );
+check( 'baseline is HMAC signed', ! empty( $stored_signed['hmac'] ) && 'valid' === $baseline->hmac_status( $stored_signed ) );
+check( 'summary reports hmac valid', 'valid' === $baseline->summary()['hmac_status'] );
+
+// Permission change reported separately from content change.
+$helper = $bl_base . 'wp-content/plugins/my-plugin/lib/helper.php';
+$perms_before = fileperms( $helper ) & 07777;
+chmod( $helper, 0777 );
+$perm_compare = $baseline->compare();
+check( 'permission change detected', 1 === $perm_compare['counts']['permission_changed'] && 0 === $perm_compare['counts']['changed'] );
+check( 'permission finding shows old -> new', false !== strpos( $perm_compare['findings']['permission_changed'][0], '0777' ) );
+chmod( $helper, $perms_before );
+$perm_clean = $baseline->compare();
+check( 'permission restored compares clean', 0 === $perm_clean['counts']['permission_changed'] );
+
+// Pure perms comparison incl. legacy entries without perms.
+$pure_perms = IntegrityBaseline::compare_manifests(
+	array( 'plugin:a' => array( 'type' => 'plugin', 'slug' => 'a', 'version' => '1', 'files' => array( 'a.php' => 'h:1:0644', 'b.php' => 'h:1' ) ) ),
+	array( 'plugin:a' => array( 'type' => 'plugin', 'slug' => 'a', 'version' => '1', 'files' => array( 'a.php' => 'h:1:0777', 'b.php' => 'h:1:0777' ) ) )
+);
+check( 'pure perms change counted once, legacy skipped', 1 === $pure_perms['counts']['permission_changed'] && 0 === $pure_perms['counts']['changed'] );
+
+// Tampered manifest: compare refused, alert event fired.
+$tampered = $stored_signed;
+$tampered['components']['plugin:my-plugin']['files']['my-plugin.php'] = hash( 'sha256', 'forged' ) . ':6:0644';
+update_option( IntegrityBaseline::OPTION_NAME, $tampered );
+$tamper_result = $baseline->compare();
+check( 'tampered baseline compare refused', ! empty( $tamper_result['tampered'] ) && 'invalid' === $tamper_result['hmac_status'] && '' !== $tamper_result['error'] );
+check( 'tampered baseline counts zeroed not clean-claimed', 0 === $tamper_result['counts']['changed'] && array() === $tamper_result['components'] );
+$fired_types = array_map( static function ( $fired ) { return $fired[1][0]; }, $GLOBALS['abss_test_actions_fired'] );
+check( 'tamper fires abss_security_event', in_array( 'baseline_tampered', $fired_types, true ) );
+
+// Unsigned legacy baseline: compared but flagged.
+$legacy = $stored_signed;
+unset( $legacy['hmac'] );
+update_option( IntegrityBaseline::OPTION_NAME, $legacy );
+$legacy_result = $baseline->compare();
+check( 'unsigned legacy compared with flag', 'unsigned-legacy' === $legacy_result['hmac_status'] && empty( $legacy_result['tampered'] ) );
+update_option( IntegrityBaseline::OPTION_NAME, $stored_signed );
+
+// Custom monitored paths.
+mkdir( $bl_base . 'custom-dir', 0777, true );
+file_put_contents( $bl_base . 'custom-dir/watched.txt', "watched v1\n" );
+file_put_contents( $bl_base . 'custom-file.txt', "single v1\n" );
+file_put_contents( $bl_base . 'wp-config.php', "secrets\n" );
+$custom_baseline = new IntegrityBaseline(
+	static function () use ( &$now ) { return $now; },
+	$bl_inventory,
+	$bl_base . 'wp-content',
+	$bl_base,
+	static function () {
+		return array( 'custom-dir', 'custom-file.txt', '../outside.txt', 'wp-config.php', '/etc/passwd', 'missing-dir' );
+	}
+);
+$validated = $custom_baseline->validate_custom_paths( array( 'custom-dir', '../x', 'wp-config.php' ) );
+check( 'custom path validation accepts inside, rejects traversal/wp-config', 1 === count( $validated['valid'] ) && 2 === count( $validated['rejected'] ) );
+$custom_summary = $custom_baseline->create();
+check( 'custom paths baselined, rejected reported', $custom_summary['total_files'] >= 6 && count( $custom_summary['custom_rejected'] ) >= 4 );
+file_put_contents( $bl_base . 'custom-dir/watched.txt', "watched v2 tampered\n" );
+$custom_compare = $custom_baseline->compare();
+check( 'custom dir change detected', in_array( 'custom-dir/watched.txt', $custom_compare['findings']['changed'], true ) );
+check( 'custom rejected still reported on compare', count( $custom_compare['custom_rejected'] ) >= 4 );
+$custom_baseline->delete();
+unlink( $bl_base . 'custom-dir/watched.txt' );
+rmdir( $bl_base . 'custom-dir' );
+unlink( $bl_base . 'custom-file.txt' );
+unlink( $bl_base . 'wp-config.php' );
 
 // Restore fixture files and clean baseline tree.
 $bl_iterator = new RecursiveIteratorIterator(

@@ -43,7 +43,7 @@ Settings::ensure_defaults();
 Settings::update( array( 'vulnerability_api_key' => 'SECRET-KEY-12345' ) );
 
 check( 'activity table created', false !== strpos( implode( ' ', $GLOBALS['abss_test_dbdelta'] ), 'wp_abss_activity_log' ) );
-check( 'db version upgraded to 2', 2 === (int) get_option( 'abss_db_version' ) );
+check( 'db version upgraded to 3 (hash chain)', 3 === (int) get_option( 'abss_db_version' ) );
 check( 'daily prune cron scheduled', false !== wp_next_scheduled( ActivityLog::CRON_HOOK ) );
 check( 'event hooks registered', isset( $GLOBALS['abss_test_hooks']['user_register'] ) && isset( $GLOBALS['abss_test_hooks']['upgrader_process_complete'] ) );
 
@@ -273,9 +273,9 @@ check( 'correlation (a) deduped per rule+IP in window', $before + 1 === $suspici
 // (a) Miss: no WAF hit.
 $before = $suspicious();
 for ( $i = 0; $i < 3; $i++ ) {
-	$seed( 'failed_login', 'Failed login attempt for username admin.', '198.51.100.78', 'admin' );
+	$seed( 'failed_login', 'Failed login attempt for username admin78.', '198.51.100.78', 'admin78' );
 }
-$seed( 'lockout_created', 'Login locked.', '198.51.100.78', 'admin' );
+$seed( 'lockout_created', 'Login locked.', '198.51.100.78', 'admin78' );
 check( 'correlation (a) miss without WAF hit', $before === $suspicious() );
 
 // (b) Hit: admin login after 2 lockouts, different IP.
@@ -339,6 +339,110 @@ check( 'correlation toggle off silences rules', $before === $suspicious() );
 Settings::update( array( 'activity_correlation_enabled' => true ) );
 check( 'correlation on by default in defaults', true === Settings::defaults()['activity_correlation_enabled'] );
 check( 'suspicious_activity is a known event type', ActivityLog::is_known_event_type( 'suspicious_activity' ) );
+
+// --- Batch C: correlation rules (e) and (f) --------------------------------
+$GLOBALS['abss_test_transient_store'] = array();
+$now += 2 * DAY_IN_SECONDS;
+$before = $suspicious();
+$seed( 'two_factor_disabled', 'Two-factor authentication changed for user boss2.', '198.51.100.87', 'boss2' );
+$seed( 'admin_login', 'Administrator boss2 logged in.', '198.51.100.87', 'boss2' );
+check( 'correlation (e) 2FA disabled + admin login fires', $before + 1 === $suspicious() );
+$now += 2 * HOUR_IN_SECONDS;
+$before = $suspicious();
+$seed( 'two_factor_disabled', 'Two-factor authentication changed for user other2.', '198.51.100.88', 'other2' );
+$seed( 'admin_login', 'Administrator boss2 logged in.', '198.51.100.88', 'boss2' );
+check( 'correlation (e) miss for different user', $before === $suspicious() );
+$now += 2 * HOUR_IN_SECONDS;
+$before = $suspicious();
+$seed( 'lockout_created', 'Login locked for username multi1.', '198.51.100.90', 'multi1' );
+$seed( 'lockout_created', 'Login locked for username multi1.', '198.51.100.91', 'multi1' );
+check( 'correlation (f) no hit at 2 lockouts', $before === $suspicious() );
+$seed( 'lockout_created', 'Login locked for username multi1.', '198.51.100.90', 'multi1' );
+check( 'correlation (f) multi-IP lockout burst fires', $before + 1 === $suspicious() );
+
+// --- Batch C: hash chain + max rows -----------------------------------------
+$chain = $log->verify_chain();
+check( 'hash chain verifies over stored rows', $chain['ok'] && $chain['checked'] > 0 );
+// Tamper: edit a chained row's description in place.
+$tampered_id = 0;
+foreach ( $GLOBALS['wpdb']->tables['wp_abss_activity_log'] as $row ) {
+	if ( ! empty( $row->row_hash ) ) {
+		$row->description = 'Edited after the fact.';
+		$tampered_id      = (int) $row->id;
+		break;
+	}
+}
+$chain = $log->verify_chain();
+check( 'hash chain detects edited row', ! $chain['ok'] && $tampered_id === $chain['broken_at_id'] );
+// Legacy prefix: unhashed rows before the chain are unverifiable, not ok-washed.
+$GLOBALS['wpdb']->tables['wp_abss_activity_log'] = array(
+	(object) array(
+		'id'          => 1,
+		'event_type'  => 'admin_login',
+		'user_id'     => 1,
+		'user_login'  => 'legacyadmin',
+		'ip_address'  => '192.0.2.9',
+		'description' => 'Pre-chain event.',
+		'created_at'  => gmdate( 'Y-m-d H:i:s', $now - DAY_IN_SECONDS ),
+	),
+);
+$now += 60;
+$log->log( 'admin_login', 'Administrator admin logged in.' );
+$now += 60;
+$log->log( 'settings_changed', 'Security Shield settings changed: waf_mode.' );
+$chain = $log->verify_chain();
+check( 'legacy rows reported as unverifiable prefix', $chain['ok'] && 1 === $chain['unverifiable_prefix'] && 2 === $chain['checked'] );
+// Deleting a chained middle row breaks the next row's link.
+// (Deleting the head is indistinguishable from pruning and
+// is reported as unverifiable prefix, by design.)
+$now += 60;
+$log->log( 'plugin_activated', 'Plugin akismet/akismet.php activated.' );
+$chain = $log->verify_chain();
+check( 'chain still verifies with third chained row', $chain['ok'] && 3 === $chain['checked'] );
+$GLOBALS['wpdb']->tables['wp_abss_activity_log'] = array_values( array_filter(
+	$GLOBALS['wpdb']->tables['wp_abss_activity_log'],
+	static function ( $row ) { return 'settings_changed' !== $row->event_type; }
+) );
+$chain = $log->verify_chain();
+check( 'hash chain detects deleted middle row', ! $chain['ok'] );
+// Concurrent-insert fork: a row linking to an earlier (not
+// immediate) predecessor verifies, counted as a fork.
+$GLOBALS['wpdb']->tables['wp_abss_activity_log'] = array(
+	(object) array(
+		'id' => 1, 'event_type' => 'admin_login', 'user_id' => 1, 'user_login' => 'admin',
+		'ip_address' => '192.0.2.1', 'description' => 'First.', 'created_at' => '2026-12-12 12:00:00',
+		'prev_hash' => '', 'row_hash' => '',
+	),
+);
+$first = $GLOBALS['wpdb']->tables['wp_abss_activity_log'][0];
+$first->row_hash = ActivityLog::row_hash( '', (array) $first );
+$fork_fields = array(
+	'event_type' => 'admin_login', 'user_id' => 1, 'user_login' => 'admin',
+	'ip_address' => '192.0.2.1', 'description' => 'Forked concurrent insert.', 'created_at' => '2026-12-12 12:00:01',
+);
+$GLOBALS['wpdb']->insert( 'wp_abss_activity_log', array_merge( $fork_fields, array(
+	'prev_hash' => $first->row_hash,
+	'row_hash'  => ActivityLog::row_hash( $first->row_hash, $fork_fields ),
+) ) );
+$second_fields = array_merge( $fork_fields, array( 'description' => 'Normal successor.', 'created_at' => '2026-12-12 12:00:02' ) );
+$GLOBALS['wpdb']->insert( 'wp_abss_activity_log', array_merge( $second_fields, array(
+	'prev_hash' => $first->row_hash,
+	'row_hash'  => ActivityLog::row_hash( $first->row_hash, $second_fields ),
+) ) );
+$chain = $log->verify_chain();
+check( 'concurrent-insert fork tolerated and counted', $chain['ok'] && 1 === $chain['forks'] && 3 === $chain['checked'] );
+// activity_log_max_rows setting is read with clamping.
+$opts = get_option( Settings::OPTION_NAME );
+$opts['activity_log_max_rows'] = 250;
+update_option( Settings::OPTION_NAME, $opts );
+check( 'activity_log_max_rows honoured', 250 === ActivityLog::max_rows() );
+$opts['activity_log_max_rows'] = 5;
+update_option( Settings::OPTION_NAME, $opts );
+check( 'activity_log_max_rows clamped to minimum', 100 === ActivityLog::max_rows() );
+unset( $opts['activity_log_max_rows'] );
+update_option( Settings::OPTION_NAME, $opts );
+check( 'activity_log_max_rows defaults to built-in cap', ActivityLog::MAX_ROWS === ActivityLog::max_rows() );
+
 
 echo $failures ? "\n{$failures} failure(s)\n" : "\nAll activity log tests passed.\n";
 exit( $failures ? 1 : 0 );

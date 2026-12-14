@@ -3,6 +3,17 @@
  * Plugin/theme integrity baseline: an admin-created hash
  * snapshot used for change detection.
  *
+ * @package ABSecurityShield
+ */
+
+namespace ABSecurityShield;
+
+defined( 'ABSPATH' ) || exit;
+
+/*
+ * Plugin/theme integrity baseline: an admin-created hash
+ * snapshot used for change detection.
+ *
  * A baseline proves only that files changed (or did not)
  * since the snapshot was taken. It is NOT proof of
  * cleanliness: a snapshot of an already-infected site
@@ -10,21 +21,45 @@
  * baseline is shown.
  *
  * Storage: one non-autoloaded option holding, per component
- * (plugin/theme), a map of relative path => "sha256:size".
- * That compact form keeps a 20,000-file manifest to a few MB
- * without a custom table. Caps: 20,000 files total, 10 MB
- * per file; anything beyond is counted and reported as
- * truncated/skipped, never silently omitted. Uninstall
- * deletes the option.
+ * (plugin/theme/custom path), a map of relative path =>
+ * "sha256:size:perms" (perms as 4-digit octal, so permission
+ * changes are reported separately from content changes;
+ * baselines created before perms were recorded simply have
+ * no perms segment and permission comparison is skipped for
+ * those files). That compact form keeps a 20,000-file
+ * manifest to a few MB without a custom table. Caps: 20,000
+ * files total, 10 MB per file; anything beyond is counted
+ * and reported as truncated/skipped, never silently omitted.
+ * Uninstall deletes the option.
  *
- * @package ABSecurityShield
+ * The manifest is HMAC-SHA256 signed with a key derived from
+ * the site salts (wp_salt). compare() verifies the signature
+ * before trusting the manifest: a tampered manifest raises
+ * an integrity alert event and comparison is refused (a
+ * forged baseline must not be able to declare a hacked site
+ * "unchanged"). Rotating salts therefore invalidates the
+ * baseline by design — recreate it afterwards. Baselines
+ * created before signing existed have no signature; those
+ * are compared once with hmac_status "unsigned-legacy" and
+ * an event prompting recreation, because refusing them
+ * outright would silently disable change detection on
+ * upgrade. An attacker who can write options could strip
+ * the signature to reach that legacy path, which is why the
+ * unsigned state is always reported, never hidden.
+ *
+ * Custom monitored paths (setting integrity_custom_paths,
+ * array or newline/comma separated) may name files or
+ * directories inside ABSPATH, capped at 50 paths and by the
+ * same total file cap. Paths outside ABSPATH, symlinks
+ * resolving outside, and wp-config.php (its hash in an
+ * option would be an offline-cracking oracle for a weak
+ * database password) are rejected and reported, never
+ * silently monitored or silently dropped.
+ *
  */
-
-namespace ABSecurityShield;
 
 use Throwable;
 
-defined( 'ABSPATH' ) || exit;
 
 /**
  * Creates, compares and deletes the integrity baseline.
@@ -54,6 +89,11 @@ class IntegrityBaseline {
 	const MAX_FINDINGS_STORED = 200;
 
 	/**
+	 * Maximum custom monitored paths from settings.
+	 */
+	const MAX_CUSTOM_PATHS = 50;
+
+	/**
 	 * Clock callback. Injectable for tests.
 	 *
 	 * @var callable|null
@@ -75,15 +115,35 @@ class IntegrityBaseline {
 	private $content_dir;
 
 	/**
+	 * Site root (ABSPATH) for custom-path validation.
+	 * Injectable for tests.
+	 *
+	 * @var string
+	 */
+	private $base_path;
+
+	/**
+	 * Custom paths provider: fn() => array|string.
+	 * Injectable for tests.
+	 *
+	 * @var callable|null
+	 */
+	private $custom_paths_provider;
+
+	/**
 	 * Constructor.
 	 *
-	 * @param callable|null $clock              Optional clock for tests.
-	 * @param callable|null $inventory_provider Optional inventory for tests.
-	 * @param string|null   $content_dir        Optional content dir for tests.
+	 * @param callable|null $clock                 Optional clock for tests.
+	 * @param callable|null $inventory_provider    Optional inventory for tests.
+	 * @param string|null   $content_dir           Optional content dir for tests.
+	 * @param string|null   $base_path             Optional site root for tests.
+	 * @param callable|null $custom_paths_provider Optional custom paths for tests.
 	 */
-	public function __construct( $clock = null, $inventory_provider = null, $content_dir = null ) {
-		$this->clock              = $clock;
-		$this->inventory_provider = $inventory_provider;
+	public function __construct( $clock = null, $inventory_provider = null, $content_dir = null, $base_path = null, $custom_paths_provider = null ) {
+		$this->clock                 = $clock;
+		$this->inventory_provider    = $inventory_provider;
+		$this->custom_paths_provider = $custom_paths_provider;
+		$this->base_path             = null !== $base_path ? rtrim( $base_path, '/' ) . '/' : ABSPATH;
 		if ( null !== $content_dir ) {
 			$this->content_dir = rtrim( $content_dir, '/' ) . '/';
 		} elseif ( defined( 'WP_CONTENT_DIR' ) ) {
@@ -132,15 +192,17 @@ class IntegrityBaseline {
 			$login = is_object( $user ) && isset( $user->user_login ) ? (string) $user->user_login : '';
 		}
 
-		$baseline = array(
+		$baseline         = array(
 			'created_at'       => $this->now(),
 			'created_by'       => $user_id,
 			'created_by_login' => $login,
 			'total_files'      => $manifest['total_files'],
 			'truncated'        => $manifest['truncated'],
 			'skipped_large'    => $manifest['skipped_large'],
+			'custom_rejected'  => $manifest['custom_rejected'],
 			'components'       => $manifest['components'],
 		);
+		$baseline['hmac'] = $this->sign_manifest( $baseline );
 
 		update_option( self::OPTION_NAME, $baseline, false );
 
@@ -198,6 +260,8 @@ class IntegrityBaseline {
 			);
 		}
 		return array(
+			'hmac_status'      => $this->hmac_status( $baseline ),
+			'custom_rejected'  => isset( $baseline['custom_rejected'] ) && is_array( $baseline['custom_rejected'] ) ? $baseline['custom_rejected'] : array(),
 			'created_at'       => isset( $baseline['created_at'] ) ? (int) $baseline['created_at'] : 0,
 			'created_by'       => isset( $baseline['created_by'] ) ? (int) $baseline['created_by'] : 0,
 			'created_by_login' => isset( $baseline['created_by_login'] ) ? (string) $baseline['created_by_login'] : '',
@@ -219,28 +283,80 @@ class IntegrityBaseline {
 			return null;
 		}
 
+		$hmac_status = $this->hmac_status( $baseline );
+		if ( 'invalid' === $hmac_status ) {
+			// Tampered (or salt-rotated) manifest: refuse to
+			// compare. A forged baseline declaring "no
+			// changes" is exactly the attack signing exists
+			// to stop.
+			$this->log_event(
+				'baseline_tampered',
+				__( 'Integrity baseline signature verification failed: the stored baseline manifest was modified outside this plugin, or the site salts were rotated. Comparison was refused. If you rotated salts, recreate the baseline; otherwise treat this as a possible compromise and investigate.', 'ab-security-shield' )
+			);
+			return array(
+				'counts'              => array(
+					'changed'            => 0,
+					'new'                => 0,
+					'missing'            => 0,
+					'permission_changed' => 0,
+				),
+				'findings'            => array(
+					'changed'            => array(),
+					'new'                => array(),
+					'missing'            => array(),
+					'permission_changed' => array(),
+				),
+				'components'          => array(),
+				'checked_at'          => $this->now(),
+				'baseline_created_at' => isset( $baseline['created_at'] ) ? (int) $baseline['created_at'] : 0,
+				'baseline_truncated'  => ! empty( $baseline['truncated'] ),
+				'current_truncated'   => false,
+				'skipped_large'       => 0,
+				'hmac_status'         => 'invalid',
+				'tampered'            => true,
+				'custom_rejected'     => array(),
+				'error'               => __( 'Baseline signature verification failed. Comparison refused: the stored baseline may have been tampered with, or the site salts were rotated (recreate the baseline if so).', 'ab-security-shield' ),
+			);
+		}
+		if ( 'unsigned-legacy' === $hmac_status ) {
+			$this->log_event(
+				'baseline_unsigned',
+				__( 'Integrity baseline has no signature (created before baseline signing existed). It was compared, but please recreate the baseline so future tampering can be detected.', 'ab-security-shield' )
+			);
+		}
+
 		$current = $this->build_manifest();
 		$result  = self::compare_manifests(
 			(array) $baseline['components'],
 			$current['components']
 		);
 
+		$result['hmac_status']         = $hmac_status;
+		$result['tampered']            = false;
+		$result['custom_rejected']     = $current['custom_rejected'];
+		$result['error']               = '';
 		$result['checked_at']          = $this->now();
 		$result['baseline_created_at'] = isset( $baseline['created_at'] ) ? (int) $baseline['created_at'] : 0;
 		$result['baseline_truncated']  = ! empty( $baseline['truncated'] );
 		$result['current_truncated']   = $current['truncated'];
 		$result['skipped_large']       = $current['skipped_large'];
 
-		$changed = (int) $result['counts']['changed'] + (int) $result['counts']['new'] + (int) $result['counts']['missing'];
+		$changed = (int) $result['counts']['changed'] + (int) $result['counts']['new']
+			+ (int) $result['counts']['missing'] + (int) $result['counts']['permission_changed'];
 		if ( $changed > 0 ) {
+			// baseline_changes is an existing alertable event
+			// type: this is the modification-notification path
+			// (activity log + abss_security_event + throttled
+			// email alerts), reused rather than duplicated.
 			$this->log_event(
 				'baseline_changes',
 				sprintf(
-					/* translators: 1: changed count, 2: new count, 3: missing count. */
-					__( 'Integrity baseline comparison found %1$d changed, %2$d new and %3$d missing plugin/theme files since the baseline snapshot. Updates also change files; review anything you cannot explain under Security Shield > File Integrity.', 'ab-security-shield' ),
+					/* translators: 1: changed count, 2: new count, 3: missing count, 4: permission-changed count. */
+					__( 'Integrity baseline comparison found %1$d changed, %2$d new, %3$d missing and %4$d permission-changed files since the baseline snapshot. Updates also change files; review anything you cannot explain under Security Shield > File Integrity.', 'ab-security-shield' ),
 					(int) $result['counts']['changed'],
 					(int) $result['counts']['new'],
-					(int) $result['counts']['missing']
+					(int) $result['counts']['missing'],
+					(int) $result['counts']['permission_changed']
 				)
 			);
 		}
@@ -257,14 +373,16 @@ class IntegrityBaseline {
 	 */
 	public static function compare_manifests( array $baseline_components, array $current_components ) {
 		$counts     = array(
-			'changed' => 0,
-			'new'     => 0,
-			'missing' => 0,
+			'changed'            => 0,
+			'new'                => 0,
+			'missing'            => 0,
+			'permission_changed' => 0,
 		);
 		$findings   = array(
-			'changed' => array(),
-			'new'     => array(),
-			'missing' => array(),
+			'changed'            => array(),
+			'new'                => array(),
+			'missing'            => array(),
+			'permission_changed' => array(),
 		);
 		$components = array();
 		$keys       = array_unique( array_merge( array_keys( $baseline_components ), array_keys( $current_components ) ) );
@@ -274,14 +392,15 @@ class IntegrityBaseline {
 			$before = isset( $baseline_components[ $key ] ) ? (array) $baseline_components[ $key ] : null;
 			$after  = isset( $current_components[ $key ] ) ? (array) $current_components[ $key ] : null;
 			$row    = array(
-				'key'            => (string) $key,
-				'type'           => null !== $after && isset( $after['type'] ) ? (string) $after['type'] : ( isset( $before['type'] ) ? (string) $before['type'] : '' ),
-				'slug'           => null !== $after && isset( $after['slug'] ) ? (string) $after['slug'] : ( isset( $before['slug'] ) ? (string) $before['slug'] : '' ),
-				'version_before' => null !== $before && isset( $before['version'] ) ? (string) $before['version'] : '',
-				'version_after'  => null !== $after && isset( $after['version'] ) ? (string) $after['version'] : '',
-				'changed'        => 0,
-				'new'            => 0,
-				'missing'        => 0,
+				'key'                => (string) $key,
+				'type'               => null !== $after && isset( $after['type'] ) ? (string) $after['type'] : ( isset( $before['type'] ) ? (string) $before['type'] : '' ),
+				'slug'               => null !== $after && isset( $after['slug'] ) ? (string) $after['slug'] : ( isset( $before['slug'] ) ? (string) $before['slug'] : '' ),
+				'version_before'     => null !== $before && isset( $before['version'] ) ? (string) $before['version'] : '',
+				'version_after'      => null !== $after && isset( $after['version'] ) ? (string) $after['version'] : '',
+				'changed'            => 0,
+				'new'                => 0,
+				'missing'            => 0,
+				'permission_changed' => 0,
 			);
 
 			$before_files = null !== $before && isset( $before['files'] ) && is_array( $before['files'] ) ? $before['files'] : array();
@@ -294,11 +413,29 @@ class IntegrityBaseline {
 					if ( count( $findings['new'] ) < self::MAX_FINDINGS_STORED ) {
 						$findings['new'][] = $row['slug'] . '/' . $path;
 					}
-				} elseif ( (string) $before_files[ $path ] !== (string) $hash_size ) {
+					continue;
+				}
+				$before_entry = self::parse_manifest_entry( (string) $before_files[ $path ] );
+				$after_entry  = self::parse_manifest_entry( (string) $hash_size );
+				if ( $before_entry['hash'] !== $after_entry['hash']
+					|| $before_entry['size'] !== $after_entry['size'] ) {
 					++$counts['changed'];
 					++$row['changed'];
 					if ( count( $findings['changed'] ) < self::MAX_FINDINGS_STORED ) {
 						$findings['changed'][] = $row['slug'] . '/' . $path;
+					}
+				}
+				// Permission changes are reported separately
+				// (a chmod to 0777 on an unchanged file is a
+				// classic persistence/weakening move). Skipped
+				// when either side predates perms recording.
+				if ( '' !== $before_entry['perms'] && '' !== $after_entry['perms']
+					&& $before_entry['perms'] !== $after_entry['perms'] ) {
+					++$counts['permission_changed'];
+					++$row['permission_changed'];
+					if ( count( $findings['permission_changed'] ) < self::MAX_FINDINGS_STORED ) {
+						$findings['permission_changed'][] = $row['slug'] . '/' . $path
+							. ' (' . $before_entry['perms'] . ' -> ' . $after_entry['perms'] . ')';
 					}
 				}
 			}
@@ -326,16 +463,24 @@ class IntegrityBaseline {
 	 * Hash every plugin/theme file into a manifest, bounded
 	 * by the file-count and per-file-size caps.
 	 *
-	 * @return array{components:array<string,mixed>,total_files:int,truncated:bool,skipped_large:int}
+	 * @return array{components:array<string,mixed>,total_files:int,truncated:bool,skipped_large:int,custom_rejected:array<int,array{path:string,reason:string}>}
 	 */
 	private function build_manifest() {
 		$components    = array();
 		$total         = 0;
 		$truncated     = false;
 		$skipped_large = 0;
+		$inventory     = $this->inventory();
+		$custom        = $this->custom_components();
+		$inventory     = array_merge( $inventory, $custom['components'] );
 
-		foreach ( $this->inventory() as $component ) {
-			$key   = $component['type'] . ':' . $component['slug'];
+		foreach ( $inventory as $component ) {
+			$key = $component['type'] . ':' . $component['slug'];
+			if ( isset( $components[ $key ] ) ) {
+				// Several custom files in one directory share a
+				// slug; keep their manifest entries distinct.
+				$key .= '#' . substr( hash( 'sha256', (string) ( ! empty( $component['file'] ) ? $component['file'] : $component['dir'] ) ), 0, 8 );
+			}
 			$files = array();
 
 			$paths = array();
@@ -378,7 +523,20 @@ class IntegrityBaseline {
 				if ( false === $hash ) {
 					continue;
 				}
-				$files[ $path['relative'] ] = strtolower( $hash ) . ':' . (int) $size;
+				if ( 'custom' === $component['type'] ) {
+					// A symlinked file inside a monitored
+					// directory must not pull in content from
+					// outside ABSPATH.
+					$real      = realpath( $path['full'] );
+					$base_real = realpath( $this->base_path );
+					if ( false === $real || false === $base_real
+						|| 0 !== strpos( $real, rtrim( $base_real, '/' ) . '/' ) ) {
+						continue;
+					}
+				}
+				$perms                      = fileperms( $path['full'] );
+				$files[ $path['relative'] ] = strtolower( $hash ) . ':' . (int) $size
+					. ':' . ( false !== $perms ? sprintf( '%04o', $perms & 07777 ) : '' );
 				++$total;
 			}
 
@@ -395,11 +553,278 @@ class IntegrityBaseline {
 		}
 
 		return array(
-			'components'    => $components,
-			'total_files'   => $total,
-			'truncated'     => $truncated,
-			'skipped_large' => $skipped_large,
+			'components'      => $components,
+			'total_files'     => $total,
+			'truncated'       => $truncated,
+			'skipped_large'   => $skipped_large,
+			'custom_rejected' => $custom['rejected'],
 		);
+	}
+
+	/**
+	 * Parse a manifest entry "sha256:size[:perms]".
+	 *
+	 * @param string $entry Manifest entry.
+	 * @return array{hash:string,size:string,perms:string}
+	 */
+	public static function parse_manifest_entry( $entry ) {
+		$parts = explode( ':', (string) $entry );
+		return array(
+			'hash'  => isset( $parts[0] ) ? $parts[0] : '',
+			'size'  => isset( $parts[1] ) ? $parts[1] : '',
+			'perms' => isset( $parts[2] ) ? $parts[2] : '',
+		);
+	}
+
+	/**
+	 * Configured custom monitored paths, raw.
+	 *
+	 * Setting integrity_custom_paths (fallback: empty until
+	 * the settings UI registers the key): array of paths, or
+	 * a newline/comma separated string. Paths may be
+	 * ABSPATH-relative or absolute inside ABSPATH.
+	 *
+	 * @return string[]
+	 */
+	public function configured_custom_paths() {
+		$raw = null !== $this->custom_paths_provider
+			? call_user_func( $this->custom_paths_provider )
+			: Settings::get( 'integrity_custom_paths', array() );
+		if ( is_string( $raw ) ) {
+			$raw = preg_split( '/[\r\n,]+/', $raw );
+		}
+		if ( ! is_array( $raw ) ) {
+			return array();
+		}
+		$paths = array();
+		foreach ( $raw as $candidate ) {
+			if ( is_string( $candidate ) && '' !== trim( $candidate ) ) {
+				$paths[] = trim( $candidate );
+			}
+		}
+		return array_values( array_unique( $paths ) );
+	}
+
+	/**
+	 * Validate custom paths against ABSPATH.
+	 *
+	 * @param string[]    $paths     Candidate paths.
+	 * @param string|null $base_path Site root (defaults to this instance's).
+	 * @return array{valid:array<int,array{relative:string,full:string,is_dir:bool}>,rejected:array<int,array{path:string,reason:string}>}
+	 */
+	public function validate_custom_paths( array $paths, $base_path = null ) {
+		$base      = null !== $base_path ? rtrim( $base_path, '/' ) . '/' : $this->base_path;
+		$base_real = realpath( $base );
+		$valid     = array();
+		$rejected  = array();
+		foreach ( array_values( $paths ) as $index => $candidate ) {
+			$candidate = trim( str_replace( '\\', '/', (string) $candidate ) );
+			if ( $index >= self::MAX_CUSTOM_PATHS ) {
+				$rejected[] = array(
+					'path'   => $candidate,
+					'reason' => 'over the ' . self::MAX_CUSTOM_PATHS . '-path cap',
+				);
+				continue;
+			}
+			$relative = $candidate;
+			if ( 0 === strpos( $candidate, rtrim( str_replace( '\\', '/', $base ), '/' ) . '/' ) ) {
+				$relative = substr( $candidate, strlen( rtrim( str_replace( '\\', '/', $base ), '/' ) ) + 1 );
+			} elseif ( '/' === substr( $candidate, 0, 1 ) || 1 === preg_match( '/^[A-Za-z]:\//', $candidate ) ) {
+				$rejected[] = array(
+					'path'   => $candidate,
+					'reason' => 'outside ABSPATH',
+				);
+				continue;
+			}
+			// Lexical traversal resolution.
+			$parts   = array();
+			$escaped = false;
+			foreach ( explode( '/', $relative ) as $part ) {
+				if ( '' === $part || '.' === $part ) {
+					continue;
+				}
+				if ( '..' === $part ) {
+					if ( array() === $parts ) {
+						$escaped = true;
+						break;
+					}
+					array_pop( $parts );
+					continue;
+				}
+				$parts[] = $part;
+			}
+			$relative = implode( '/', $parts );
+			if ( $escaped || '' === $relative ) {
+				$rejected[] = array(
+					'path'   => $candidate,
+					'reason' => 'outside ABSPATH',
+				);
+				continue;
+			}
+			if ( 'wp-config.php' === basename( $relative ) ) {
+				$rejected[] = array(
+					'path'   => $candidate,
+					'reason' => 'wp-config.php is never baselined (hash would aid offline password cracking)',
+				);
+				continue;
+			}
+			if ( 'wp-content/' . Quarantine::DIR_NAME === $relative
+				|| 0 === strpos( $relative, 'wp-content/' . Quarantine::DIR_NAME . '/' ) ) {
+				$rejected[] = array(
+					'path'   => $candidate,
+					'reason' => 'quarantine storage is not monitored',
+				);
+				continue;
+			}
+			$full = $base . $relative;
+			if ( ! file_exists( $full ) ) {
+				$rejected[] = array(
+					'path'   => $candidate,
+					'reason' => 'does not exist',
+				);
+				continue;
+			}
+			$real = realpath( $full );
+			if ( false === $real || false === $base_real
+				|| ( rtrim( $base_real, '/' ) !== $real
+					&& 0 !== strpos( $real, rtrim( $base_real, '/' ) . '/' ) ) ) {
+				$rejected[] = array(
+					'path'   => $candidate,
+					'reason' => 'resolves outside ABSPATH',
+				);
+				continue;
+			}
+			$valid[] = array(
+				'relative' => $relative,
+				'full'     => $real,
+				'is_dir'   => is_dir( $real ),
+			);
+		}
+		return array(
+			'valid'    => $valid,
+			'rejected' => $rejected,
+		);
+	}
+
+	/**
+	 * Custom paths as manifest components.
+	 *
+	 * @return array{components:array<int,array<string,string>>,rejected:array<int,array{path:string,reason:string}>}
+	 */
+	private function custom_components() {
+		$validated  = $this->validate_custom_paths( $this->configured_custom_paths() );
+		$components = array();
+		foreach ( $validated['valid'] as $path ) {
+			if ( $path['is_dir'] ) {
+				$components[] = array(
+					'type'    => 'custom',
+					'slug'    => $path['relative'],
+					'version' => '',
+					'dir'     => rtrim( $path['full'], '/' ) . '/',
+					'file'    => '',
+				);
+			} else {
+				$dir          = dirname( $path['relative'] );
+				$components[] = array(
+					'type'    => 'custom',
+					'slug'    => '.' === $dir ? '(site root)' : $dir,
+					'version' => '',
+					'dir'     => '',
+					'file'    => $path['full'],
+				);
+			}
+		}
+		return array(
+			'components' => $components,
+			'rejected'   => $validated['rejected'],
+		);
+	}
+
+	/**
+	 * HMAC-SHA256 signature over the canonical manifest.
+	 *
+	 * @param array<string,mixed> $baseline Baseline without (or with) hmac.
+	 * @return string Hex signature, or '' when no salt is available.
+	 */
+	public function sign_manifest( array $baseline ) {
+		$key = $this->signing_key();
+		if ( '' === $key ) {
+			return '';
+		}
+		return hash_hmac( 'sha256', $this->canonical_manifest( $baseline ), $key );
+	}
+
+	/**
+	 * Signature status: valid|invalid|unsigned-legacy.
+	 *
+	 * @param array<string,mixed> $baseline Stored baseline.
+	 * @return string
+	 */
+	public function hmac_status( array $baseline ) {
+		if ( empty( $baseline['hmac'] ) || ! is_string( $baseline['hmac'] ) ) {
+			return 'unsigned-legacy';
+		}
+		$expected = $this->sign_manifest( $baseline );
+		if ( '' === $expected ) {
+			return 'invalid';
+		}
+		return hash_equals( $expected, $baseline['hmac'] ) ? 'valid' : 'invalid';
+	}
+
+	/**
+	 * Canonical JSON of the signed fields, key-sorted so
+	 * option storage round-trips cannot change the bytes.
+	 *
+	 * @param array<string,mixed> $baseline Baseline.
+	 * @return string
+	 */
+	private function canonical_manifest( array $baseline ) {
+		$signed = array(
+			'created_at'      => isset( $baseline['created_at'] ) ? (int) $baseline['created_at'] : 0,
+			'created_by'      => isset( $baseline['created_by'] ) ? (int) $baseline['created_by'] : 0,
+			'total_files'     => isset( $baseline['total_files'] ) ? (int) $baseline['total_files'] : 0,
+			'truncated'       => ! empty( $baseline['truncated'] ),
+			'skipped_large'   => isset( $baseline['skipped_large'] ) ? (int) $baseline['skipped_large'] : 0,
+			'custom_rejected' => isset( $baseline['custom_rejected'] ) ? $baseline['custom_rejected'] : array(),
+			'components'      => isset( $baseline['components'] ) ? $baseline['components'] : array(),
+		);
+		$sorted = $this->sort_recursive( $signed );
+		return function_exists( 'wp_json_encode' )
+			? (string) wp_json_encode( $sorted )
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.json_encode_json_encode -- Fallback when wp_json_encode is unavailable.
+			: (string) json_encode( $sorted );
+	}
+
+	/**
+	 * Recursively key-sort an array for canonical encoding.
+	 *
+	 * @param mixed $value Value.
+	 * @return mixed
+	 */
+	private function sort_recursive( $value ) {
+		if ( ! is_array( $value ) ) {
+			return $value;
+		}
+		ksort( $value );
+		foreach ( $value as $key => $item ) {
+			$value[ $key ] = $this->sort_recursive( $item );
+		}
+		return $value;
+	}
+
+	/**
+	 * Salt-derived signing key. Never stored.
+	 *
+	 * @return string
+	 */
+	private function signing_key() {
+		if ( function_exists( 'wp_salt' ) ) {
+			return hash( 'sha256', wp_salt( 'auth' ) . '|' . wp_salt( 'secure_auth' ) . '|abss-integrity-baseline', true );
+		}
+		if ( defined( 'AUTH_KEY' ) && defined( 'SECURE_AUTH_KEY' ) ) {
+			return hash( 'sha256', AUTH_KEY . '|' . SECURE_AUTH_KEY . '|abss-integrity-baseline', true );
+		}
+		return '';
 	}
 
 	/**
@@ -517,9 +942,30 @@ class IntegrityBaseline {
 	 */
 	private function log_event( $event_type, $description ) {
 		try {
-			( new ActivityLog( $this->clock ) )->log( $event_type, $description );
+			if ( ActivityLog::is_known_event_type( $event_type ) ) {
+				( new ActivityLog( $this->clock ) )->log( $event_type, $description );
+				return;
+			}
 		} catch ( Throwable $e ) {
 			return;
+		}
+		// New event types (baseline_tampered/baseline_unsigned)
+		// are not yet in ActivityLog's known list; fire the
+		// same abss_security_event action ActivityLog fires,
+		// which is what email alerts listen to. Once the types
+		// are registered there this path is not taken, so
+		// there is no double-firing.
+		if ( function_exists( 'do_action' ) ) {
+			/** This action is documented in class-activity-log.php. */
+			do_action(
+				'abss_security_event',
+				$event_type,
+				array(
+					'user_login'  => '',
+					'ip_address'  => '',
+					'description' => substr( (string) $description, 0, 255 ),
+				)
+			);
 		}
 	}
 

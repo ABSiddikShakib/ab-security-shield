@@ -12,7 +12,25 @@ $_SERVER['REMOTE_ADDR'] = '203.0.113.10';
 require __DIR__ . '/wp-stubs.php';
 require __DIR__ . '/wp-admin-stubs.php';
 require __DIR__ . '/fake-wpdb.php';
-$GLOBALS['wpdb'] = new ABSS_Fake_WPDB();
+
+// CAS-aware fake: recovery-code consumption is a compare-and-swap
+// UPDATE on usermeta; simulate it against the user-meta stub store.
+class ABSS_Test_CAS_WPDB extends ABSS_Fake_WPDB {
+	public function query( $query ) {
+		if ( preg_match( "/UPDATE `wp_usermeta` SET meta_value = '(.+?)' WHERE user_id = (\d+) AND meta_key = '([^']*)' AND meta_value = '(.+)'$/s", $query, $m ) ) {
+			$this->queries[] = $query;
+			$user_id = (int) $m[2];
+			$current = $GLOBALS['abss_test_user_meta'][ $user_id ][ $m[3] ] ?? null;
+			if ( is_array( $current ) && serialize( array_values( $current ) ) === $m[4] ) {
+				$GLOBALS['abss_test_user_meta'][ $user_id ][ $m[3] ] = unserialize( $m[1], array( 'allowed_classes' => false ) );
+				return 1;
+			}
+			return 0;
+		}
+		return parent::query( $query );
+	}
+}
+$GLOBALS['wpdb'] = new ABSS_Test_CAS_WPDB();
 
 $failures = 0;
 function check( $label, $condition ) {
@@ -118,7 +136,7 @@ $woo_field = ob_get_clean();
 check( 'woocommerce field renders code input', false !== strpos( $woo_field, 'name="abss_2fa_code"' ) );
 
 // H1: failed 2FA codes count toward lockouts.
-$lp = new ABSecurityShield\LoginProtection( $clock );
+$lp = new ABSecurityShield\LoginProtection( $clock, static function ( $seconds ) {} );
 Settings::update( array( 'login_protection_enabled' => true, 'login_max_attempts' => 3, 'login_lockout_minutes' => 15 ) );
 $err = new WP_Error( 'abss_two_factor_failed', 'bad code' );
 check( 'failed 2FA counted 1', $lp->record_failure( 'victim', $err ) );
@@ -182,6 +200,39 @@ $secret3 = $tf2->start_enrolment( 22 );
 check( 'enrolment confirm fails closed without randomness',
 	false === $tf_fail->confirm_enrolment( 22, TwoFactor::totp( $secret3, $now ) )
 	&& ! $tf2->user_enrolled( 22 ) );
+
+
+// --- Batch C: duplicate meta, atomic recovery, trusted device vs 2FA -----
+$now = 1700002000;
+$tf3 = new TwoFactor( $clock );
+$secret31 = $tf3->start_enrolment( 31 );
+$codes31  = $tf3->confirm_enrolment( 31, TwoFactor::totp( $secret31, $now ) );
+check( 'batch C enrolment confirmed', is_array( $codes31 ) );
+// Duplicate rows: first row wins, second cannot resurrect/disable.
+$encrypted31 = get_user_meta( 31, TwoFactor::META_SECRET, true );
+$GLOBALS['abss_test_user_meta'][31][ TwoFactor::META_SECRET ]  = array( $encrypted31, 'garbage-second-row' );
+$GLOBALS['abss_test_user_meta'][31][ TwoFactor::META_ENABLED ] = array( 1, 0 );
+check( 'duplicate meta rows: first row authoritative', $tf3->user_enrolled( 31 ) );
+$now += 30;
+check( 'duplicate secret row does not break verification', $tf3->verify_code( 31, TwoFactor::totp( $secret31, $now ) ) );
+// Write cleans duplicates: recovery list becomes a single hash list.
+$GLOBALS['abss_test_user_meta'][31][ TwoFactor::META_RECOVERY ] = array( $codes31, $codes31 );
+$codes31b = $tf3->issue_recovery_codes( 31 );
+$stored31 = get_user_meta( 31, TwoFactor::META_RECOVERY, true );
+check( 'write cleans duplicate recovery rows', is_array( $codes31b ) && isset( $stored31[0] ) && is_string( $stored31[0] ) && 0 === strpos( $stored31[0], '$' ) );
+// Atomic recovery consumption: reuse rejected, CAS query shape used.
+check( 'recovery code consumed once (CAS)', $tf3->verify_code( 31, $codes31b[0] ) );
+check( 'recovery code reuse rejected (CAS)', ! $tf3->verify_code( 31, $codes31b[0] ) );
+check( 'recovery remaining decremented after CAS', TwoFactor::RECOVERY_COUNT - 1 === $tf3->recovery_remaining( 31 ) );
+$cas_queries = implode( "\n", $GLOBALS['wpdb']->queries );
+check( 'recovery consumption is compare-and-swap UPDATE', false !== strpos( $cas_queries, "meta_key = 'abss_2fa_recovery' AND meta_value =" ) );
+// Trusted-device cookie must NOT skip two-factor.
+$trusted31 = ( new ABSecurityShield\SessionManager( $clock ) )->issue_trusted_device( 31 );
+$_COOKIE[ ABSecurityShield\SessionManager::COOKIE_NAME ] = $trusted31;
+unset( $_POST['abss_2fa_code'] );
+$user31 = new WP_User( 31, 'trusteduser' );
+check( 'trusted device does not skip 2FA', $tf3->verify_login( $user31, 'trusteduser', 'pass' ) instanceof WP_Error );
+unset( $_COOKIE[ ABSecurityShield\SessionManager::COOKIE_NAME ] );
 
 
 echo $failures ? "\n{$failures} failure(s)\n" : "\nAll two-factor tests passed.\n";

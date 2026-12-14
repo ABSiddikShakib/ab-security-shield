@@ -2,6 +2,16 @@
 /**
  * Login protection: failed-login counting and lockouts.
  *
+ * @package ABSecurityShield
+ */
+
+namespace ABSecurityShield;
+
+defined( 'ABSPATH' ) || exit;
+
+/*
+ * Login protection: failed-login counting and lockouts.
+ *
  * Lockouts are keyed by IP address + username, never username
  * alone, so an attacker cannot lock the real admin out from a
  * different IP. A second, per-IP limit counts failures across
@@ -16,17 +26,45 @@
  * only by default, forwarded headers only via an explicitly
  * configured trusted proxy.
  *
+ * Progressive delay: each counted failure waits
+ * min(failures, 5) seconds before the response completes
+ * (login_progressive_delay, on by default). Trade-off: the
+ * delay holds a PHP worker, so on tiny shared hosting an
+ * attacker can tie up workers with slow failed logins;
+ * owners there, or behind CDN rate limiting, should switch
+ * it off. Attempts during a lockout are not delayed (the
+ * lockout already refuses them) and allowlisted IPs never
+ * wait. The delay function is injectable for tests.
+ *
+ * CAPTCHA: after login_captcha_after failures from an IP
+ * (default 3, 0 disables), the login and WooCommerce login
+ * forms show an accessible arithmetic question plus a
+ * honeypot field. No external service: the answer is kept
+ * as an HMAC in a short-lived transient, single-use. It is
+ * enforced only on form submissions (log/username fields),
+ * so application passwords and API auth from the same IP
+ * are not challenged; lockouts still apply to those.
+ *
+ * Credential stuffing: many distinct usernames from one IP,
+ * or many distinct IPs against one account, within an hour
+ * raise a credential_stuffing event (bounded queries over
+ * the attempts table, deduplicated per subject per hour).
+ *
+ * Suspicious logins: an administrator login from a new
+ * IP + user-agent-hash combination raises a
+ * suspicious_login event. The first combination seen seeds
+ * silently. A trusted-device cookie (SessionManager)
+ * suppresses the alert only; it never skips password or
+ * two-factor checks. Raw user agents are never stored,
+ * only their hash.
+ *
  * Emergency bypass: define ABSS_DISABLE_LOGIN_PROTECTION as true
  * in wp-config.php and this module registers no auth hooks.
  *
- * @package ABSecurityShield
  */
-
-namespace ABSecurityShield;
 
 use WP_Error;
 
-defined( 'ABSPATH' ) || exit;
 
 /**
  * Counts failed logins and enforces lockouts.
@@ -83,6 +121,33 @@ class LoginProtection {
 	const IP_LIMIT_WINDOW = HOUR_IN_SECONDS;
 
 	/**
+	 * Progressive-delay cap in seconds.
+	 */
+	const MAX_DELAY_SECONDS = 5;
+
+	/**
+	 * Credential-stuffing thresholds within one hour:
+	 * distinct usernames per IP / distinct IPs per account.
+	 */
+	const STUFFING_USERNAMES_PER_IP = 10;
+	const STUFFING_IPS_PER_ACCOUNT  = 10;
+
+	/**
+	 * Hard cap on rows fetched per stuffing check.
+	 */
+	const STUFFING_QUERY_LIMIT = 200;
+
+	/**
+	 * CAPTCHA challenge lifetime in seconds.
+	 */
+	const CAPTCHA_TTL = 600;
+
+	/**
+	 * Known admin login combinations kept per user.
+	 */
+	const MAX_KNOWN_LOGINS = 20;
+
+	/**
 	 * Clock callback returning a Unix timestamp. Injectable for tests.
 	 *
 	 * @var callable|null
@@ -90,12 +155,22 @@ class LoginProtection {
 	private $clock;
 
 	/**
+	 * Delay callback receiving seconds to wait. Injectable
+	 * for tests so no test ever really sleeps.
+	 *
+	 * @var callable|null
+	 */
+	private $delay;
+
+	/**
 	 * Constructor.
 	 *
 	 * @param callable|null $clock Optional clock for tests.
+	 * @param callable|null $delay Optional delay function for tests.
 	 */
-	public function __construct( $clock = null ) {
+	public function __construct( $clock = null, $delay = null ) {
 		$this->clock = $clock;
+		$this->delay = $delay;
 	}
 
 	/**
@@ -118,6 +193,13 @@ class LoginProtection {
 		add_filter( 'authenticate', array( $this, 'check_authentication' ), 30, 3 );
 		add_action( 'wp_login_failed', array( $this, 'record_failure' ), 10, 2 );
 		add_action( 'wp_login', array( $this, 'record_success' ), 10, 2 );
+		add_action( 'login_form', array( $this, 'render_captcha_field' ) );
+		add_action( 'woocommerce_login_form', array( $this, 'render_captcha_field' ) );
+
+		// Session invalidation / trusted-device handlers are
+		// registered here so they are live even before the
+		// main bootstrap lists SessionManager explicitly.
+		( new SessionManager( $this->clock ) )->register();
 	}
 
 	/**
@@ -161,6 +243,19 @@ class LoginProtection {
 			return new WP_Error(
 				'abss_login_locked',
 				__( 'Too many failed login attempts. Please try again later.', 'ab-security-shield' )
+			);
+		}
+
+		// CAPTCHA gate for form submissions once this IP has
+		// failed enough times. A wrong/missing answer is not
+		// a countable credential failure (see
+		// COUNTABLE_ERRORS), so math mistakes alone cannot
+		// lock an account; each challenge is single-use.
+		if ( $this->captcha_required( $ip, $username ) && $this->is_form_submission()
+			&& ! $this->verify_captcha_submission( $ip ) ) {
+			return new WP_Error(
+				'abss_captcha_failed',
+				__( 'Please answer the security question on the login form and try again.', 'ab-security-shield' )
 			);
 		}
 
@@ -238,8 +333,74 @@ class LoginProtection {
 		}
 
 		$this->prune( $now );
+		$this->detect_credential_stuffing( $ip, $canonical, $now );
+
+		if ( $counted ) {
+			$record = $this->get_record( $ip, $canonical );
+			$this->apply_progressive_delay( $record ? (int) $record->attempts : 1 );
+		}
 
 		return $counted;
+	}
+
+	/**
+	 * Progressive delay for a failure count: min(failures, 5)
+	 * seconds, never negative.
+	 *
+	 * @param int $failures Counted failures for the pair.
+	 * @return int Seconds to wait.
+	 */
+	public static function delay_seconds( $failures ) {
+		return max( 0, min( self::MAX_DELAY_SECONDS, (int) $failures ) );
+	}
+
+	/**
+	 * Wait the progressive delay when enabled.
+	 *
+	 * @param int $failures Counted failures for the pair.
+	 * @return void
+	 */
+	private function apply_progressive_delay( $failures ) {
+		if ( ! (bool) $this->setting_value( 'login_progressive_delay', true ) ) {
+			return;
+		}
+
+		$seconds = self::delay_seconds( $failures );
+
+		if ( $seconds <= 0 ) {
+			return;
+		}
+
+		if ( null !== $this->delay ) {
+			call_user_func( $this->delay, $seconds );
+			return;
+		}
+
+		sleep( $seconds );
+	}
+
+	/**
+	 * Read a setting that may not be in Settings::defaults()
+	 * yet, with a fallback default. Once the settings screen
+	 * exposes the key, Settings::get() wins; until then a
+	 * directly stored value is honoured over the fallback.
+	 *
+	 * @param string $key      Setting key.
+	 * @param mixed  $fallback Default when unset everywhere.
+	 * @return mixed
+	 */
+	private function setting_value( $key, $fallback ) {
+		$value = Settings::get( $key, null );
+
+		if ( null !== $value ) {
+			return $value;
+		}
+
+		$stored = get_option( Settings::OPTION_NAME, array() );
+
+		return is_array( $stored ) && array_key_exists( $key, $stored )
+			? $stored[ $key ]
+			: $fallback;
 	}
 
 	/**
@@ -336,7 +497,7 @@ class LoginProtection {
 	 * @param mixed  $user       WP_User object (unused).
 	 * @return void
 	 */
-	public function record_success( $user_login, $user = null ) { // phpcs:ignore Generic.CodeAnalysis.UnusedFunctionParameter.FoundAfterLastUsed -- WP_User is part of the wp_login action signature.
+	public function record_success( $user_login, $user = null ) {
 		if ( self::is_bypassed() || ! is_string( $user_login ) || '' === $user_login ) {
 			return;
 		}
@@ -346,6 +507,374 @@ class LoginProtection {
 		if ( '' !== $ip ) {
 			$this->unlock( $ip, $user_login );
 		}
+
+		$this->check_suspicious_login( $user_login, $user, $ip );
+	}
+
+	/**
+	 * Alert when an administrator logs in from a new
+	 * IP + user-agent-hash combination. The first known
+	 * combination seeds silently; a trusted-device cookie
+	 * suppresses the alert (only the alert — authentication
+	 * already happened normally, password and two-factor
+	 * included). The combination is remembered either way,
+	 * capped, hashes only.
+	 *
+	 * @param string $user_login Username that logged in.
+	 * @param mixed  $user       WP_User object.
+	 * @param string $ip         Visitor IP.
+	 * @return bool Whether a suspicious-login event fired.
+	 */
+	public function check_suspicious_login( $user_login, $user, $ip ) {
+		if ( ! (bool) $this->setting_value( 'login_suspicious_alerts', true ) ) {
+			return false;
+		}
+
+		if ( ! is_object( $user ) || ! isset( $user->ID ) || empty( $user->roles )
+			|| ! in_array( 'administrator', (array) $user->roles, true ) || '' === (string) $ip ) {
+			return false;
+		}
+
+		$user_id = (int) $user->ID;
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- Reading the user agent to hash it; never stored raw, never output.
+		$ua    = isset( $_SERVER['HTTP_USER_AGENT'] ) ? sanitize_text_field( wp_unslash( $_SERVER['HTTP_USER_AGENT'] ) ) : '';
+		$combo = hash( 'sha256', (string) $ip . '|' . hash( 'sha256', $ua ) );
+
+		$known = get_user_meta( $user_id, SessionManager::META_KNOWN_LOGINS, false );
+		if ( is_array( $known ) && isset( $known[0] ) && is_array( $known[0] ) ) {
+			$known = $known[0];
+		}
+		$known = is_array( $known ) ? array_values( array_filter( $known, 'is_string' ) ) : array();
+
+		$is_new = ! empty( $known ) && ! in_array( $combo, $known, true );
+
+		if ( ! in_array( $combo, $known, true ) ) {
+			$known[] = $combo;
+			if ( count( $known ) > self::MAX_KNOWN_LOGINS ) {
+				$known = array_slice( $known, -self::MAX_KNOWN_LOGINS );
+			}
+			// Delete-then-write: duplicate meta rows must not
+			// resurrect forgotten combinations.
+			delete_user_meta( $user_id, SessionManager::META_KNOWN_LOGINS );
+			update_user_meta( $user_id, SessionManager::META_KNOWN_LOGINS, $known );
+		}
+
+		if ( ! $is_new ) {
+			return false;
+		}
+
+		if ( ( new SessionManager( $this->clock ) )->is_trusted_device( $user_id ) ) {
+			return false;
+		}
+
+		( new ActivityLog( $this->clock ) )->log(
+			'suspicious_login',
+			sprintf(
+				/* translators: 1: administrator username, 2: IP address. */
+				__( 'Administrator %1$s logged in from a new IP address / browser combination (%2$s). If this was not you, change the password, review sessions and check two-factor settings.', 'ab-security-shield' ),
+				$user_login,
+				(string) $ip
+			),
+			array(
+				'user_id'    => $user_id,
+				'user_login' => (string) $user_login,
+				'ip_address' => (string) $ip,
+			)
+		);
+
+		/**
+		 * Fires on a suspicious administrator login.
+		 *
+		 * @param int    $user_id    Administrator user ID.
+		 * @param string $user_login Administrator username.
+		 * @param string $ip         Login IP address.
+		 */
+		do_action( 'abss_suspicious_login', $user_id, (string) $user_login, (string) $ip );
+
+		return true;
+	}
+
+	/**
+	 * Whether the CAPTCHA is required for this IP/username:
+	 * login_captcha_after failures (default 3, 0 disables)
+	 * on the per-IP counter or the pair counter, whichever
+	 * is higher.
+	 *
+	 * @param string $ip       Visitor IP.
+	 * @param string $username Submitted username (may be empty on form render).
+	 * @return bool
+	 */
+	public function captcha_required( $ip, $username = '' ) {
+		$after = (int) $this->setting_value( 'login_captcha_after', 3 );
+
+		if ( $after <= 0 || '' === (string) $ip || $this->is_allowlisted( $ip ) ) {
+			return false;
+		}
+
+		$after   = min( 20, $after );
+		$ip_row  = $this->get_record( $ip, self::IP_LIMIT_USERNAME );
+		$highest = $ip_row ? (int) $ip_row->attempts : 0;
+
+		if ( '' !== (string) $username ) {
+			$pair    = $this->get_record( $ip, self::canonical_username( $username ) );
+			$highest = max( $highest, $pair ? (int) $pair->attempts : 0 );
+		}
+
+		return $highest >= $after;
+	}
+
+	/**
+	 * Render the arithmetic CAPTCHA + honeypot on the login
+	 * and WooCommerce login forms, only once required for
+	 * this IP. Accessible: a real label, numeric input mode,
+	 * no image, no external service. The answer lives only
+	 * as an HMAC in a single-use transient.
+	 *
+	 * @return void
+	 */
+	public function render_captcha_field() {
+		if ( ! $this->is_enabled() ) {
+			return;
+		}
+
+		$ip = self::current_ip();
+
+		if ( '' === $ip || ! $this->captcha_required( $ip ) ) {
+			return;
+		}
+
+		try {
+			$first  = random_int( 11, 29 );
+			$second = random_int( 3, 9 );
+			$token  = bin2hex( random_bytes( 16 ) );
+		} catch ( \Throwable $e ) {
+			return;
+		}
+
+		set_transient(
+			$this->captcha_transient_key( $token ),
+			hash_hmac( 'sha256', (string) ( $first + $second ) . '|' . $ip, wp_salt( 'auth' ) . '|abss-captcha' ),
+			self::CAPTCHA_TTL
+		);
+		?>
+		<p>
+			<label for="abss_captcha_answer">
+				<?php
+				echo esc_html(
+					sprintf(
+						/* translators: 1: first number, 2: second number. */
+						__( 'Security question: what is %1$d + %2$d?', 'ab-security-shield' ),
+						$first,
+						$second
+					)
+				);
+				?>
+			</label>
+			<input type="text" name="abss_captcha_answer" id="abss_captcha_answer" class="input" autocomplete="off" inputmode="numeric" required />
+			<input type="hidden" name="abss_captcha_token" value="<?php echo esc_attr( $token ); ?>" />
+			<input type="hidden" name="abss_captcha_signature" value="<?php echo esc_attr( $this->captcha_signature( $token ) ); ?>" />
+		</p>
+		<p style="display:none;" aria-hidden="true">
+			<label for="abss_website"><?php echo esc_html__( 'Leave this field empty', 'ab-security-shield' ); ?></label>
+			<input type="text" name="abss_website" id="abss_website" autocomplete="off" tabindex="-1" />
+		</p>
+		<?php
+	}
+
+	/**
+	 * Whether this request looks like a login-form submission
+	 * (core log field or WooCommerce username field), as
+	 * opposed to API/application-password authentication.
+	 *
+	 * @return bool
+	 */
+	private function is_form_submission() {
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- Detecting form shape only; credentials/CAPTCHA are verified separately.
+		return isset( $_POST['log'] ) || isset( $_POST['username'] );
+	}
+
+	/**
+	 * Verify a submitted CAPTCHA answer + honeypot. The
+	 * challenge is consumed on any attempt, right or wrong,
+	 * so answers cannot be guessed against one challenge.
+	 *
+	 * @param string $ip Visitor IP the challenge was issued to.
+	 * @return bool
+	 */
+	public function verify_captcha_submission( $ip ) {
+		// phpcs:disable WordPress.Security.NonceVerification.Missing -- Login form is core's; the signed challenge itself is verified below.
+		$honeypot  = isset( $_POST['abss_website'] ) ? sanitize_text_field( wp_unslash( $_POST['abss_website'] ) ) : '';
+		$token     = isset( $_POST['abss_captcha_token'] ) ? sanitize_text_field( wp_unslash( $_POST['abss_captcha_token'] ) ) : '';
+		$signature = isset( $_POST['abss_captcha_signature'] ) ? sanitize_text_field( wp_unslash( $_POST['abss_captcha_signature'] ) ) : '';
+		$answer    = isset( $_POST['abss_captcha_answer'] ) ? sanitize_text_field( wp_unslash( $_POST['abss_captcha_answer'] ) ) : '';
+		// phpcs:enable WordPress.Security.NonceVerification.Missing
+
+		if ( '' !== $honeypot || '' === $token || '' === $answer
+			|| ! hash_equals( $this->captcha_signature( $token ), $signature ) ) {
+			return false;
+		}
+
+		$key    = $this->captcha_transient_key( $token );
+		$stored = get_transient( $key );
+
+		// Consume single-use, whatever happens next.
+		set_transient( $key, '', 1 );
+		delete_transient( $key );
+
+		if ( ! is_string( $stored ) || '' === $stored ) {
+			return false;
+		}
+
+		$expected = hash_hmac( 'sha256', trim( $answer ) . '|' . (string) $ip, wp_salt( 'auth' ) . '|abss-captcha' );
+
+		return hash_equals( $stored, $expected );
+	}
+
+	/**
+	 * Transient key for a CAPTCHA token (token itself is
+	 * hashed so option names never carry it).
+	 *
+	 * @param string $token Challenge token.
+	 * @return string
+	 */
+	private function captcha_transient_key( $token ) {
+		return 'abss_captcha_' . hash( 'sha256', (string) $token );
+	}
+
+	/**
+	 * Signature binding a CAPTCHA token to this site.
+	 *
+	 * @param string $token Challenge token.
+	 * @return string
+	 */
+	private function captcha_signature( $token ) {
+		return hash_hmac( 'sha256', (string) $token, wp_salt( 'auth' ) . '|abss-captcha-token' );
+	}
+
+	/**
+	 * Credential-stuffing detection over the attempts table:
+	 * distinct usernames per IP and distinct IPs per account
+	 * within the last hour. Two bounded queries (hard row
+	 * cap), deduplicated per subject for an hour, reporting
+	 * only — lockouts remain the enforcement mechanism.
+	 *
+	 * @param string $ip        Visitor IP.
+	 * @param string $canonical Canonical username.
+	 * @param int    $now       Current Unix timestamp.
+	 * @return void
+	 */
+	private function detect_credential_stuffing( $ip, $canonical, $now ) {
+		global $wpdb;
+
+		$since = gmdate( 'Y-m-d H:i:s', $now - HOUR_IN_SECONDS );
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom plugin table; prepared, bounded.
+		$by_ip = $wpdb->get_results(
+			$wpdb->prepare(
+				'SELECT ip_address, username, last_attempt_at FROM %i WHERE ip_address = %s AND username <> %s AND last_attempt_at >= %s LIMIT %d',
+				self::table_name(),
+				$ip,
+				self::IP_LIMIT_USERNAME,
+				$since,
+				self::STUFFING_QUERY_LIMIT
+			)
+		);
+
+		$usernames = array();
+		foreach ( (array) $by_ip as $row ) {
+			if ( isset( $row->ip_address, $row->username, $row->last_attempt_at )
+				&& (string) $row->ip_address === (string) $ip
+				&& (string) $row->last_attempt_at >= $since
+				&& self::IP_LIMIT_USERNAME !== $row->username ) {
+				$usernames[ (string) $row->username ] = true;
+			}
+		}
+
+		if ( count( $usernames ) >= self::STUFFING_USERNAMES_PER_IP ) {
+			$this->report_stuffing(
+				'ip:' . $ip,
+				sprintf(
+					/* translators: 1: distinct username count, 2: IP address. */
+					__( 'Credential stuffing suspected: %1$d different usernames were tried from IP %2$s within one hour.', 'ab-security-shield' ),
+					count( $usernames ),
+					$ip
+				),
+				$ip,
+				$canonical
+			);
+		}
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom plugin table; prepared, bounded.
+		$by_account = $wpdb->get_results(
+			$wpdb->prepare(
+				'SELECT ip_address, username, last_attempt_at FROM %i WHERE username = %s AND last_attempt_at >= %s LIMIT %d',
+				self::table_name(),
+				$canonical,
+				$since,
+				self::STUFFING_QUERY_LIMIT
+			)
+		);
+
+		$ips = array();
+		foreach ( (array) $by_account as $row ) {
+			if ( isset( $row->ip_address, $row->username, $row->last_attempt_at )
+				&& (string) $row->last_attempt_at >= $since
+				&& (string) $row->username === $canonical ) {
+				$ips[ (string) $row->ip_address ] = true;
+			}
+		}
+
+		if ( count( $ips ) >= self::STUFFING_IPS_PER_ACCOUNT ) {
+			$this->report_stuffing(
+				'account:' . $canonical,
+				sprintf(
+					/* translators: 1: username, 2: distinct IP count. */
+					__( 'Credential stuffing suspected: account %1$s was tried from %2$d different IP addresses within one hour.', 'ab-security-shield' ),
+					$canonical,
+					count( $ips )
+				),
+				$ip,
+				$canonical
+			);
+		}
+	}
+
+	/**
+	 * Log + announce a stuffing detection, once per subject
+	 * per hour. Usernames/IPs only, never passwords.
+	 *
+	 * @param string $subject     Dedupe subject.
+	 * @param string $description Event description.
+	 * @param string $ip          Visitor IP.
+	 * @param string $canonical   Canonical username.
+	 * @return void
+	 */
+	private function report_stuffing( $subject, $description, $ip, $canonical ) {
+		$key = 'abss_stuffing_' . hash( 'sha256', $subject );
+
+		if ( false !== get_transient( $key ) ) {
+			return;
+		}
+
+		set_transient( $key, 1, HOUR_IN_SECONDS );
+
+		( new ActivityLog( $this->clock ) )->log(
+			'credential_stuffing',
+			$description,
+			array(
+				'user_id'    => 0,
+				'user_login' => (string) $canonical,
+				'ip_address' => (string) $ip,
+			)
+		);
+
+		/**
+		 * Fires when credential stuffing is suspected.
+		 *
+		 * @param string $subject Dedupe subject (ip:... or account:...).
+		 * @param string $ip      Visitor IP address.
+		 */
+		do_action( 'abss_credential_stuffing_detected', $subject, (string) $ip );
 	}
 
 	/**

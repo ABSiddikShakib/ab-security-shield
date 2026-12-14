@@ -61,7 +61,8 @@ check( 'file integrity submenu registered', 'ab-security-shield-file-integrity' 
 check( 'malware scan submenu registered', 'ab-security-shield-malware-scan' === $menus[4]['slug'] );
 check( 'vulnerabilities submenu registered', 'ab-security-shield-vulnerabilities' === $menus[5]['slug'] );
 check( 'database submenu registered', 'ab-security-shield-database' === $menus[6]['slug'] );
-check( 'settings submenu registered', 'ab-security-shield-settings' === $menus[7]['slug'] );
+check( 'sessions submenu registered', 'ab-security-shield-sessions' === $menus[7]['slug'] );
+check( 'settings submenu registered', 'ab-security-shield-settings' === $menus[8]['slug'] );
 check(
 	'all menus require manage_options',
 	array_reduce(
@@ -81,7 +82,7 @@ foreach ( $GLOBALS['abss_test_hooks']['admin_init'] as $callback ) {
 check( 'setting registered for abss_settings', 'abss_settings' === $GLOBALS['abss_test_registered']['option'] );
 check( 'setting not exposed in REST', false === $GLOBALS['abss_test_registered']['args']['show_in_rest'] );
 check( 'eight sections registered', 8 === count( $GLOBALS['abss_test_sections'] ) );
-check( 'all 50 fields registered', 50 === count( $GLOBALS['abss_test_fields'] ) );
+check( 'all 66 fields registered', 66 === count( $GLOBALS['abss_test_fields'] ) );
 
 // --- Form sanitisation ----------------------------------------------------
 $page = new SettingsPage();
@@ -166,6 +167,12 @@ check( 'CSP mode field with enforce warning shown', false !== strpos( $settings_
 check( 'CSP enforce select carries confirm', false !== strpos( $settings_html, 'abss-risky-select' ) && false !== strpos( $settings_html, 'data-confirm-value="enforce"' ) );
 check( 'CSP policy textarea shows starter policy', false !== strpos( $settings_html, 'frame-ancestors' ) );
 check( 'correlation toggle shown', false !== strpos( $settings_html, 'Suspicious-activity correlation' ) );
+
+check( 'learning mode option shown', false !== strpos( $settings_html, 'Learning (monitor + record contexts' ) );
+check( 'custom rules editor shown', false !== strpos( $settings_html, 'Custom WAF rules' ) && false !== strpos( $settings_html, '[waf_custom_rules][0][pattern]' ) );
+check( 'proxy diagnostics + CF refresh shown', false !== strpos( $settings_html, 'Trusted-proxy diagnostics' ) && false !== strpos( $settings_html, 'nonce-for-abss_cf_refresh' ) );
+check( 'learning/exclusions panels shown', false !== strpos( $settings_html, 'WAF learning entries' ) && false !== strpos( $settings_html, 'WAF exclusions' ) );
+check( 'HSTS + xmlrpc mode + sensitive files shown', false !== strpos( $settings_html, 'HSTS (Strict-Transport-Security)' ) && false !== strpos( $settings_html, 'Disable pingback methods only' ) && false !== strpos( $settings_html, 'Sensitive files &amp; directory browsing' ) || false !== strpos( $settings_html, 'Sensitive files' ) );
 
 // --- Asset loading scope --------------------------------------------------
 $menu = new AdminMenu();

@@ -92,6 +92,13 @@ class AdminMenu {
 	private $database_page;
 
 	/**
+	 * Sessions page object.
+	 *
+	 * @var SessionsPage
+	 */
+	private $sessions_page;
+
+	/**
 	 * Page hooks returned by WordPress, used to load assets only
 	 * on this plugin's screens.
 	 *
@@ -111,6 +118,7 @@ class AdminMenu {
 		$this->malware_scan_page   = new MalwareScanPage();
 		$this->vulnerability_page  = new VulnerabilityPage();
 		$this->database_page       = new DatabasePage();
+		$this->sessions_page       = new SessionsPage();
 	}
 
 	/**
@@ -124,6 +132,11 @@ class AdminMenu {
 		add_action( 'admin_enqueue_scripts', array( $this, 'enqueue_assets' ) );
 		add_action( 'admin_post_abss_reset_settings', array( $this, 'handle_reset_settings' ) );
 		add_action( 'admin_post_abss_unlock_login', array( $this->lockouts_page, 'handle_unlock' ) );
+		add_action( 'admin_post_abss_waf_add_exclusion', array( $this->settings_page, 'handle_add_exclusion' ) );
+		add_action( 'admin_post_abss_waf_remove_exclusion', array( $this->settings_page, 'handle_remove_exclusion' ) );
+		add_action( 'admin_post_abss_waf_clear_learning', array( $this->settings_page, 'handle_clear_learning' ) );
+		add_action( 'admin_post_abss_cf_refresh', array( $this->settings_page, 'handle_cf_refresh' ) );
+		add_action( 'admin_post_abss_verify_log_chain', array( $this->activity_log_page, 'handle_verify_chain' ) );
 	}
 
 	/**
@@ -196,6 +209,15 @@ class AdminMenu {
 			array( $this->database_page, 'render' )
 		);
 
+		$sessions_hook = add_submenu_page(
+			self::DASHBOARD_SLUG,
+			__( 'Sessions', 'ab-security-shield' ),
+			__( 'Sessions', 'ab-security-shield' ),
+			self::CAPABILITY,
+			SessionsPage::SLUG,
+			array( $this->sessions_page, 'render' )
+		);
+
 		$settings_hook = add_submenu_page(
 			self::DASHBOARD_SLUG,
 			__( 'Security Shield Settings', 'ab-security-shield' ),
@@ -216,7 +238,7 @@ class AdminMenu {
 			array( $this->dashboard_page, 'render' )
 		);
 
-		$this->page_hooks = array_filter( array( $dashboard_hook, $lockouts_hook, $activity_hook, $integrity_hook, $malware_hook, $vuln_hook, $database_hook, $settings_hook ) );
+		$this->page_hooks = array_filter( array( $dashboard_hook, $lockouts_hook, $activity_hook, $integrity_hook, $malware_hook, $vuln_hook, $database_hook, $sessions_hook, $settings_hook ) );
 	}
 
 	/**

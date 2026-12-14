@@ -23,8 +23,18 @@ delete_option( 'abss_alerts_state' );
 delete_option( 'abss_database_check' );
 delete_option( 'abss_weekly_report_last_sent' );
 delete_option( 'abss_waf_stats' );
+delete_option( 'abss_waf_learning' );
+delete_option( 'abss_cf_ranges' );
+delete_option( 'abss_malware_allowlist' );
+delete_option( 'abss_malware_scan_cancel' );
+delete_option( 'abss_quarantine_items' );
+// NOTE: quarantined files under wp-content/abss-quarantine/
+// are deliberately KEPT on uninstall. They may be the only
+// copy of a file the owner quarantined; deleting them with
+// the plugin could destroy evidence or a needed file.
+// Remove that directory manually once reviewed.
 
-foreach ( array( 'abss_file_integrity_scan', 'abss_file_integrity_continue', 'abss_malware_scan', 'abss_malware_scan_continue', 'abss_vulnerability_check', 'abss_prune_activity_log', 'abss_weekly_report' ) as $abss_hook ) {
+foreach ( array( 'abss_file_integrity_scan', 'abss_file_integrity_continue', 'abss_malware_scan', 'abss_malware_scan_continue', 'abss_vulnerability_check', 'abss_prune_activity_log', 'abss_weekly_report', 'abss_cf_ranges_update' ) as $abss_hook ) {
 	wp_clear_scheduled_hook( $abss_hook );
 }
 
@@ -45,7 +55,7 @@ foreach ( array( '_transient_abss_', '_transient_timeout_abss_', '_site_transien
 	);
 }
 
-foreach ( array( 'abss_2fa_secret', 'abss_2fa_enabled', 'abss_2fa_recovery', 'abss_2fa_last_step', 'abss_2fa_pending_secret', 'abss_2fa_pending_until' ) as $abss_meta_key ) {
+foreach ( array( 'abss_2fa_secret', 'abss_2fa_enabled', 'abss_2fa_recovery', 'abss_2fa_last_step', 'abss_2fa_pending_secret', 'abss_2fa_pending_until', 'abss_trusted_devices', 'abss_known_login_combos' ) as $abss_meta_key ) {
 	delete_metadata( 'user', 0, $abss_meta_key, '', true );
 }
 

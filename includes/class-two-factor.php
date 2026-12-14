@@ -2,6 +2,16 @@
 /**
  * TOTP two-factor authentication (RFC 6238).
  *
+ * @package ABSecurityShield
+ */
+
+namespace ABSecurityShield;
+
+defined( 'ABSPATH' ) || exit;
+
+/*
+ * TOTP two-factor authentication (RFC 6238).
+ *
  * Per-user opt-in enrolment from the profile screen. Secrets are
  * encrypted at rest with AES-256-GCM using a key derived from the
  * site salts; recovery codes are stored only as password hashes
@@ -21,16 +31,36 @@
  * and XML-RPC with the main password is rejected for enrolled
  * users (use an application password there instead).
  *
- * @package ABSecurityShield
+ * A trusted-device cookie (SessionManager) never exempts
+ * anyone here either: it suppresses a suspicious-login alert
+ * only, and is deliberately not consulted in verify_login().
+ *
+ * Duplicate user-meta rows (direct DB writes, crashed
+ * migrations, imports) are handled defensively: reads use
+ * the first row only, writes delete-then-write so exactly
+ * one row remains. A second row must never resurrect an old
+ * secret or spent recovery codes.
+ *
+ * WebAuthn/passkeys: NOT implemented, and no UI claims
+ * otherwise. Architecture for a future phase: a provider
+ * interface with register_options()/verify_attestation()
+ * and assert_options()/verify_assertion() returning a
+ * verified credential ID, credentials stored per user as
+ * (credential_id, public_key, sign_count, transports) in
+ * dedicated meta, challenges as short-lived signed
+ * transients bound to the user, RP ID/origin validated
+ * server-side, sign-count regression treated as cloning.
+ * It needs a vetted CBOR/COSE implementation and real
+ * browser/authenticator testing; hand-rolling attestation
+ * parsing in this plugin would be worse than not offering
+ * it. TOTP + recovery codes remain the only factors.
+ *
  */
-
-namespace ABSecurityShield;
 
 use Throwable;
 use WP_Error;
 use WP_User;
 
-defined( 'ABSPATH' ) || exit;
 
 /**
  * TOTP two-factor authentication.
@@ -136,8 +166,8 @@ class TwoFactor {
 	 * @return bool
 	 */
 	public function user_enrolled( $user_id ) {
-		return (bool) get_user_meta( $user_id, self::META_ENABLED, true )
-			&& '' !== (string) get_user_meta( $user_id, self::META_SECRET, true );
+		return (bool) $this->meta_first( $user_id, self::META_ENABLED )
+			&& '' !== (string) $this->meta_first( $user_id, self::META_SECRET );
 	}
 
 	/**
@@ -265,8 +295,8 @@ class TwoFactor {
 				return '';
 			}
 
-			update_user_meta( $user_id, self::META_PENDING, $encrypted );
-			update_user_meta( $user_id, self::META_PENDING_UNTIL, $this->now() + self::PENDING_TTL );
+			$this->meta_write( $user_id, self::META_PENDING, $encrypted );
+			$this->meta_write( $user_id, self::META_PENDING_UNTIL, $this->now() + self::PENDING_TTL );
 
 			return $secret;
 		} catch ( Throwable $e ) {
@@ -281,13 +311,13 @@ class TwoFactor {
 	 * @return string Base32 secret or empty.
 	 */
 	public function pending_secret( $user_id ) {
-		$until = (int) get_user_meta( $user_id, self::META_PENDING_UNTIL, true );
+		$until = (int) $this->meta_first( $user_id, self::META_PENDING_UNTIL );
 
 		if ( $until < $this->now() ) {
 			return '';
 		}
 
-		return $this->decrypt( (string) get_user_meta( $user_id, self::META_PENDING, true ) );
+		return $this->decrypt( (string) $this->meta_first( $user_id, self::META_PENDING ) );
 	}
 
 	/**
@@ -315,13 +345,14 @@ class TwoFactor {
 
 		list( $codes, $hashes ) = $generated;
 
-		update_user_meta( $user_id, self::META_SECRET, $this->encrypt( $secret ) );
-		update_user_meta( $user_id, self::META_ENABLED, 1 );
-		update_user_meta( $user_id, self::META_RECOVERY, $hashes );
+		$this->meta_write( $user_id, self::META_SECRET, $this->encrypt( $secret ) );
+		$this->meta_write( $user_id, self::META_ENABLED, 1 );
+		$this->meta_write( $user_id, self::META_RECOVERY, $hashes );
 		delete_user_meta( $user_id, self::META_PENDING );
 		delete_user_meta( $user_id, self::META_PENDING_UNTIL );
 
 		$this->log_event( 'two_factor_enabled', $user_id );
+		$this->invalidate_sessions( $user_id );
 
 		return $codes;
 	}
@@ -338,6 +369,7 @@ class TwoFactor {
 		}
 
 		$this->log_event( 'two_factor_disabled', $user_id );
+		$this->invalidate_sessions( $user_id );
 	}
 
 	/**
@@ -348,7 +380,7 @@ class TwoFactor {
 	 * @return bool
 	 */
 	public function verify_code( $user_id, $code ) {
-		$secret = $this->decrypt( (string) get_user_meta( $user_id, self::META_SECRET, true ) );
+		$secret = $this->decrypt( (string) $this->meta_first( $user_id, self::META_SECRET ) );
 
 		if ( '' !== $secret && $this->verify_totp( $secret, $code, $user_id ) ) {
 			return true;
@@ -375,7 +407,8 @@ class TwoFactor {
 
 		list( $codes, $hashes ) = $generated;
 
-		update_user_meta( $user_id, self::META_RECOVERY, $hashes );
+		$this->meta_write( $user_id, self::META_RECOVERY, $hashes );
+		$this->invalidate_sessions( $user_id );
 
 		return $codes;
 	}
@@ -415,7 +448,7 @@ class TwoFactor {
 	 * @return int
 	 */
 	public function recovery_remaining( $user_id ) {
-		$hashes = get_user_meta( $user_id, self::META_RECOVERY, true );
+		$hashes = $this->meta_first( $user_id, self::META_RECOVERY );
 
 		return is_array( $hashes ) ? count( $hashes ) : 0;
 	}
@@ -589,7 +622,10 @@ class TwoFactor {
 			)
 		);
 
-		if ( 1 === (int) $updated ) {
+		if ( (int) $updated >= 1 ) {
+			// >= 1, not === 1: duplicate meta rows all move
+			// together, and that still counts as this
+			// request winning the claim.
 			$this->forget_meta_cache( $user_id );
 			return true;
 		}
@@ -617,7 +653,7 @@ class TwoFactor {
 			)
 		);
 
-		if ( 1 === (int) $inserted ) {
+		if ( (int) $inserted >= 1 ) {
 			$this->forget_meta_cache( $user_id );
 			return true;
 		}
@@ -639,31 +675,145 @@ class TwoFactor {
 	}
 
 	/**
-	 * Verify and consume a recovery code.
+	 * Verify and consume a recovery code, atomically.
+	 *
+	 * Consumption is a compare-and-swap: one UPDATE guarded
+	 * by the exact previously stored value. Two concurrent
+	 * requests presenting the same code cannot both win —
+	 * the loser's UPDATE matches no row, it re-reads, finds
+	 * the code gone, and fails. The read-modify-write this
+	 * replaces let both requests read the same hash list
+	 * and both accept. A database error fails closed.
 	 *
 	 * @param int    $user_id User ID.
 	 * @param string $code    Submitted code.
 	 * @return bool
 	 */
 	private function verify_recovery_code( $user_id, $code ) {
-		$code   = strtoupper( trim( (string) $code ) );
-		$hashes = get_user_meta( $user_id, self::META_RECOVERY, true );
+		global $wpdb;
 
-		if ( '' === $code || ! is_array( $hashes ) ) {
+		$code = strtoupper( trim( (string) $code ) );
+
+		if ( '' === $code ) {
 			return false;
 		}
 
-		foreach ( $hashes as $index => $hash ) {
-			if ( wp_check_password( $code, $hash, $user_id ) ) {
-				unset( $hashes[ $index ] );
-				update_user_meta( $user_id, self::META_RECOVERY, array_values( $hashes ) );
+		for ( $attempt = 0; $attempt < 3; $attempt++ ) {
+			$hashes = $this->meta_first( $user_id, self::META_RECOVERY );
+
+			if ( ! is_array( $hashes ) || empty( $hashes ) ) {
+				return false;
+			}
+
+			$matched = null;
+			foreach ( $hashes as $index => $hash ) {
+				if ( is_string( $hash ) && wp_check_password( $code, $hash, $user_id ) ) {
+					$matched = $index;
+					break;
+				}
+			}
+
+			if ( null === $matched ) {
+				return false;
+			}
+
+			$remaining = array_values( array_diff_key( $hashes, array( $matched => true ) ) );
+
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Core usermeta table; prepared compare-and-swap, affected rows are the atomicity mechanism.
+			$updated = $wpdb->query(
+				$wpdb->prepare(
+					'UPDATE %i SET meta_value = %s WHERE user_id = %d AND meta_key = %s AND meta_value = %s',
+					$wpdb->usermeta,
+					// phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.serialize_serialize -- Matching core maybe_serialize() storage format for the CAS guard; value is our own hash list.
+					serialize( $remaining ),
+					(int) $user_id,
+					self::META_RECOVERY,
+					// phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.serialize_serialize -- Matching core maybe_serialize() storage format for the CAS guard; value is our own hash list.
+					serialize( array_values( $hashes ) )
+				)
+			);
+
+			if ( false === $updated ) {
+				return false;
+			}
+
+			if ( (int) $updated >= 1 ) {
+				$this->forget_meta_cache( $user_id );
 				return true;
 			}
+
+			// Lost the race or duplicate rows disagree:
+			// drop the cache and re-read before retrying.
+			$this->forget_meta_cache( $user_id );
 		}
 
 		return false;
 	}
 
+	/**
+	 * First value of a user-meta key, duplicate-row safe.
+	 *
+	 * The get_user_meta(..., false) call returns one entry per stored
+	 * row; only the first is authoritative. A stored array
+	 * value (recovery hashes) arrives as the first entry.
+	 *
+	 * @param int    $user_id User ID.
+	 * @param string $key     Meta key.
+	 * @return mixed First value, or '' when absent.
+	 */
+	private function meta_first( $user_id, $key ) {
+		$values = get_user_meta( (int) $user_id, $key, false );
+
+		if ( is_array( $values ) && array_key_exists( 0, $values )
+			&& ! $this->is_hash_list( $values ) ) {
+			return $values[0];
+		}
+
+		return $values;
+	}
+
+	/**
+	 * Whether a value is itself a recovery-hash list (as
+	 * opposed to a list of meta rows wrapping one).
+	 *
+	 * @param mixed $value Candidate value.
+	 * @return bool
+	 */
+	private function is_hash_list( $value ) {
+		return is_array( $value ) && isset( $value[0] ) && is_string( $value[0] )
+			&& 0 === strpos( $value[0], '$' );
+	}
+
+	/**
+	 * Write a user-meta key leaving exactly one row:
+	 * delete (all rows) then update, so duplicate rows from
+	 * earlier corruption cannot resurrect old values.
+	 *
+	 * @param int    $user_id User ID.
+	 * @param string $key     Meta key.
+	 * @param mixed  $value   Value to store.
+	 * @return void
+	 */
+	private function meta_write( $user_id, $key, $value ) {
+		delete_user_meta( (int) $user_id, $key );
+		update_user_meta( (int) $user_id, $key, $value );
+	}
+
+	/**
+	 * Destroy the user's other sessions after a two-factor
+	 * change. Never fatal: enrolment must not break because
+	 * session cleanup failed.
+	 *
+	 * @param int $user_id User ID.
+	 * @return void
+	 */
+	private function invalidate_sessions( $user_id ) {
+		try {
+			( new SessionManager( $this->clock ) )->destroy_other_sessions( (int) $user_id );
+		} catch ( Throwable $e ) {
+			return;
+		}
+	}
 
 	/**
 	 * Encrypt a secret for storage. Empty string on failure.

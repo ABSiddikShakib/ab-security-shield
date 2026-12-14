@@ -60,6 +60,10 @@ class EmailAlerts {
 		'vulnerability_found',
 		'admin_login',
 		'suspicious_activity',
+		'baseline_tampered',
+		'suspicious_login',
+		'credential_stuffing',
+		'quarantine_reconcile_issue',
 	);
 
 	/**

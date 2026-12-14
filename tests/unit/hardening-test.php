@@ -330,5 +330,78 @@ update_option( Settings::OPTION_NAME, array( 'hardening_csp_report_only' => true
 check( 'legacy report-only checkbox migrates to mode', 'report-only' === Settings::get( 'hardening_csp_mode' ) );
 Settings::reset_defaults();
 
+
+// --- v2.2.1 Batch A: HSTS, XML-RPC modes, sensitive files, browsing -------
+$hsts_settings = array(
+	'hardening_security_headers' => true,
+	'hsts_enabled'               => true,
+	'hsts_max_age'               => 31536000,
+	'hsts_include_subdomains'    => true,
+	'hsts_preload'               => true,
+);
+$headers = Hardening::headers_to_send( $hsts_settings, 'frontend', true );
+check( 'HSTS sent over HTTPS with preload', isset( $headers['Strict-Transport-Security'] ) && 'max-age=31536000; includeSubDomains; preload' === $headers['Strict-Transport-Security'] );
+$headers = Hardening::headers_to_send( $hsts_settings, 'frontend', false );
+check( 'HSTS not sent over HTTP', ! isset( $headers['Strict-Transport-Security'] ) );
+$hsts_settings['hsts_enabled'] = false;
+$headers = Hardening::headers_to_send( $hsts_settings, 'frontend', true );
+check( 'HSTS off by setting sends nothing', ! isset( $headers['Strict-Transport-Security'] ) );
+$headers = Hardening::headers_to_send( array( 'hsts_enabled' => true, 'hsts_max_age' => 86400, 'hsts_preload' => true ), 'frontend', true );
+check( 'HSTS preload withheld until requirements met', 'max-age=86400' === $headers['Strict-Transport-Security'] );
+$headers = Hardening::headers_to_send( array( 'hsts_enabled' => true, 'hsts_max_age' => 999999999 ), 'frontend', true );
+check( 'HSTS max-age clamped', 'max-age=63072000' === $headers['Strict-Transport-Security'] );
+check( 'HSTS warning on HTTP', count( Hardening::hsts_warnings( array( 'hsts_enabled' => true ), false ) ) >= 1 );
+check( 'HSTS warning preload requirements', count( Hardening::hsts_warnings( array( 'hsts_enabled' => true, 'hsts_preload' => true, 'hsts_max_age' => 86400 ), true ) ) >= 1 );
+check( 'HSTS no warnings when disabled', array() === Hardening::hsts_warnings( array(), false ) );
+
+// XML-RPC granularity + legacy compatibility.
+function hardening_set_raw( $key, $value ) {
+	$raw         = get_option( Settings::OPTION_NAME, array() );
+	$raw         = is_array( $raw ) ? $raw : array();
+	$raw[ $key ] = $value;
+	update_option( Settings::OPTION_NAME, $raw );
+}
+Settings::reset_defaults();
+check( 'xmlrpc default mode', 'default' === $hardening->xmlrpc_mode() && true === $hardening->filter_xmlrpc_enabled( true ) );
+hardening_set_raw( 'xmlrpc_mode', 'disable_pingback' );
+$methods = $hardening->filter_xmlrpc_methods( array( 'pingback.ping' => 'x', 'wp.getPosts' => 'y' ) );
+check( 'xmlrpc pingback mode removes pingback only', ! isset( $methods['pingback.ping'] ) && isset( $methods['wp.getPosts'] ) && true === $hardening->filter_xmlrpc_enabled( true ) );
+hardening_set_raw( 'xmlrpc_mode', 'disable_all' );
+check( 'xmlrpc disable_all removes everything', array() === $hardening->filter_xmlrpc_methods( array( 'wp.getPosts' => 'y' ) ) && false === $hardening->filter_xmlrpc_enabled( true ) );
+hardening_set_raw( 'xmlrpc_mode', 'default' );
+Settings::update( array( 'hardening_disable_xmlrpc' => true ) );
+check( 'xmlrpc legacy toggle still disables all', 'disable_all' === $hardening->xmlrpc_mode() );
+Settings::update( array( 'hardening_disable_xmlrpc' => false ) );
+hardening_set_raw( 'xmlrpc_mode', 'bogus' );
+check( 'xmlrpc bogus mode falls back to default', 'default' === $hardening->xmlrpc_mode() );
+Settings::reset_defaults();
+
+// Sensitive files.
+foreach ( array( '/wp-config.php', '/wp-config.php.bak', '/.env', '/.env.local', '/.git/config', '/.svn/entries', '/wp-content/debug.log', '/dump.sql.gz' ) as $path ) {
+	check( "sensitive path {$path}", Hardening::is_sensitive_file_request( $path ) );
+}
+foreach ( array( '/', '/blog/fix-wp-config-php-errors/', '/wp-login.php', '/environment/', '/debug-log-tips/' ) as $path ) {
+	check( "non-sensitive path {$path}", ! Hardening::is_sensitive_file_request( $path ) );
+}
+$status = Hardening::sensitive_files_status( '/tmp/abss-nonexistent-root/' );
+check( 'sensitive status reports absence honestly', false === $status['wp-config.php']['exists'] && true === $status['wp-config.php']['blocked_by_plugin'] );
+
+// Directory browsing.
+$tmp_base = sys_get_temp_dir() . '/abss-browsing-' . getmypid();
+mkdir( $tmp_base . '/with-index', 0777, true );
+mkdir( $tmp_base . '/without-index', 0777, true );
+file_put_contents( $tmp_base . '/with-index/index.php', '<?php // Silence is golden.' );
+$browsing = Hardening::check_directory_browsing( array(
+	'with'    => $tmp_base . '/with-index',
+	'without' => $tmp_base . '/without-index',
+) );
+check( 'directory with index protected', true === $browsing['with']['protected'] && 'index.php' === $browsing['with']['index_file'] );
+check( 'directory without index unprotected', false === $browsing['without']['protected'] && null === $browsing['without']['index_file'] );
+unlink( $tmp_base . '/with-index/index.php' );
+rmdir( $tmp_base . '/with-index' );
+rmdir( $tmp_base . '/without-index' );
+rmdir( $tmp_base );
+
+
 echo $failures ? "\n{$failures} failure(s)\n" : "\nAll hardening tests passed.\n";
 exit( $failures ? 1 : 0 );

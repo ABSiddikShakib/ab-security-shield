@@ -120,5 +120,73 @@ check( 'COOP enum normalised', $clean['hardening_coop'], 'same-origin-allow-popu
 check( 'CSP enforce kept when explicit', $clean['hardening_csp_mode'], 'enforce' );
 check( 'enum options exposed for import validation', isset( Settings::enum_options()['hardening_csp_mode'] ), true );
 
+// --- Batch C: signed settings export/import ---------------------------------
+if ( ! function_exists( '__' ) ) {
+	function __( $text, $domain = 'default' ) { return $text; }
+}
+if ( ! function_exists( 'home_url' ) ) {
+	function home_url( $path = '/' ) { return 'https://example.test' . $path; }
+}
+if ( ! function_exists( 'wp_salt' ) ) {
+	function wp_salt( $scheme = 'auth' ) { return 'test-salt-' . $scheme; }
+}
+if ( ! function_exists( 'wp_json_encode' ) ) {
+	function wp_json_encode( $data, $options = 0 ) { return json_encode( $data, $options ); }
+}
+Settings::update( array( 'login_max_attempts' => 9, 'vulnerability_api_key' => 'TOP-SECRET-API-KEY' ) );
+$transfer    = new ABSecurityShield\SettingsTransfer( static function () { return 1700000000; } );
+$export_json = $transfer->export_json();
+$export      = json_decode( $export_json, true );
+check( 'export format version 2 (signed)', $export['format_version'], 2 );
+check( 'export carries signature', isset( $export['signature'] ) && 64 === strlen( $export['signature'] ), true );
+check( 'export never contains api key value', strpos( $export_json, 'TOP-SECRET-API-KEY' ), false );
+check( 'export omits api key setting', array_key_exists( 'vulnerability_api_key', $export['settings'] ), false );
+check( 'signed export validates', $transfer->validate_import( $export_json )['ok'], true );
+$tampered = $export;
+$tampered['settings']['login_max_attempts'] = 3;
+check( 'tampered settings rejected', $transfer->validate_import( json_encode( $tampered ) )['ok'], false );
+$tampered = $export;
+$tampered['scan_state']['file_integrity']['status'] = 'clean';
+check( 'tampered scan state rejected', $transfer->validate_import( json_encode( $tampered ) )['ok'], false );
+$unsigned = $export;
+unset( $unsigned['signature'] );
+check( 'unsigned export rejected', $transfer->validate_import( json_encode( $unsigned ) )['ok'], false );
+$legacy = $export;
+$legacy['format_version'] = 1;
+unset( $legacy['signature'], $legacy['signature_algorithm'] );
+check( 'legacy unsigned format-1 export rejected', $transfer->validate_import( json_encode( $legacy ) )['ok'], false );
+$forged = $export;
+$forged['signature'] = str_repeat( '0', 64 );
+check( 'forged signature rejected', $transfer->validate_import( json_encode( $forged ) )['ok'], false );
+
+// --- v2.2.1 integration settings ---
+$clean = Settings::sanitize( array(
+	'waf_mode' => 'learning', 'waf_max_body_kb' => 99999,
+	'waf_custom_rules' => array( array( 'pattern' => 'evilbot', 'action' => 'block', 'label' => 'bot' ), array( 'pattern' => '(a+)+', 'action' => 'block', 'label' => 'bad' ) ),
+	'waf_exclusions' => array( array( 'path' => '/checkout/', 'param' => 'note', 'rule' => 'xss_script_tag' ), array( 'path' => '', 'param' => '', 'rule' => '' ) ),
+	'waf_rate_limit_per_minute' => -5, 'hsts_max_age' => 999999999,
+	'xmlrpc_mode' => 'disable_pingback', 'malware_max_file_mb' => 99,
+	'integrity_custom_paths' => array_merge( array( 'custom/file.php', 'custom/file.php' ), array_fill( 0, 60, 'x.php' ) ),
+	'login_captcha_after' => 99, 'activity_log_max_rows' => 5,
+) );
+check( 'learning mode enum kept', $clean['waf_mode'], 'learning' );
+check( 'waf_max_body_kb clamped', $clean['waf_max_body_kb'], 1024 );
+check( 'custom rules sanitized (nested quantifier dropped)', count( $clean['waf_custom_rules'] ), 1 );
+check( 'exclusions sanitized (empty dropped)', count( $clean['waf_exclusions'] ), 1 );
+check( 'rate limit clamped low', $clean['waf_rate_limit_per_minute'], 0 );
+check( 'hsts max age clamped', $clean['hsts_max_age'], 63072000 );
+check( 'xmlrpc pingback mode, legacy off', array( $clean['xmlrpc_mode'], $clean['hardening_disable_xmlrpc'] ), array( 'disable_pingback', false ) );
+check( 'malware max file clamped', $clean['malware_max_file_mb'], 10 );
+check( 'custom paths capped 50 deduped', count( $clean['integrity_custom_paths'] ), 2 );
+check( 'captcha after clamped', $clean['login_captcha_after'], 20 );
+check( 'log max rows clamped', $clean['activity_log_max_rows'], 100 );
+$clean = Settings::sanitize( array( 'hardening_disable_xmlrpc' => true ) );
+check( 'legacy xmlrpc toggle maps disable_all', $clean['xmlrpc_mode'], 'disable_all' );
+Settings::update( array( 'waf_custom_rules' => array( array( 'pattern' => 'evilbot', 'action' => 'monitor', 'label' => 'bot' ) ), 'waf_exclusions' => array( array( 'path' => '/x/', 'param' => '', 'rule' => 'r1' ) ) ) );
+$export2 = json_decode( $transfer->export_json(), true );
+check( 'export includes custom rules+exclusions', isset( $export2['settings']['waf_custom_rules'][0]['pattern'], $export2['settings']['waf_exclusions'][0]['path'] ), true );
+check( 'export with nested rules validates import', $transfer->validate_import( $transfer->export_json() )['ok'], true );
+
+
 echo $failures ? "\n{$failures} failure(s)\n" : "\nAll settings tests passed.\n";
 exit( $failures ? 1 : 0 );
