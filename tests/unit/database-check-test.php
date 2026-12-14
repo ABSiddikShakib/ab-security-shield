@@ -1,0 +1,235 @@
+<?php
+/**
+ * Standalone test: Phase 11 database check + cleanup.
+ * Run: php tests/unit/database-check-test.php
+ */
+
+error_reporting( E_ALL );
+
+define( 'ABSPATH', '/tmp/' );
+$_SERVER['REMOTE_ADDR'] = '203.0.113.10';
+
+require __DIR__ . '/wp-stubs.php';
+require __DIR__ . '/wp-admin-stubs.php';
+require __DIR__ . '/fake-wpdb.php';
+$GLOBALS['wpdb'] = new ABSS_Fake_WPDB();
+
+$failures = 0;
+function check( $label, $condition ) {
+	global $failures;
+	if ( $condition ) {
+		echo "PASS  {$label}\n";
+	} else {
+		$failures++;
+		echo "FAIL  {$label}\n";
+	}
+}
+
+require dirname( __DIR__, 2 ) . '/ab-security-shield.php';
+foreach ( $GLOBALS['abss_test_hooks']['plugins_loaded'] as $callback ) {
+	$callback();
+}
+
+use ABSecurityShield\Settings;
+use ABSecurityShield\DatabaseCheck;
+use ABSecurityShield\Admin\DatabasePage;
+
+Settings::ensure_defaults();
+
+$now = 1700000000;
+$db  = new DatabaseCheck(
+	static function () use ( $now ) {
+		return $now;
+	}
+);
+$wpdb = $GLOBALS['wpdb'];
+
+// --- Seed core tables -------------------------------------------------------
+$wpdb->tables['wp_options'] = array(
+	(object) array( 'option_name' => 'big_autoload', 'option_value' => str_repeat( 'x', 900000 ), 'autoload' => 'yes' ),
+	(object) array( 'option_name' => 'small_autoload', 'option_value' => 'abc', 'autoload' => 'on' ),
+	(object) array( 'option_name' => 'big_not_autoload', 'option_value' => str_repeat( 'y', 900000 ), 'autoload' => 'off' ),
+	(object) array( 'option_name' => '_transient_old', 'option_value' => 'v', 'autoload' => 'no' ),
+	(object) array( 'option_name' => '_transient_timeout_old', 'option_value' => (string) ( $now - 100 ), 'autoload' => 'no' ),
+	(object) array( 'option_name' => '_transient_fresh', 'option_value' => 'v', 'autoload' => 'no' ),
+	(object) array( 'option_name' => '_transient_timeout_fresh', 'option_value' => (string) ( $now + 3600 ), 'autoload' => 'no' ),
+	(object) array( 'option_name' => '_site_transient_oldsite', 'option_value' => 'v', 'autoload' => 'no' ),
+	(object) array( 'option_name' => '_site_transient_timeout_oldsite', 'option_value' => (string) ( $now - 50 ), 'autoload' => 'no' ),
+);
+$wpdb->tables['wp_posts'] = array(
+	(object) array( 'ID' => 1, 'post_type' => 'post', 'post_status' => 'publish', 'post_date_gmt' => gmdate( 'Y-m-d H:i:s', $now - DAY_IN_SECONDS ) ),
+	(object) array( 'ID' => 2, 'post_type' => 'revision', 'post_status' => 'inherit', 'post_date_gmt' => gmdate( 'Y-m-d H:i:s', $now - DAY_IN_SECONDS ) ),
+	(object) array( 'ID' => 3, 'post_type' => 'revision', 'post_status' => 'inherit', 'post_date_gmt' => gmdate( 'Y-m-d H:i:s', $now - DAY_IN_SECONDS ) ),
+	(object) array( 'ID' => 4, 'post_type' => 'revision', 'post_status' => 'inherit', 'post_date_gmt' => gmdate( 'Y-m-d H:i:s', $now - DAY_IN_SECONDS ) ),
+	(object) array( 'ID' => 5, 'post_type' => 'post', 'post_status' => 'auto-draft', 'post_date_gmt' => gmdate( 'Y-m-d H:i:s', $now - ( 30 * DAY_IN_SECONDS ) ) ),
+	(object) array( 'ID' => 6, 'post_type' => 'post', 'post_status' => 'auto-draft', 'post_date_gmt' => gmdate( 'Y-m-d H:i:s', $now - DAY_IN_SECONDS ) ),
+	(object) array( 'ID' => 7, 'post_type' => 'post', 'post_status' => 'trash', 'post_date_gmt' => gmdate( 'Y-m-d H:i:s', $now - DAY_IN_SECONDS ) ),
+);
+$wpdb->tables['wp_comments'] = array(
+	(object) array( 'comment_ID' => 1, 'comment_approved' => '1' ),
+	(object) array( 'comment_ID' => 2, 'comment_approved' => 'spam' ),
+	(object) array( 'comment_ID' => 3, 'comment_approved' => 'spam' ),
+	(object) array( 'comment_ID' => 4, 'comment_approved' => 'trash' ),
+);
+$wpdb->tables['wp_postmeta'] = array(
+	(object) array( 'meta_id' => 1, 'post_id' => 1, 'meta_key' => 'keep_me' ),
+	(object) array( 'meta_id' => 2, 'post_id' => 999, 'meta_key' => 'orphan_a' ),
+	(object) array( 'meta_id' => 3, 'post_id' => 998, 'meta_key' => 'orphan_b' ),
+	(object) array( 'meta_id' => 4, 'post_id' => 1, 'meta_key' => '_oembed_abc' ),
+	(object) array( 'meta_id' => 5, 'post_id' => 1, 'meta_key' => '_oembed_time_abc' ),
+	(object) array( 'meta_id' => 6, 'post_id' => 1, 'meta_key' => 'not_oembed_cache' ),
+);
+$wpdb->tables['wp_commentmeta'] = array(
+	(object) array( 'meta_id' => 1, 'comment_id' => 1, 'meta_key' => 'keep' ),
+	(object) array( 'meta_id' => 2, 'comment_id' => 999, 'meta_key' => 'orphan' ),
+);
+$wpdb->tables['wp_users']    = array( (object) array( 'ID' => 1 ) );
+$wpdb->tables['wp_usermeta'] = array(
+	(object) array( 'umeta_id' => 1, 'user_id' => 1, 'meta_key' => 'keep' ),
+	(object) array( 'umeta_id' => 2, 'user_id' => 999, 'meta_key' => 'orphan' ),
+);
+$wpdb->tables['wp_term_relationships'] = array(
+	(object) array( 'object_id' => 1, 'term_taxonomy_id' => 1 ),
+	(object) array( 'object_id' => 999, 'term_taxonomy_id' => 1 ),
+);
+
+// --- Checks -----------------------------------------------------------------
+$checks = $db->run_checks();
+
+check( 'default prefix warns', 'warning' === $checks['prefix']['status'] && 'wp_' === $checks['prefix']['display'] );
+check( 'prefix has no cleanup', '' === $checks['prefix']['cleanup'] );
+check( 'autoload total excludes non-autoloaded', 900003 === $checks['autoload']['count'] );
+check( 'autoload over threshold warns', 'warning' === $checks['autoload']['status'] );
+check( 'autoload names largest without values', false !== strpos( $checks['autoload']['explanation'], 'big_autoload' ) && false === strpos( $checks['autoload']['explanation'], str_repeat( 'x', 100 ) ) );
+check( 'expired transients counted (incl. site)', 2 === $checks['expired_transients']['count'] );
+check( 'revisions counted', 3 === $checks['revisions']['count'] );
+check( 'only old auto-drafts counted', 1 === $checks['auto_drafts']['count'] );
+check( 'trashed posts counted, report only', 1 === $checks['trashed_posts']['count'] && '' === $checks['trashed_posts']['cleanup'] );
+check( 'spam counted', 2 === $checks['spam_comments']['count'] );
+check( 'trashed comments counted', 1 === $checks['trashed_comments']['count'] );
+check( 'orphaned postmeta counted and warns', 2 === $checks['orphaned_postmeta']['count'] && 'warning' === $checks['orphaned_postmeta']['status'] );
+check( 'orphaned commentmeta counted', 1 === $checks['orphaned_commentmeta']['count'] );
+check( 'orphaned usermeta counted', 1 === $checks['orphaned_usermeta']['count'] );
+check( 'orphaned term relationships report only', 1 === $checks['orphaned_term_relationships']['count'] && '' === $checks['orphaned_term_relationships']['cleanup'] );
+check( 'oembed cache counted precisely', 2 === $checks['oembed_cache']['count'] );
+check( 'db size honest when unavailable', null === $checks['db_size']['count'] && 'Could not determine' === $checks['db_size']['display'] );
+check( 'summary stored', null !== DatabaseCheck::last_summary() && DatabaseCheck::last_summary()['warnings'] >= 3 );
+check( 'queries prepared with prefixed tables', false !== strpos( implode( "\n", $wpdb->queries ), '`wp_postmeta`' ) );
+check( 'format_bytes', '500 B' === DatabaseCheck::format_bytes( 500 ) && '1.0 KB' === DatabaseCheck::format_bytes( 1024 ) );
+
+// DB size when information_schema answers.
+$wpdb->info_schema_rows = array(
+	(object) array( 'name' => 'wp_posts', 'size_bytes' => 1048576 ),
+	(object) array( 'name' => 'wp_options', 'size_bytes' => 524288 ),
+);
+$checks = $db->run_checks();
+check( 'db size summed when available', 1572864 === $checks['db_size']['count'] && false !== strpos( $checks['db_size']['explanation'], 'wp_posts' ) );
+$wpdb->info_schema_rows = array(
+	(object) array( 'name' => 'wp_posts', 'size_bytes' => 0 ),
+);
+$checks = $db->run_checks();
+check( 'zero-size information_schema is undetermined', null === $checks['db_size']['count'] );
+$wpdb->info_schema_rows = null;
+
+// --- Cleanup safety -----------------------------------------------------------
+check( 'unknown category refused', null === $db->cleanup( 'users' ) );
+check( 'prefix change not a category', null === $db->cleanup( 'prefix' ) );
+check( 'options purge not a category', null === $db->cleanup( 'autoload' ) );
+
+// Expired transients: pairs deleted, fresh kept.
+$result = $db->cleanup( 'expired_transients' );
+$names  = array_column( $wpdb->tables['wp_options'], 'option_name' );
+check( 'expired transient pairs deleted', 2 === $result['deleted'] && 0 === $result['remaining'] );
+check( 'fresh transient kept', in_array( '_transient_fresh', $names, true ) && in_array( '_transient_timeout_fresh', $names, true ) );
+check( 'expired value rows gone too', ! in_array( '_transient_old', $names, true ) && ! in_array( '_site_transient_oldsite', $names, true ) );
+check( 'non-transient options untouched', in_array( 'big_autoload', $names, true ) );
+
+// Revisions: batch limit respected via core API.
+$result = $db->cleanup( 'revisions', 2 );
+check( 'revision batch limit respected', 2 === $result['deleted'] && 1 === $result['remaining'] );
+check( 'revisions deleted via core API', 2 === count( $GLOBALS['abss_test_deleted_revisions'] ) );
+$result = $db->cleanup( 'revisions' );
+check( 'remaining revision deleted', 1 === $result['deleted'] && 0 === $result['remaining'] );
+
+// Auto-drafts: old only, force delete.
+$result = $db->cleanup( 'auto_drafts' );
+$post_ids = array_column( $wpdb->tables['wp_posts'], 'ID' );
+check( 'old auto-draft deleted, recent kept', 1 === $result['deleted'] && in_array( 6, $post_ids, true ) && ! in_array( 5, $post_ids, true ) );
+check( 'published and trashed posts untouched', in_array( 1, $post_ids, true ) && in_array( 7, $post_ids, true ) );
+
+// Comments via core API.
+$result = $db->cleanup( 'spam_comments' );
+check( 'spam deleted via core API', 2 === $result['deleted'] && 0 === $result['remaining'] );
+$result = $db->cleanup( 'trashed_comments' );
+check( 'trashed comments deleted, approved kept', 1 === $result['deleted'] && 1 === count( $wpdb->tables['wp_comments'] ) );
+
+// Orphans: batch limit + valid rows kept.
+$result = $db->cleanup( 'orphaned_postmeta', 1 );
+check( 'orphan batch limit respected', 1 === $result['deleted'] && 1 === $result['remaining'] );
+$result = $db->cleanup( 'orphaned_postmeta', 99999 );
+$meta_ids = array_column( $wpdb->tables['wp_postmeta'], 'meta_id' );
+check( 'orphans deleted, valid meta kept', 1 === $result['deleted'] && in_array( 1, $meta_ids, true ) );
+check( 'oversized limit clamped in query', false !== strpos( implode( "\n", $wpdb->queries ), 'LIMIT 1000' ) );
+
+$result = $db->cleanup( 'orphaned_commentmeta' );
+check( 'orphaned commentmeta deleted', 1 === $result['deleted'] && 1 === count( $wpdb->tables['wp_commentmeta'] ) );
+$result = $db->cleanup( 'orphaned_usermeta' );
+check( 'orphaned usermeta deleted, user kept', 1 === $result['deleted'] && 1 === count( $wpdb->tables['wp_users'] ) && 1 === count( $wpdb->tables['wp_usermeta'] ) );
+
+// oEmbed cache only.
+$result   = $db->cleanup( 'oembed_cache' );
+$meta_ids = array_column( $wpdb->tables['wp_postmeta'], 'meta_id' );
+check( 'oembed cache deleted, other meta kept', 2 === $result['deleted'] && in_array( 6, $meta_ids, true ) );
+
+// Activity log recorded cleanups without data values.
+$log_rows = isset( $wpdb->tables['wp_abss_activity_log'] ) ? $wpdb->tables['wp_abss_activity_log'] : array();
+$cleanup_events = array_filter(
+	$log_rows,
+	static function ( $row ) {
+		return 'database_cleanup' === $row->event_type;
+	}
+);
+check( 'cleanups logged to activity log', count( $cleanup_events ) >= 8 );
+check( 'log has category and counts only', false !== strpos( reset( $cleanup_events )->description, 'deleted' ) );
+
+// --- Admin handler guardrails ---------------------------------------------------
+$page = new DatabasePage();
+$GLOBALS['abss_test_can'] = false;
+$threw = false;
+try {
+	$page->handle_cleanup();
+} catch ( ABSS_Test_WP_Die $e ) {
+	$threw = true;
+}
+check( 'cleanup handler requires capability', $threw );
+$GLOBALS['abss_test_can'] = true;
+
+$_POST['abss_category'] = 'users';
+$threw = false;
+try {
+	$page->handle_cleanup();
+} catch ( ABSS_Test_WP_Die $e ) {
+	$threw = true;
+}
+check( 'cleanup handler rejects unknown category', $threw );
+check( 'nonce verified in handler', 'abss_database_cleanup' === $GLOBALS['abss_test_nonce_verified'] );
+
+// Page renders with backup warning and confirm buttons only where junk exists.
+ob_start();
+$page->render();
+$html = ob_get_clean();
+check( 'database page renders checks', false !== strpos( $html, 'Table prefix' ) && false !== strpos( $html, 'Autoloaded options' ) );
+check( 'backup warning prominent', false !== strpos( $html, 'Back up your database before any cleanup' ) );
+check( 'never-offered list shown', false !== strpos( $html, 'changing the table prefix' ) );
+
+// Custom prefix: checks use it and prefix status is ok.
+foreach ( array_keys( $wpdb->tables ) as $table ) {
+	$wpdb->tables[ str_replace( 'wp_', 'site_', $table ) ] = $wpdb->tables[ $table ];
+	unset( $wpdb->tables[ $table ] );
+}
+$wpdb->prefix = 'site_';
+$checks       = $db->run_checks();
+check( 'custom prefix ok and used in queries', 'ok' === $checks['prefix']['status'] && false !== strpos( implode( "\n", $wpdb->queries ), '`site_postmeta`' ) );
+
+echo $failures ? "\n{$failures} failure(s)\n" : "\nAll database check tests passed.\n";
+exit( $failures ? 1 : 0 );

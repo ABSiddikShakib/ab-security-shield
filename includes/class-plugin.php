@@ -63,6 +63,7 @@ class Plugin {
 			add_action( 'admin_post_abss_run_file_scan', array( new Admin\FileIntegrityPage(), 'handle_run_scan' ) );
 			add_action( 'admin_post_abss_run_vuln_check', array( new Admin\VulnerabilityPage(), 'handle_run_check' ) );
 			add_action( 'admin_post_abss_send_test_alert', array( new EmailAlerts(), 'handle_test_email' ) );
+			add_action( 'admin_post_abss_database_cleanup', array( new Admin\DatabasePage(), 'handle_cleanup' ) );
 		}
 
 		if ( is_admin() ) {

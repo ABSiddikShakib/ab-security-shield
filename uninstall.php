@@ -16,6 +16,7 @@ delete_option( 'abss_db_version' );
 delete_option( 'abss_file_integrity_state' );
 delete_option( 'abss_vulnerability_state' );
 delete_option( 'abss_alerts_state' );
+delete_option( 'abss_database_check' );
 
 foreach ( array( 'abss_file_integrity_scan', 'abss_file_integrity_continue', 'abss_vulnerability_check', 'abss_prune_activity_log' ) as $abss_hook ) {
 	wp_clear_scheduled_hook( $abss_hook );

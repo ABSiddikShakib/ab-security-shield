@@ -99,7 +99,80 @@ function wp_clear_scheduled_hook( $hook ) {
 
 function delete_transient( $transient ) {
 	$GLOBALS['abss_test_transients'][] = $transient;
+	// Remove the timeout+value pair from the fake options table.
+	if ( isset( $GLOBALS['wpdb'] ) ) {
+		$table = $GLOBALS['wpdb']->prefix . 'options';
+		if ( isset( $GLOBALS['wpdb']->tables[ $table ] ) ) {
+			$GLOBALS['wpdb']->tables[ $table ] = array_values(
+				array_filter(
+					$GLOBALS['wpdb']->tables[ $table ],
+					static function ( $row ) use ( $transient ) {
+						return $row->option_name !== '_transient_' . $transient
+							&& $row->option_name !== '_transient_timeout_' . $transient;
+					}
+				)
+			);
+		}
+	}
 	return true;
+}
+
+function delete_site_transient( $transient ) {
+	$GLOBALS['abss_test_site_transients'][] = $transient;
+	if ( isset( $GLOBALS['wpdb'] ) ) {
+		$table = $GLOBALS['wpdb']->prefix . 'options';
+		if ( isset( $GLOBALS['wpdb']->tables[ $table ] ) ) {
+			$GLOBALS['wpdb']->tables[ $table ] = array_values(
+				array_filter(
+					$GLOBALS['wpdb']->tables[ $table ],
+					static function ( $row ) use ( $transient ) {
+						return $row->option_name !== '_site_transient_' . $transient
+							&& $row->option_name !== '_site_transient_timeout_' . $transient;
+					}
+				)
+			);
+		}
+	}
+	return true;
+}
+
+function abss_test_delete_row( $suffix, $key, $id ) {
+	if ( ! isset( $GLOBALS['wpdb'] ) ) {
+		return false;
+	}
+	$table = $GLOBALS['wpdb']->prefix . $suffix;
+	if ( ! isset( $GLOBALS['wpdb']->tables[ $table ] ) ) {
+		return false;
+	}
+	$before = count( $GLOBALS['wpdb']->tables[ $table ] );
+	$GLOBALS['wpdb']->tables[ $table ] = array_values(
+		array_filter(
+			$GLOBALS['wpdb']->tables[ $table ],
+			static function ( $row ) use ( $key, $id ) {
+				return (int) $row->$key !== (int) $id;
+			}
+		)
+	);
+	return count( $GLOBALS['wpdb']->tables[ $table ] ) < $before;
+}
+
+function wp_delete_post( $post_id = 0, $force_delete = false ) {
+	$GLOBALS['abss_test_deleted_posts'][] = array( $post_id, $force_delete );
+	return abss_test_delete_row( 'posts', 'ID', $post_id );
+}
+
+function wp_delete_post_revision( $revision ) {
+	$GLOBALS['abss_test_deleted_revisions'][] = $revision;
+	return abss_test_delete_row( 'posts', 'ID', $revision );
+}
+
+function wp_delete_comment( $comment_id, $force_delete = false ) {
+	$GLOBALS['abss_test_deleted_comments'][] = array( $comment_id, $force_delete );
+	return abss_test_delete_row( 'comments', 'comment_ID', $comment_id );
+}
+
+function number_format_i18n( $number, $decimals = 0 ) {
+	return number_format( (float) $number, (int) $decimals );
 }
 
 if ( ! class_exists( 'WP_User' ) ) {

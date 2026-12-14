@@ -93,6 +93,7 @@ class ActivityLog {
 			'alert_failed'                  => __( 'Alert email failed', 'ab-security-shield' ),
 			'two_factor_enabled'            => __( 'Two-factor enabled', 'ab-security-shield' ),
 			'two_factor_disabled'           => __( 'Two-factor disabled', 'ab-security-shield' ),
+			'database_cleanup'              => __( 'Database cleanup', 'ab-security-shield' ),
 		);
 	}
 

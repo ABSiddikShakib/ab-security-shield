@@ -20,6 +20,7 @@ use ABSecurityShield\EmailAlerts;
 use ABSecurityShield\VulnerabilityCheck;
 use ABSecurityShield\LoginProtection;
 use ABSecurityShield\Settings;
+use ABSecurityShield\DatabaseCheck;
 
 defined( 'ABSPATH' ) || exit;
 
@@ -47,7 +48,7 @@ class DashboardPage {
 
 			<div class="notice notice-warning">
 				<p>
-					<strong><?php echo esc_html__( 'Pre-release build — all modules are active: login protection, IP/country blocking, hardening, activity log, file integrity, vulnerability check, email alerts and two-factor authentication.', 'ab-security-shield' ); ?></strong>
+					<strong><?php echo esc_html__( 'Pre-release build — all modules are active: login protection, IP/country blocking, hardening, activity log, file integrity, vulnerability check, email alerts, two-factor authentication and database check/cleanup.', 'ab-security-shield' ); ?></strong>
 					<?php echo esc_html__( 'This dashboard shows how the plugin is configured. Each module switches on in its build phase, listed on its card. Do not rely on this build to protect a live site yet.', 'ab-security-shield' ); ?>
 				</p>
 			</div>
@@ -76,7 +77,7 @@ class DashboardPage {
 						<p><?php echo esc_html( $item['description'] ); ?></p>
 						<p class="abss-detail"><?php echo esc_html( $item['detail'] ); ?></p>
 						<p>
-							<a href="<?php echo esc_url( $this->settings_url( $item['section'] ) ); ?>">
+							<a href="<?php echo esc_url( ! empty( $item['url'] ) ? $item['url'] : $this->settings_url( $item['section'] ) ); ?>">
 								<?php echo esc_html__( 'Configure', 'ab-security-shield' ); ?>
 							</a>
 						</p>
@@ -246,6 +247,33 @@ class DashboardPage {
 						: __( 'Optional per user.', 'ab-security-shield' ) )
 					: __( 'Switched off. Enable it in settings, then enrol from your profile.', 'ab-security-shield' ),
 			),
+			array(
+				'label'       => __( 'Database check & cleanup', 'ab-security-shield' ),
+				'configured'  => true,
+				'active'      => true,
+				'phase'       => 11,
+				'section'     => 'database',
+				'url'         => add_query_arg( array( 'page' => DatabasePage::SLUG ), admin_url( 'admin.php' ) ),
+				'description' => __( 'Read-only database health checks and conservative manual cleanup of expired transients, revisions, spam and orphaned meta. Never automatic.', 'ab-security-shield' ),
+				'detail'      => $this->database_detail(),
+			),
+		);
+	}
+
+	/**
+	 * Database card detail from the last stored check summary.
+	 *
+	 * @return string
+	 */
+	private function database_detail() {
+		$summary = DatabaseCheck::last_summary();
+		if ( null === $summary ) {
+			return __( 'No check has run yet. Open the Database page to run one.', 'ab-security-shield' );
+		}
+		return sprintf(
+			/* translators: %d: number of warnings in the last check. */
+			_n( 'Last check found %d warning.', 'Last check found %d warnings.', $summary['warnings'], 'ab-security-shield' ),
+			$summary['warnings']
 		);
 	}
 

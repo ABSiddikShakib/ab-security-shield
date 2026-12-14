@@ -2,7 +2,7 @@
 
 Lightweight WordPress security plugin for small business and WooCommerce sites, by [AB Siddik Shakib](https://absiddikshakib.com/).
 
-> **Status: pre-release (0.12.0).** Tested on a local WordPress 7.2 install and with the official Plugin Check tool. Test on staging before relying on it for a live site.
+> **Status: pre-release (0.13.0).** Tested on a local WordPress 7.2 install and with the official Plugin Check tool. Test on staging before relying on it for a live site.
 
 ## Features
 
@@ -14,6 +14,7 @@ Lightweight WordPress security plugin for small business and WooCommerce sites, 
 - **Activity log** — security events with secret redaction; settings changes logged by key name only.
 - **Email alerts** — lockouts, integrity issues, vulnerabilities and new-IP admin logins, throttled with a daily cap and suppression summaries.
 - **Two-factor authentication** — TOTP authenticator codes with a locally generated QR code (secret never leaves the site), encrypted secrets, replay protection and hashed single-use recovery codes.
+- **Database check & cleanup** — read-only health checks (prefix, autoloaded options, expired transients, revisions, spam, orphaned meta, size) and conservative manual cleanup, batched with hard limits and backup warnings. Never automatic; never changes the prefix, deletes users/options or truncates tables.
 - **Honest dashboard** — real configured state per module, no invented security score.
 
 ## Requirements

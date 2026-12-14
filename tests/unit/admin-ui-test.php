@@ -59,7 +59,8 @@ check( 'lockouts submenu registered', 'ab-security-shield-lockouts' === $menus[1
 check( 'activity log submenu registered', 'ab-security-shield-activity-log' === $menus[2]['slug'] );
 check( 'file integrity submenu registered', 'ab-security-shield-file-integrity' === $menus[3]['slug'] );
 check( 'vulnerabilities submenu registered', 'ab-security-shield-vulnerabilities' === $menus[4]['slug'] );
-check( 'settings submenu registered', 'ab-security-shield-settings' === $menus[5]['slug'] );
+check( 'database submenu registered', 'ab-security-shield-database' === $menus[5]['slug'] );
+check( 'settings submenu registered', 'ab-security-shield-settings' === $menus[6]['slug'] );
 check(
 	'all menus require manage_options',
 	array_reduce(

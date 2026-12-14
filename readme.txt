@@ -4,7 +4,7 @@ Tags: security, login protection, hardening, file integrity, activity log
 Requires at least: 6.5
 Tested up to: 7.2
 Requires PHP: 8.1
-Stable tag: 0.12.0
+Stable tag: 0.13.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -21,8 +21,9 @@ AB Security Shield is a lightweight security plugin for small business and WooCo
 * Known-vulnerability alerts for plugins and themes (optional, uses your own API key).
 * Activity log and throttled email alerts for serious events.
 * Optional authenticator-app two-factor authentication (TOTP) with recovery codes.
+* Database check & manual cleanup: read-only health checks (table prefix, autoloaded options, expired transients, revisions, spam, orphaned meta, database size) plus conservative one-click-at-a-time cleanup of well-defined junk. Never automatic.
 
-**Current status: 0.12.0 is a pre-release build.** All MVP modules are active. It has been tested on a local WordPress 7.2 install (activation, login lockout, hardening headers/enumeration blocks, activity log, file-integrity scan including modified-file detection, and every admin screen) and checked with the official Plugin Check tool. It has also been tested locally with WooCommerce and Elementor active. It has not yet been tested on shared hosting or behind a CDN — test on staging before relying on it for a live site.
+**Current status: 0.13.0 is a pre-release build.** All MVP modules are active. It has been tested on a local WordPress 7.2 install (activation, login lockout, hardening headers/enumeration blocks, activity log, file-integrity scan including modified-file detection, and every admin screen) and checked with the official Plugin Check tool. It has also been tested locally with WooCommerce and Elementor active. It has not yet been tested on shared hosting or behind a CDN — test on staging before relying on it for a live site.
 
 Single-site installs only. Multisite is not supported in v1.
 
@@ -74,6 +75,10 @@ It compares core files against the official MD5 checksums WordPress.org publishe
 
 Enable it under Security Shield > Settings > Two-factor authentication, then each user enrols from their profile screen by scanning the QR code (generated locally; the secret is never sent to an external service) or adding the setup key to an authenticator app and confirming a code. At enrolment the user receives recovery codes (shown once, stored hashed, each works once) — save them somewhere safe. Sign-in then needs password plus the 6-digit code, entered on the login form. If a user loses both authenticator and recovery codes, another administrator can reset their two-factor from the user edit screen. Application passwords are not challenged, since they are separate revocable credentials.
 
+= Is database cleanup safe? What does it delete, and what will it never delete? =
+
+Cleanup is manual only — nothing runs on a schedule. Back up your database first; deletions cannot be undone. Each button deletes at most 1,000 rows per click (100 for revisions, auto-drafts and comments, which are deleted through WordPress core so hooks and caches stay correct), reports how many remain, and is recorded in the activity log. It can delete: expired transients (timeout and value together), post revisions, auto-drafts older than 7 days, spam comments, trashed comments, orphaned post/comment/user meta rows (whose parent no longer exists), and oEmbed cache meta. It will never: change your table prefix (the check warns about the default wp_ prefix, but renaming a live prefix is risky and only a minor obstacle to attackers), delete users, delete options other than expired transients (bloated autoloaded options are reported by name and size so you can fix the plugin that owns them), delete trashed posts or orphaned term relationships (report only), truncate tables, or run table optimize/repair, which can lock tables on shared hosting.
+
 = Does this replace Wordfence or a firewall? =
 
 No. Version 1 focuses on login protection, hardening, integrity checks and alerts. It is not a full web application firewall and does not remove malware.
@@ -92,6 +97,9 @@ Country blocking contacts the ipapi.co API (https://ipapi.co/) only when country
 
 == Upgrade Notice ==
 
+= 0.13.0 =
+Adds Security Shield > Database: read-only database health checks and conservative manual cleanup (expired transients, revisions, old auto-drafts, spam/trashed comments, orphaned meta, oEmbed cache), batched with hard limits. Back up before cleaning. Nothing runs automatically.
+
 = 0.12.0 =
 Adds login IP & country blocking (IP/CIDR blocklist always available; country blocking off by default). Only login attempts are blocked. Add your own IP to the allowlist before enabling country blocking.
 
@@ -108,6 +116,9 @@ Adds optional TOTP two-factor authentication (off by default). Test enrolment an
 Pre-release QA build. Tested on local WordPress 7.2 and with Plugin Check. Test on staging before live use, especially with WooCommerce/Elementor or behind a CDN.
 
 == Changelog ==
+
+= 0.13.0 =
+* Phase 11 database check & cleanup: new Security Shield > Database page with read-only checks (default wp_ prefix warning without overstating it, autoloaded options total with 800 KB warning threshold and largest option names/sizes, expired transients, revisions, auto-drafts older than 7 days, trashed posts, spam/trashed comments, orphaned post/comment/user meta, orphaned term relationships report-only, oEmbed cache, database/table sizes when information_schema is available and an honest "could not determine" otherwise). Manual cleanup only, one category per click, capability + nonce + confirmation, prominent backup warning, batched (max 1,000 rows per click; 100 via core APIs for revisions/auto-drafts/comments), deleted/remaining counts reported, every cleanup logged to the activity log. Never offered: prefix changes, user deletion, option deletion beyond expired transients, truncating, optimize/repair, or scheduled cleanup. Dashboard card added.
 
 = 0.12.0 =
 * Phase 10 login IP & country blocking: login attempts from blocklisted IPv4/IPv6 addresses and CIDR ranges are rejected with a generic message (authenticate priority 25, after core credential checks and before lockout handling; blocked attempts never count toward lockouts). Optional country blocking (off by default) using the Cloudflare CF-IPCountry header when present, otherwise an ipapi.co lookup of the login IP cached for 24 hours; unknown country or lookup failure always allows the login. Allowlisted IPs are exempt, browsing/WooCommerce are unaffected, blocked attempts are logged throttled (once per IP per hour), and the ABSS_DISABLE_LOGIN_PROTECTION emergency bypass disables this blocking too. Settings section with self-block warnings and a dashboard card added.

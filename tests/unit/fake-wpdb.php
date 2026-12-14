@@ -19,17 +19,46 @@ class ABSS_Fake_WPDB {
 		return 'DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_520_ci';
 	}
 
+	public $info_schema_rows = null;
+	private $suppress = false;
+
+	public function esc_like( $text ) {
+		return addcslashes( $text, '_%\\' );
+	}
+
+	public function suppress_errors( $suppress = true ) {
+		$previous       = $this->suppress;
+		$this->suppress = (bool) $suppress;
+		return $previous;
+	}
+
 	public function prepare( $query, ...$args ) {
-		foreach ( $args as $arg ) {
-			if ( false !== strpos( $query, '%i' ) && is_string( $arg ) && false !== strpos( $arg, 'abss_' ) ) {
-				$query = preg_replace( '/%i/', '`' . $arg . '`', $query, 1 );
-			} elseif ( false !== strpos( $query, '%d' ) && is_int( $arg ) ) {
-				$query = preg_replace( '/%d/', (string) $arg, $query, 1 );
-			} elseif ( false !== strpos( $query, '%s' ) ) {
-				$query = preg_replace( '/%s/', "'" . str_replace( "'", "''", (string) $arg ) . "'", $query, 1 );
-			}
+		// Flatten a single array argument, like real wpdb.
+		if ( 1 === count( $args ) && is_array( $args[0] ) ) {
+			$args = $args[0];
 		}
-		return $query;
+		$index = 0;
+		return preg_replace_callback(
+			'/%([sidf%])/',
+			static function ( $m ) use ( $args, &$index ) {
+				if ( '%' === $m[1] ) {
+					return '%';
+				}
+				$arg = isset( $args[ $index ] ) ? $args[ $index ] : '';
+				$index++;
+				if ( 'i' === $m[1] ) {
+					return '`' . str_replace( '`', '', (string) $arg ) . '`';
+				}
+				if ( 'd' === $m[1] ) {
+					return (string) (int) $arg;
+				}
+				if ( 'f' === $m[1] ) {
+					return (string) (float) $arg;
+				}
+				return "'" . str_replace( "'", "''", (string) $arg ) . "'";
+			},
+			$query
+		);
 	}
 
 	public function insert( $table, $data, $formats = null ) {
@@ -80,8 +109,27 @@ class ABSS_Fake_WPDB {
 
 	public function get_results( $query ) {
 		$this->queries[] = $query;
+
+		if ( false !== strpos( $query, 'information_schema' ) ) {
+			return $this->info_schema_rows;
+		}
+
 		$table = $this->table_from_query( $query );
 		$rows  = $this->rows( $table );
+
+		if ( false !== strpos( $query, 'LENGTH(option_value) AS size_bytes' ) ) {
+			$rows = $this->core_filter( $query, $table );
+			foreach ( $rows as $row ) {
+				$row->size_bytes = strlen( (string) $row->option_value );
+			}
+			usort(
+				$rows,
+				static function ( $a, $b ) {
+					return $b->size_bytes - $a->size_bytes;
+				}
+			);
+			return array_slice( $rows, 0, 10 );
+		}
 
 		if ( preg_match( "/locked_until > '([^']*)'/", $query, $m ) ) {
 			$rows = array_values(
@@ -135,6 +183,19 @@ class ABSS_Fake_WPDB {
 		$table = $this->table_from_query( $query );
 		$rows  = $this->rows( $table );
 
+		if ( false !== strpos( $query, 'SUM(LENGTH(option_value))' ) ) {
+			$total = 0;
+			foreach ( $this->core_filter( $query, $table ) as $row ) {
+				$total += strlen( (string) $row->option_value );
+			}
+			return (string) $total;
+		}
+
+		$core = $this->core_filter( $query, $table );
+		if ( null !== $core ) {
+			return (string) count( $core );
+		}
+
 		if ( preg_match( "/locked_until > '([^']*)'/", $query, $m ) ) {
 			$rows = array_filter(
 				$rows,
@@ -159,6 +220,20 @@ class ABSS_Fake_WPDB {
 	public function query( $query ) {
 		$this->queries[] = $query;
 		$table = $this->table_from_query( $query );
+
+		if ( preg_match( "/DELETE FROM `([a-z0-9_]+)` WHERE `([a-z0-9_]+)` IN \(([0-9,]+)\)/i", $query, $m ) ) {
+			$ids    = array_map( 'intval', explode( ',', $m[3] ) );
+			$before = count( $this->rows( $m[1] ) );
+			$this->tables[ $m[1] ] = array_values(
+				array_filter(
+					$this->rows( $m[1] ),
+					static function ( $row ) use ( $m, $ids ) {
+						return ! in_array( (int) $row->{$m[2]}, $ids, true );
+					}
+				)
+			);
+			return $before - count( $this->tables[ $m[1] ] );
+		}
 
 		if ( 0 === stripos( $query, 'DROP TABLE' ) ) {
 			unset( $this->tables[ $table ] );
@@ -236,6 +311,135 @@ class ABSS_Fake_WPDB {
 		}
 
 		return true;
+	}
+
+
+	public function get_col( $query ) {
+		$this->queries[] = $query;
+		$table = $this->table_from_query( $query );
+		$rows  = $this->core_filter( $query, $table );
+		if ( null === $rows ) {
+			$rows = $this->rows( $table );
+		}
+		if ( preg_match( '/LIMIT (\d+)/', $query, $m ) ) {
+			$rows = array_slice( $rows, 0, (int) $m[1] );
+		}
+		$column = 'ID';
+		if ( preg_match( '/SELECT (?:meta\.)?`?([a-zA-Z_]+)`? FROM/', $query, $m ) ) {
+			$column = $m[1];
+		}
+		return array_map(
+			static function ( $row ) use ( $column ) {
+				return $row->$column;
+			},
+			$rows
+		);
+	}
+
+	/**
+	 * Evaluate the plugin's core-table query shapes against seeded
+	 * rows. Returns filtered rows, or null if not a core shape.
+	 */
+	private function core_filter( $query, $table ) {
+		$rows = $this->rows( $table );
+
+		// Orphan LEFT JOIN.
+		if ( preg_match( "/FROM `([a-z0-9_]+)` AS meta LEFT JOIN `([a-z0-9_]+)` AS parent ON parent\.`([a-zA-Z_]+)` = meta\.`([a-zA-Z_]+)` WHERE parent\.`[a-zA-Z_]+` IS NULL/", $query, $m ) ) {
+			$parent_ids = array();
+			foreach ( $this->rows( $m[2] ) as $parent ) {
+				$parent_ids[] = (int) $parent->{$m[3]};
+			}
+			return array_values(
+				array_filter(
+					$rows,
+					static function ( $row ) use ( $m, $parent_ids ) {
+						return ! in_array( (int) $row->{$m[4]}, $parent_ids, true );
+					}
+				)
+			);
+		}
+
+		// Autoload IN (...).
+		if ( preg_match( "/autoload IN \(([^)]+)\)/", $query, $m ) ) {
+			preg_match_all( "/'([^']*)'/", $m[1], $values );
+			return array_values(
+				array_filter(
+					$rows,
+					static function ( $row ) use ( $values ) {
+						return in_array( $row->autoload, $values[1], true );
+					}
+				)
+			);
+		}
+
+		// Expired transients.
+		if ( preg_match( "/option_name LIKE '([^']*)' OR option_name LIKE '([^']*)'\) AND \(option_value \+ 0\) < (\d+)/", $query, $m ) ) {
+			return array_values(
+				array_filter(
+					$rows,
+					function ( $row ) use ( $m ) {
+						return ( $this->like_match( $m[1], $row->option_name ) || $this->like_match( $m[2], $row->option_name ) )
+							&& (int) $row->option_value < (int) $m[3];
+					}
+				)
+			);
+		}
+
+		// Old auto-drafts.
+		if ( preg_match( "/post_status = 'auto-draft' AND post_date_gmt < '([^']*)'/", $query, $m ) ) {
+			return array_values(
+				array_filter(
+					$rows,
+					static function ( $row ) use ( $m ) {
+						return 'auto-draft' === $row->post_status && $row->post_date_gmt < $m[1];
+					}
+				)
+			);
+		}
+
+		// meta_key LIKE.
+		if ( preg_match( "/meta_key LIKE '([^']*)'/", $query, $m ) ) {
+			return array_values(
+				array_filter(
+					$rows,
+					function ( $row ) use ( $m ) {
+						return $this->like_match( $m[1], $row->meta_key );
+					}
+				)
+			);
+		}
+
+		// Simple column = 'value' on core tables.
+		if ( preg_match( "/WHERE `?(post_type|post_status|comment_approved)`? = '([^']*)'/", $query, $m ) ) {
+			return array_values(
+				array_filter(
+					$rows,
+					static function ( $row ) use ( $m ) {
+						return isset( $row->{$m[1]} ) && $row->{$m[1]} === $m[2];
+					}
+				)
+			);
+		}
+
+		return null;
+	}
+
+	private function like_match( $pattern, $value ) {
+		$regex = '';
+		$chars = str_split( $pattern );
+		for ( $i = 0; $i < count( $chars ); $i++ ) {
+			if ( '\\' === $chars[ $i ] && isset( $chars[ $i + 1 ] ) ) {
+				$regex .= preg_quote( $chars[ $i + 1 ], '/' );
+				$i++;
+			} elseif ( '%' === $chars[ $i ] ) {
+				$regex .= '.*';
+			} elseif ( '_' === $chars[ $i ] ) {
+				$regex .= '.';
+			} else {
+				$regex .= preg_quote( $chars[ $i ], '/' );
+			}
+		}
+		return 1 === preg_match( '/^' . $regex . '$/s', (string) $value );
 	}
 
 	private function rows( $table ) {

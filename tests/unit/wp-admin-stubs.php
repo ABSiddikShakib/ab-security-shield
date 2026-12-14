@@ -43,6 +43,10 @@ function esc_html__( $text, $domain = 'default' ) {
 	return esc_html( $text );
 }
 
+function _n( $single, $plural, $number, $domain = 'default' ) {
+	return 1 === (int) $number ? $single : $plural;
+}
+
 function esc_attr__( $text, $domain = 'default' ) {
 	return esc_attr( $text );
 }

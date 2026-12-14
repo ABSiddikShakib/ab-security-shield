@@ -78,6 +78,13 @@ class AdminMenu {
 	private $vulnerability_page;
 
 	/**
+	 * Database page object.
+	 *
+	 * @var DatabasePage
+	 */
+	private $database_page;
+
+	/**
 	 * Page hooks returned by WordPress, used to load assets only
 	 * on this plugin's screens.
 	 *
@@ -95,6 +102,7 @@ class AdminMenu {
 		$this->activity_log_page   = new ActivityLogPage();
 		$this->file_integrity_page = new FileIntegrityPage();
 		$this->vulnerability_page  = new VulnerabilityPage();
+		$this->database_page       = new DatabasePage();
 	}
 
 	/**
@@ -162,6 +170,15 @@ class AdminMenu {
 			array( $this->vulnerability_page, 'render' )
 		);
 
+		$database_hook = add_submenu_page(
+			self::DASHBOARD_SLUG,
+			__( 'Database', 'ab-security-shield' ),
+			__( 'Database', 'ab-security-shield' ),
+			self::CAPABILITY,
+			DatabasePage::SLUG,
+			array( $this->database_page, 'render' )
+		);
+
 		$settings_hook = add_submenu_page(
 			self::DASHBOARD_SLUG,
 			__( 'Security Shield Settings', 'ab-security-shield' ),
@@ -182,7 +199,7 @@ class AdminMenu {
 			array( $this->dashboard_page, 'render' )
 		);
 
-		$this->page_hooks = array_filter( array( $dashboard_hook, $lockouts_hook, $activity_hook, $integrity_hook, $vuln_hook, $settings_hook ) );
+		$this->page_hooks = array_filter( array( $dashboard_hook, $lockouts_hook, $activity_hook, $integrity_hook, $vuln_hook, $database_hook, $settings_hook ) );
 	}
 
 	/**
