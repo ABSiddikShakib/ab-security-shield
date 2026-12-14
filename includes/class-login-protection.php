@@ -266,7 +266,13 @@ class LoginProtection {
 		// a countable credential failure (see
 		// COUNTABLE_ERRORS), so math mistakes alone cannot
 		// lock an account; each challenge is single-use.
-		if ( $this->captcha_required( $ip, $username ) && $this->is_form_submission()
+		// When bot protection covers the login form it owns
+		// this gate (same failure threshold, plus risk
+		// signals and provider choice), so skip here to avoid
+		// consuming a single-use challenge twice.
+		$bot_owns_captcha = ( new BotProtection() )->is_enabled()
+			&& ( new BotProtection() )->form_covered( 'login' );
+		if ( ! $bot_owns_captcha && $this->captcha_required( $ip, $username ) && $this->is_form_submission()
 			&& ! $this->verify_captcha_submission( $ip ) ) {
 			return new WP_Error(
 				'abss_captcha_failed',
@@ -695,6 +701,13 @@ class LoginProtection {
 	 */
 	public function render_captcha_field() {
 		if ( ! $this->is_enabled() ) {
+			return;
+		}
+
+		// Bot protection renders the login challenge (same
+		// failure threshold) when it covers the login form.
+		$bot = new BotProtection();
+		if ( $bot->is_enabled() && $bot->form_covered( 'login' ) ) {
 			return;
 		}
 

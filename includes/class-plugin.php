@@ -57,6 +57,7 @@ class Plugin {
 		}
 
 		( new LoginProtection() )->register();
+		( new BotProtection() )->register();
 		( new IpBlocking() )->register();
 		( new Hardening() )->register();
 		( new ActivityLog() )->register();

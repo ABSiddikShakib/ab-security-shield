@@ -21,6 +21,7 @@ use ABSecurityShield\WafRuleFeed;
 use ABSecurityShield\ThreatIntelFeed;
 use ABSecurityShield\IntegrityWatchdog;
 use ABSecurityShield\Hardening;
+use ABSecurityShield\BotProtection;
 
 defined( 'ABSPATH' ) || exit;
 
@@ -140,6 +141,30 @@ class SettingsPage {
 			$input['vulnerability_api_key'] = '';
 		} elseif ( '' === $submitted_key ) {
 			$input['vulnerability_api_key'] = (string) Settings::get( 'vulnerability_api_key', '' );
+		}
+
+		// CAPTCHA secret key: blank means keep, clear checkbox
+		// removes, an invalid format warns and keeps the saved
+		// secret instead of silently discarding it.
+		$clear_captcha_secret = ! empty( $input['clear_bot_captcha_secret_key'] );
+		unset( $input['clear_bot_captcha_secret_key'] );
+		$submitted_captcha_secret = isset( $input['bot_captcha_secret_key'] ) && is_string( $input['bot_captcha_secret_key'] )
+			? trim( $input['bot_captcha_secret_key'] )
+			: '';
+		if ( $clear_captcha_secret ) {
+			$input['bot_captcha_secret_key'] = '';
+		} elseif ( '' === $submitted_captcha_secret ) {
+			$input['bot_captcha_secret_key'] = (string) Settings::get( 'bot_captcha_secret_key', '' );
+		} elseif ( 1 !== preg_match( '/^[A-Za-z0-9_\-]{8,256}$/', $submitted_captcha_secret ) ) {
+			if ( function_exists( 'add_settings_error' ) ) {
+				add_settings_error(
+					Settings::OPTION_NAME,
+					'abss_bot_captcha_secret_key',
+					__( 'The CAPTCHA secret key was not saved: it contains characters providers do not issue. The previously saved secret was kept.', 'ab-security-shield' ),
+					'error'
+				);
+			}
+			$input['bot_captcha_secret_key'] = (string) Settings::get( 'bot_captcha_secret_key', '' );
 		}
 
 		// Signed feeds (WAF rule feed + threat-intel feeds +
@@ -449,6 +474,10 @@ class SettingsPage {
 				'title' => __( 'Login protection', 'ab-security-shield' ),
 				'intro' => __( 'Active. Failed logins are counted per IP address plus username, and per IP address across all usernames (username-rotation attacks); allowlisted IPs are never locked out. Emergency bypass: define ABSS_DISABLE_LOGIN_PROTECTION as true in wp-config.php.', 'ab-security-shield' ),
 			),
+			'bot'         => array(
+				'title' => __( 'Bot protection / CAPTCHA', 'ab-security-shield' ),
+				'intro' => __( 'Layered, risk-based protection for public forms (login, registration, lost password, comments, classic WooCommerce checkout and my-account): a hidden honeypot field, a signed form-timing check, a proof-of-JavaScript signal and scanner user-agent heuristics score each submission, and a CAPTCHA is required only when the risk score reaches the threshold, after repeated login failures, or always if you opt in. The built-in arithmetic question needs no external service. If you choose Turnstile, hCaptcha or reCAPTCHA, the visitor browser loads that provider script and this server sends the response token and visitor IP to the provider for verification — only then, and only on covered forms. Administrators and allowlisted IPs are exempt. Honest limits: the WooCommerce Store API / block checkout and Elementor Pro form widgets cannot be challenged this way, and determined bots can still pass. Emergency bypass: define ABSS_DISABLE_BOT_PROTECTION as true in wp-config.php.', 'ab-security-shield' ),
+			),
 			'ip_blocking' => array(
 				'title' => __( 'Login IP & country blocking', 'ab-security-shield' ),
 				'intro' => __( 'Blocks login attempts only — visitors and WooCommerce customers can still browse and buy. Allowlisted IPs are always exempt. Country blocking is off by default: without a Cloudflare country header, the login IP address is sent to ipapi.co to detect its country (cached 24 hours); unknown countries are never blocked. Emergency bypass: ABSS_DISABLE_LOGIN_PROTECTION in wp-config.php also disables this blocking.', 'ab-security-shield' ),
@@ -591,6 +620,189 @@ class SettingsPage {
 				'label'          => __( 'Suspicious-login alerts', 'ab-security-shield' ),
 				'checkbox_label' => __( 'Alert on administrator logins from new IP/browser combinations', 'ab-security-shield' ),
 				'description'    => __( 'Trusted devices (Sessions page) suppress this alert only; they never bypass password or two-factor checks.', 'ab-security-shield' ),
+			),
+
+			// Bot protection / CAPTCHA.
+			array(
+				'key'            => 'bot_protection_enabled',
+				'section'        => 'bot',
+				'type'           => 'checkbox',
+				'label'          => __( 'Bot protection', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Protect public forms from automated submissions', 'ab-security-shield' ),
+				'description'    => __( 'On by default. Turning it off restores the previous login-only arithmetic CAPTCHA behaviour.', 'ab-security-shield' ),
+			),
+			array(
+				'key'         => 'bot_mode',
+				'section'     => 'bot',
+				'type'        => 'select',
+				'label'       => __( 'Bot protection mode', 'ab-security-shield' ),
+				'description' => __( 'Block: honeypot/scanner hard signals and failed CAPTCHAs are rejected. Monitor: matches are logged and counted but every submission is allowed — use it first on a busy store to check for false positives.', 'ab-security-shield' ),
+				'options'     => array(
+					'block'   => __( 'Block (default)', 'ab-security-shield' ),
+					'monitor' => __( 'Monitor only (log, allow everything)', 'ab-security-shield' ),
+				),
+			),
+			array(
+				'key'            => 'bot_honeypot_enabled',
+				'section'        => 'bot',
+				'type'           => 'checkbox',
+				'label'          => __( 'Honeypot field', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Add a hidden field only bots fill in', 'ab-security-shield' ),
+				'description'    => __( 'The field name is unique to this site. A filled honeypot from an anonymous visitor is blocked in block mode; logged-in users only get a risk score (autofill extensions exist).', 'ab-security-shield' ),
+			),
+			array(
+				'key'            => 'bot_timing_enabled',
+				'section'        => 'bot',
+				'type'           => 'checkbox',
+				'label'          => __( 'Form timing check', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Flag submissions that arrive suspiciously fast', 'ab-security-shield' ),
+				'description'    => __( 'A signed timestamp is embedded when the form renders. Too-fast, stale (cached page) or missing tokens are risk signals only, never a block on their own, so slow visitors and page caches cannot lock anyone out.', 'ab-security-shield' ),
+			),
+			array(
+				'key'         => 'bot_timing_min_seconds',
+				'section'     => 'bot',
+				'type'        => 'number',
+				'label'       => __( 'Minimum form time (seconds)', 'ab-security-shield' ),
+				'description' => __( 'Submissions faster than this count as a risk signal (default 2, 0–30).', 'ab-security-shield' ),
+				'min'         => 0,
+				'max'         => 30,
+			),
+			array(
+				'key'            => 'bot_js_challenge_enabled',
+				'section'        => 'bot',
+				'type'           => 'checkbox',
+				'label'          => __( 'JavaScript signal', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Flag submissions with no JavaScript execution', 'ab-security-shield' ),
+				'description'    => __( 'A small inline script fills a hidden field. Absence is only a risk signal: no-JS and assistive-technology visitors fall back to the CAPTCHA instead of being blocked. A strict Content Security Policy without inline scripts will make every visitor look no-JS.', 'ab-security-shield' ),
+			),
+			array(
+				'key'            => 'bot_ua_heuristics_enabled',
+				'section'        => 'bot',
+				'type'           => 'checkbox',
+				'label'          => __( 'User-agent heuristics', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Flag scanner tools, headless browsers and empty user agents', 'ab-security-shield' ),
+				'description'    => __( 'Known scanner/attack-tool user agents (sqlmap, nikto, nuclei and similar), headless-browser markers and an empty user agent on a form submission are risk signals. User agents can be spoofed, so this catches lazy bots only.', 'ab-security-shield' ),
+			),
+			array(
+				'key'            => 'bot_block_scanner_ua',
+				'section'        => 'bot',
+				'type'           => 'checkbox',
+				'label'          => __( 'Block scanner user agents', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Hard-block known scanner user agents on covered forms', 'ab-security-shield' ),
+				'description'    => __( 'Off by default (risk signal only). Turn on only if no legitimate integration posts to these forms with a tool user agent.', 'ab-security-shield' ),
+				'warning'        => __( 'A legitimate monitoring or integration tool posting to a covered form with a scanner-like user agent will be blocked in block mode.', 'ab-security-shield' ),
+			),
+			array(
+				'key'         => 'bot_risk_threshold',
+				'section'     => 'bot',
+				'type'        => 'number',
+				'label'       => __( 'CAPTCHA risk threshold', 'ab-security-shield' ),
+				'description' => __( 'Risk score at which a CAPTCHA is required (default 3, 1–10). Signals: too-fast/scanner/headless/empty user agent = 2 each; no-JS/stale or invalid timing = 1 each. Lower is stricter and challenges more real visitors.', 'ab-security-shield' ),
+				'min'         => 1,
+				'max'         => 10,
+			),
+			array(
+				'key'         => 'bot_captcha_provider',
+				'section'     => 'bot',
+				'type'        => 'select',
+				'label'       => __( 'CAPTCHA provider', 'ab-security-shield' ),
+				'description' => __( 'Built-in arithmetic question (default) contacts no external service. Turnstile/hCaptcha/reCAPTCHA load the provider script in the visitor browser and send the response token plus visitor IP to the provider for server-side verification, only on covered forms when a CAPTCHA is shown. If an external provider is selected but its keys are missing, the built-in question is used instead of locking the form.', 'ab-security-shield' ),
+				'options'     => array(
+					'builtin'      => __( 'Built-in arithmetic question (no external service)', 'ab-security-shield' ),
+					'turnstile'    => __( 'Cloudflare Turnstile', 'ab-security-shield' ),
+					'hcaptcha'     => __( 'hCaptcha', 'ab-security-shield' ),
+					'recaptcha_v2' => __( 'Google reCAPTCHA v2 checkbox', 'ab-security-shield' ),
+					'recaptcha_v3' => __( 'Google reCAPTCHA v3 score (invisible)', 'ab-security-shield' ),
+				),
+			),
+			array(
+				'key'         => 'bot_captcha_site_key',
+				'section'     => 'bot',
+				'type'        => 'text',
+				'label'       => __( 'CAPTCHA site key', 'ab-security-shield' ),
+				'description' => __( 'Public site key from the provider (printed in the form). Only needed for an external provider. Create separate keys for this site/domain at the provider.', 'ab-security-shield' ),
+			),
+			array(
+				'key'         => 'bot_captcha_secret_key',
+				'section'     => 'bot',
+				'type'        => 'api_key',
+				'label'       => __( 'CAPTCHA secret key', 'ab-security-shield' ),
+				'description' => __( 'Server-side secret from the provider. Stored in the database, masked here, never logged and never included in settings exports. Leave blank to keep the saved secret.', 'ab-security-shield' ),
+				'placeholder' => __( 'Paste the provider secret key', 'ab-security-shield' ),
+				'clear_label' => __( 'Remove the saved secret key', 'ab-security-shield' ),
+			),
+			array(
+				'key'         => 'bot_recaptcha_v3_threshold',
+				'section'     => 'bot',
+				'type'        => 'number',
+				'label'       => __( 'reCAPTCHA v3 score threshold (%)', 'ab-security-shield' ),
+				'description' => __( 'Minimum v3 score to pass, as a percentage (default 50 = score 0.50, Google\'s suggested starting point). Higher blocks more bots and more real visitors. Only used with reCAPTCHA v3.', 'ab-security-shield' ),
+				'min'         => 0,
+				'max'         => 100,
+			),
+			array(
+				'key'            => 'bot_captcha_fail_open',
+				'section'        => 'bot',
+				'type'           => 'checkbox',
+				'label'          => __( 'Provider outage behaviour', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Fail open: allow submissions when the provider cannot verify', 'ab-security-shield' ),
+				'description'    => __( 'On by default: if the provider is unreachable or returns an error, the submission is allowed and the error is logged, so a third-party outage cannot lock every customer out. Turn off to fail closed (block) instead — stronger, but a provider outage then blocks covered forms.', 'ab-security-shield' ),
+			),
+			array(
+				'key'            => 'bot_captcha_always',
+				'section'        => 'bot',
+				'type'           => 'checkbox',
+				'label'          => __( 'Always require CAPTCHA', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Show the CAPTCHA on every covered form, not only risky submissions', 'ab-security-shield' ),
+				'description'    => __( 'Off by default (risk-based). Always-on adds friction for every visitor, including checkout customers.', 'ab-security-shield' ),
+			),
+			array(
+				'key'            => 'bot_protect_login',
+				'section'        => 'bot',
+				'type'           => 'checkbox',
+				'label'          => __( 'Protect login form', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Bot-check wp-login and WooCommerce login submissions', 'ab-security-shield' ),
+				'description'    => __( 'CAPTCHA also appears after the login-failure threshold above. API/application-password authentication is never challenged here.', 'ab-security-shield' ),
+			),
+			array(
+				'key'            => 'bot_protect_registration',
+				'section'        => 'bot',
+				'type'           => 'checkbox',
+				'label'          => __( 'Protect registration forms', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Bot-check core and WooCommerce registration', 'ab-security-shield' ),
+				'description'    => '',
+			),
+			array(
+				'key'            => 'bot_protect_lost_password',
+				'section'        => 'bot',
+				'type'           => 'checkbox',
+				'label'          => __( 'Protect lost-password form', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Bot-check password-reset requests', 'ab-security-shield' ),
+				'description'    => '',
+			),
+			array(
+				'key'            => 'bot_protect_comments',
+				'section'        => 'bot',
+				'type'           => 'checkbox',
+				'label'          => __( 'Protect comment form', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Bot-check comment submissions', 'ab-security-shield' ),
+				'description'    => __( 'Blocked comments are rejected with a generic message and are not stored. This complements, and does not replace, Akismet-style content spam filtering.', 'ab-security-shield' ),
+			),
+			array(
+				'key'            => 'bot_protect_checkout',
+				'section'        => 'bot',
+				'type'           => 'checkbox',
+				'label'          => __( 'Protect WooCommerce checkout', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Bot-check classic (shortcode) checkout submissions', 'ab-security-shield' ),
+				'description'    => __( 'Classic checkout only: the block checkout / Store API has no form field to challenge and is not covered. If a risky checkout is blocked, the customer is asked to reload and complete the security check.', 'ab-security-shield' ),
+			),
+			array(
+				'key'            => 'bot_protect_woo_account',
+				'section'        => 'bot',
+				'type'           => 'checkbox',
+				'label'          => __( 'WooCommerce my-account forms', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Show bot-protection fields on my-account login/register forms', 'ab-security-shield' ),
+				'description'    => __( 'Enforcement is shared with the login/registration toggles above; this controls field rendering on the my-account forms.', 'ab-security-shield' ),
 			),
 
 			// Login IP & country blocking.
@@ -1400,6 +1612,7 @@ class SettingsPage {
 	 * @return void
 	 */
 	private function render_extra_panels() {
+		$this->render_bot_panel();
 		$diagnostics = ClientIp::diagnostics();
 		$learning    = Waf::learning_entries();
 		$exclusions  = Waf::exclusions();
@@ -1654,6 +1867,70 @@ class SettingsPage {
 			)
 		);
 		exit;
+	}
+
+	/**
+	 * Bot protection status panel: 7-day counters, provider
+	 * configuration state and the test-keys action.
+	 *
+	 * @return void
+	 */
+	private function render_bot_panel() {
+		$bot         = new BotProtection();
+		$stats       = $bot->stats_last_7_days();
+		$provider    = (string) Settings::get( 'bot_captcha_provider', 'builtin' );
+		$labels      = array(
+			'builtin'      => __( 'Built-in arithmetic question', 'ab-security-shield' ),
+			'turnstile'    => __( 'Cloudflare Turnstile', 'ab-security-shield' ),
+			'hcaptcha'     => __( 'hCaptcha', 'ab-security-shield' ),
+			'recaptcha_v2' => __( 'Google reCAPTCHA v2', 'ab-security-shield' ),
+			'recaptcha_v3' => __( 'Google reCAPTCHA v3', 'ab-security-shield' ),
+		);
+		$test_result = get_transient( 'abss_bot_test_result_' . get_current_user_id() );
+		?>
+		<hr />
+		<h2><?php echo esc_html__( 'Bot protection status', 'ab-security-shield' ); ?></h2>
+		<?php if ( is_array( $test_result ) && isset( $test_result['message'] ) ) : ?>
+			<div class="notice <?php echo esc_attr( 'ok' === $test_result['status'] ? 'notice-success' : 'notice-error' ); ?>"><p><?php echo esc_html( (string) $test_result['message'] ); ?></p></div>
+		<?php endif; ?>
+		<table class="widefat striped" style="max-width:760px;">
+			<tbody>
+				<tr><th scope="row"><?php echo esc_html__( 'State', 'ab-security-shield' ); ?></th><td><?php echo esc_html( $bot->is_enabled() ? sprintf( /* translators: %s: block or monitor. */ __( 'Enabled (%s mode)', 'ab-security-shield' ), (string) Settings::get( 'bot_mode', 'block' ) ) : __( 'Disabled', 'ab-security-shield' ) ); ?></td></tr>
+				<tr><th scope="row"><?php echo esc_html__( 'CAPTCHA provider', 'ab-security-shield' ); ?></th>
+					<td>
+						<?php
+						echo esc_html( isset( $labels[ $provider ] ) ? $labels[ $provider ] : $provider );
+						if ( 'builtin' !== $provider && ! $bot->provider_configured( $provider ) ) {
+							echo ' — ' . esc_html__( 'keys incomplete, so the built-in question is used instead', 'ab-security-shield' );
+						}
+						?>
+					</td>
+				</tr>
+				<tr><th scope="row"><?php echo esc_html__( 'Blocked (last 7 days)', 'ab-security-shield' ); ?></th><td><?php echo esc_html( (string) (int) $stats['blocked'] ); ?></td></tr>
+				<tr><th scope="row"><?php echo esc_html__( 'Monitored / allowed (last 7 days)', 'ab-security-shield' ); ?></th><td><?php echo esc_html( (string) (int) $stats['monitored'] ); ?></td></tr>
+				<tr><th scope="row"><?php echo esc_html__( 'Failed CAPTCHAs (last 7 days)', 'ab-security-shield' ); ?></th><td><?php echo esc_html( (string) (int) $stats['captcha_failed'] ); ?></td></tr>
+				<tr><th scope="row"><?php echo esc_html__( 'Provider errors (last 7 days)', 'ab-security-shield' ); ?></th><td><?php echo esc_html( (string) (int) $stats['provider_errors'] ); ?></td></tr>
+			</tbody>
+		</table>
+		<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="margin-top:12px;">
+			<input type="hidden" name="action" value="abss_bot_test_keys" />
+			<?php wp_nonce_field( 'abss_bot_test_keys' ); ?>
+			<?php submit_button( __( 'Test CAPTCHA provider keys', 'ab-security-shield' ), 'secondary', 'submit', false ); ?>
+			<p class="description"><?php echo esc_html__( 'Sends a dummy token to the selected provider to check reachability and that the secret key is accepted. It cannot prove the site key is paired with this domain; submit a real form to confirm. No test request is made for the built-in question.', 'ab-security-shield' ); ?></p>
+		</form>
+		<?php
+	}
+
+	/**
+	 * Test CAPTCHA provider keys (admin-post handler).
+	 *
+	 * @return void
+	 */
+	public function handle_bot_test_keys() {
+		$this->guard_panel_action( 'abss_bot_test_keys' );
+		$result = ( new BotProtection() )->test_provider_keys();
+		set_transient( 'abss_bot_test_result_' . get_current_user_id(), $result, 300 );
+		$this->redirect_to_settings( 'bot-test-' . $result['status'] );
 	}
 
 	/**

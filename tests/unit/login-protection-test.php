@@ -322,6 +322,10 @@ $_SERVER['REMOTE_ADDR'] = '203.0.113.10';
 
 
 // --- Batch C: progressive delay, CAPTCHA, stuffing, suspicious login -------
+// Legacy login CAPTCHA path: bot protection (2.3.1) owns the
+// login challenge when enabled, so disable it for these checks;
+// bot-owned login CAPTCHA is covered in bot-protection-test.php.
+Settings::update( array( 'bot_protection_enabled' => false ) );
 check( 'delay cap is 5 seconds', 5 === LoginProtection::delay_seconds( 99 ) );
 check( 'delay scales with failures', 3 === LoginProtection::delay_seconds( 3 ) );
 check( 'delay never negative', 0 === LoginProtection::delay_seconds( -2 ) );

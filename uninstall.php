@@ -40,6 +40,7 @@ delete_option( 'abss_threat_report_state' );
 delete_option( 'abss_malware_scan_history' );
 delete_option( 'abss_cron_first_seen' );
 delete_option( 'abss_integrity_watchdog_state' );
+delete_option( 'abss_bot_stats' );
 // NOTE: quarantined files under wp-content/abss-quarantine/
 // are deliberately KEPT on uninstall. They may be the only
 // copy of a file the owner quarantined; deleting them with

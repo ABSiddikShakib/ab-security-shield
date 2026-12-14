@@ -37,7 +37,7 @@ function check( $label, $condition ) {
 }
 
 check( 'bypass constant detected', LoginProtection::is_bypassed() );
-check( 'only two-factor authenticate filter registered', isset( $GLOBALS['abss_test_filters']['authenticate'] ) && 1 === count( $GLOBALS['abss_test_filters']['authenticate'] ) );
+check( 'login-protection authenticate filter absent under bypass (two-factor + bot protection remain)', isset( $GLOBALS['abss_test_filters']['authenticate'] ) && 2 === count( $GLOBALS['abss_test_filters']['authenticate'] ) );
 check( 'activity log still records failed logins under bypass', isset( $GLOBALS['abss_test_hooks']['wp_login_failed'] ) );
 check( 'admin menu still registered for unlock access', isset( $GLOBALS['abss_test_hooks']['admin_menu'] ) );
 

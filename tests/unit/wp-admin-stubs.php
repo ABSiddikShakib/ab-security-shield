@@ -283,6 +283,10 @@ function is_user_logged_in() {
 	return $GLOBALS['abss_test_logged_in'];
 }
 
+function current_filter() {
+	return isset( $GLOBALS['abss_test_current_filter'] ) ? $GLOBALS['abss_test_current_filter'] : '';
+}
+
 function home_url( $path = '/' ) {
 	return 'https://example.test' . $path;
 }

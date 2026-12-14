@@ -55,6 +55,7 @@ class ActivityCorrelation {
 		'lockout_created',
 		'waf_blocked',
 		'waf_monitored',
+		'bot_blocked',
 		'admin_login',
 		'plugin_installed',
 		'plugin_activated',
@@ -142,7 +143,7 @@ class ActivityCorrelation {
 			// Cheap dedupe pre-checks for the IP/username
 			// centric rules, so a flood from an already
 			// reported IP does not even query.
-			if ( in_array( $event_type, array( 'failed_login', 'lockout_created', 'waf_blocked', 'waf_monitored' ), true )
+			if ( in_array( $event_type, array( 'failed_login', 'lockout_created', 'waf_blocked', 'waf_monitored', 'bot_blocked' ), true )
 				&& '' !== $trigger['ip_address']
 				&& $this->is_deduped( 'ip_attack_burst', $trigger['ip_address'] ) ) {
 				return array();
@@ -256,7 +257,7 @@ class ActivityCorrelation {
 	 * @return array<string,mixed>|null
 	 */
 	private static function rule_ip_attack_burst( array $rows, array $trigger, $now ) {
-		if ( ! in_array( $trigger['event_type'], array( 'failed_login', 'lockout_created', 'waf_blocked', 'waf_monitored' ), true )
+		if ( ! in_array( $trigger['event_type'], array( 'failed_login', 'lockout_created', 'waf_blocked', 'waf_monitored', 'bot_blocked' ), true )
 			|| '' === $trigger['ip_address'] ) {
 			return null;
 		}
@@ -273,7 +274,7 @@ class ActivityCorrelation {
 				++$failed;
 			} elseif ( 'lockout_created' === $row['event_type'] ) {
 				++$lockouts;
-			} elseif ( in_array( $row['event_type'], array( 'waf_blocked', 'waf_monitored' ), true ) ) {
+			} elseif ( in_array( $row['event_type'], array( 'waf_blocked', 'waf_monitored', 'bot_blocked' ), true ) ) {
 				++$waf;
 			}
 		}
@@ -288,7 +289,7 @@ class ActivityCorrelation {
 			'window'      => self::WINDOW_ATTACK_BURST,
 			'description' => sprintf(
 				/* translators: 1: IP address, 2: failed login count, 3: lockout count, 4: WAF hit count. */
-				__( 'Suspicious activity: IP %1$s had %2$d failed logins, %3$d lockout(s) and %4$d WAF hit(s) within one hour. Review the activity log; consider blocklisting the IP.', 'ab-security-shield' ),
+				__( 'Suspicious activity: IP %1$s had %2$d failed logins, %3$d lockout(s) and %4$d WAF/bot-protection hit(s) within one hour. Review the activity log; consider blocklisting the IP.', 'ab-security-shield' ),
 				$trigger['ip_address'],
 				$failed,
 				$lockouts,

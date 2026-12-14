@@ -182,6 +182,9 @@ class ActivityLog {
 			'threat_report_failed'          => __( 'Anonymised threat report failed', 'ab-security-shield' ),
 			'integrity_watchdog_change'     => __( 'Integrity watchdog change detected', 'ab-security-shield' ),
 			'suspicious_cron'               => __( 'Suspicious scheduled task (cron) found', 'ab-security-shield' ),
+			'bot_blocked'                   => __( 'Bot protection blocked a submission', 'ab-security-shield' ),
+			'bot_monitored'                 => __( 'Bot protection match monitored (allowed)', 'ab-security-shield' ),
+			'bot_captcha_error'             => __( 'Bot protection CAPTCHA provider error', 'ab-security-shield' ),
 		);
 	}
 

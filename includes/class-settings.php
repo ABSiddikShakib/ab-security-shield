@@ -56,6 +56,40 @@ class Settings {
 			'login_captcha_after'                 => 3,
 			'login_suspicious_alerts'             => true,
 
+			// Bot protection / CAPTCHA (2.3.1). Layered and
+			// risk-based: honeypot + signed timing + proof-of-JS
+			// + user-agent heuristics score a submission; a
+			// CAPTCHA is required at the risk threshold, after
+			// repeated login failures, or always when opted in.
+			// The built-in arithmetic question is the default
+			// provider (no external service). External providers
+			// are contacted only when selected AND configured;
+			// the secret key is masked in the UI and never
+			// exported/imported. Provider outages fail open by
+			// default (allow + log) so a third-party outage
+			// cannot lock every customer out.
+			'bot_protection_enabled'              => true,
+			'bot_mode'                            => 'block',
+			'bot_honeypot_enabled'                => true,
+			'bot_timing_enabled'                  => true,
+			'bot_timing_min_seconds'              => 2,
+			'bot_js_challenge_enabled'            => true,
+			'bot_ua_heuristics_enabled'           => true,
+			'bot_block_scanner_ua'                => false,
+			'bot_risk_threshold'                  => 3,
+			'bot_captcha_provider'                => 'builtin',
+			'bot_captcha_site_key'                => '',
+			'bot_captcha_secret_key'              => '',
+			'bot_recaptcha_v3_threshold'          => 50,
+			'bot_captcha_fail_open'               => true,
+			'bot_captcha_always'                  => false,
+			'bot_protect_login'                   => true,
+			'bot_protect_registration'            => true,
+			'bot_protect_lost_password'           => true,
+			'bot_protect_comments'                => true,
+			'bot_protect_checkout'                => true,
+			'bot_protect_woo_account'             => true,
+
 			// Trusted proxy / real visitor IP. Off by default:
 			// only REMOTE_ADDR is trusted and forwarded headers
 			// are ignored. 'cloudflare' trusts CF-Connecting-IP
@@ -344,6 +378,8 @@ class Settings {
 			'xmlrpc_mode'                  => array( 'default', 'disable_pingback', 'disable_all' ),
 			'malware_scan_schedule'        => array( 'off', 'daily', 'weekly' ),
 			'file_integrity_schedule'      => array( 'twicedaily', 'daily', 'weekly' ),
+			'bot_mode'                     => array( 'monitor', 'block' ),
+			'bot_captcha_provider'         => array( 'builtin', 'turnstile', 'hcaptcha', 'recaptcha_v2', 'recaptcha_v3' ),
 		);
 	}
 
@@ -481,6 +517,20 @@ class Settings {
 			'threat_ip_feed_enabled',
 			'threat_ip_feed_cron_enabled',
 			'threat_report_enabled',
+			'bot_protection_enabled',
+			'bot_honeypot_enabled',
+			'bot_timing_enabled',
+			'bot_js_challenge_enabled',
+			'bot_ua_heuristics_enabled',
+			'bot_block_scanner_ua',
+			'bot_captcha_fail_open',
+			'bot_captcha_always',
+			'bot_protect_login',
+			'bot_protect_registration',
+			'bot_protect_lost_password',
+			'bot_protect_comments',
+			'bot_protect_checkout',
+			'bot_protect_woo_account',
 		);
 
 		foreach ( $booleans as $key ) {
@@ -503,6 +553,12 @@ class Settings {
 		$output['waf_custom_rules']            = Waf::sanitize_custom_rules( isset( $input['waf_custom_rules'] ) ? $input['waf_custom_rules'] : array() );
 		$output['waf_exclusions']              = Waf::sanitize_exclusions( isset( $input['waf_exclusions'] ) ? $input['waf_exclusions'] : array() );
 		$output['integrity_custom_paths']      = self::sanitize_custom_paths( isset( $input['integrity_custom_paths'] ) ? $input['integrity_custom_paths'] : array() );
+
+		$output['bot_timing_min_seconds'] = self::clamp_int( $input, 'bot_timing_min_seconds', 0, 30, $defaults );
+		$output['bot_risk_threshold']     = self::clamp_int( $input, 'bot_risk_threshold', 1, 10, $defaults );
+		// reCAPTCHA v3 threshold stored as a percentage
+		// (50 = score 0.50) so it sanitises as an integer.
+		$output['bot_recaptcha_v3_threshold'] = self::clamp_int( $input, 'bot_recaptcha_v3_threshold', 0, 100, $defaults );
 
 		$output['login_allowlist'] = self::sanitize_ip_list(
 			isset( $input['login_allowlist'] ) ? $input['login_allowlist'] : array()
@@ -565,6 +621,17 @@ class Settings {
 		$output['vulnerability_api_key'] = isset( $input['vulnerability_api_key'] ) && is_string( $input['vulnerability_api_key'] )
 			? sanitize_text_field( $input['vulnerability_api_key'] )
 			: '';
+
+		// CAPTCHA provider keys. The site key is public (it is
+		// printed in the form); the secret key is masked in the
+		// UI and excluded from export/import. Both are bounded
+		// to the character set providers actually issue.
+		foreach ( array( 'bot_captcha_site_key', 'bot_captcha_secret_key' ) as $captcha_key ) {
+			$captcha_value          = isset( $input[ $captcha_key ] ) && is_string( $input[ $captcha_key ] )
+				? trim( $input[ $captcha_key ] ) : '';
+			$output[ $captcha_key ] = 1 === preg_match( '/^[A-Za-z0-9_\-]{8,256}$/', $captcha_value )
+				? $captcha_value : '';
+		}
 
 		// Rule-feed URL: syntax-level validation only here
 		// (HTTPS, public host shape, no credentials, port
