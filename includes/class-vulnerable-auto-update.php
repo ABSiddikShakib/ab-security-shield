@@ -995,7 +995,13 @@ class VulnerableAutoUpdate {
 		require_once ABSPATH . 'wp-admin/includes/class-wp-upgrader.php';
 		require_once ABSPATH . 'wp-admin/includes/class-automatic-upgrader-skin.php';
 
-		$skin = new \Automatic_Upgrader_Skin();
+		// AutoUpdateSkin captures the specific WP_Error
+		// codes core's Automatic_Upgrader_Skin discards
+		// (it keeps only message strings and has no
+		// get_errors()), so failures can be reported
+		// precisely instead of as a generic failure.
+		require_once ABSS_PLUGIN_DIR . 'includes/class-auto-update-skin.php';
+		$skin = new AutoUpdateSkin();
 
 		if ( 'plugin' === $candidate['type'] ) {
 			require_once ABSPATH . 'wp-admin/includes/plugin.php';
@@ -1012,7 +1018,7 @@ class VulnerableAutoUpdate {
 			if ( true !== $outcome ) {
 				return array(
 					'ok'    => false,
-					'error' => is_wp_error( $outcome ) ? $outcome->get_error_code() : 'upgrader_failed',
+					'error' => $this->upgrader_error_code( $outcome, $skin ),
 				);
 			}
 			wp_clean_plugins_cache( true );
@@ -1044,7 +1050,7 @@ class VulnerableAutoUpdate {
 		if ( true !== $outcome ) {
 			return array(
 				'ok'    => false,
-				'error' => is_wp_error( $outcome ) ? $outcome->get_error_code() : 'upgrader_failed',
+				'error' => $this->upgrader_error_code( $outcome, $skin ),
 			);
 		}
 		wp_clean_themes_cache( true );
@@ -1056,6 +1062,43 @@ class VulnerableAutoUpdate {
 			'version_after' => $version,
 			'active_after'  => get_stylesheet() === $candidate['basename'],
 		);
+	}
+
+	/**
+	 * Specific error code for a failed upgrade.
+	 *
+	 * The upgrade() call often returns plain false on download or
+	 * filesystem errors, with the real WP_Error having
+	 * passed through the skin; surface its code(s) so logs
+	 * and the UI say what actually failed. The generic
+	 * code remains only when nothing specific was recorded.
+	 *
+	 * @param mixed $outcome Upgrader return value.
+	 * @param mixed $skin    Upgrader skin used.
+	 * @return string Error code(s), comma-separated.
+	 */
+	private function upgrader_error_code( $outcome, $skin ) {
+		if ( is_wp_error( $outcome ) && '' !== (string) $outcome->get_error_code() ) {
+			return (string) $outcome->get_error_code();
+		}
+
+		if ( is_object( $skin ) && method_exists( $skin, 'get_errors' ) ) {
+			$errors = $skin->get_errors();
+			if ( is_wp_error( $errors ) ) {
+				$codes = array();
+				foreach ( $errors->get_error_codes() as $code ) {
+					$code = (string) $code;
+					if ( '' !== $code && ! in_array( $code, $codes, true ) ) {
+						$codes[] = $code;
+					}
+				}
+				if ( array() !== $codes ) {
+					return implode( ', ', $codes );
+				}
+			}
+		}
+
+		return 'upgrader_failed';
 	}
 
 	/**
@@ -1414,7 +1457,9 @@ class VulnerableAutoUpdate {
 			$fs_method = (string) get_filesystem_method();
 		} elseif ( defined( 'ABSPATH' ) && file_exists( ABSPATH . 'wp-admin/includes/file.php' ) ) {
 			require_once ABSPATH . 'wp-admin/includes/file.php';
-			$fs_method = (string) get_filesystem_method();
+			if ( function_exists( 'get_filesystem_method' ) ) {
+				$fs_method = (string) get_filesystem_method();
+			}
 		}
 
 		$maintenance = defined( 'ABSPATH' ) && file_exists( ABSPATH . '.maintenance' );

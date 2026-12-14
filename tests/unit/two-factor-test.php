@@ -331,5 +331,46 @@ check( 'deleted user replay row removed', null === replay_row( 51 ) );
 $tf4->disable( 41 );
 check( 'disable deletes replay row', null === replay_row( 41 ) );
 
+
+// --- 2.3.6 regression: login code field gating -------------------------
+// Enrol a fresh user while TOTP is on, then walk all four
+// TOTP x passkeys combinations for rendering + acceptance.
+Settings::update( array( 'two_factor_enabled' => true, 'passkeys_enabled' => false ) );
+$secret61 = $tf->start_enrolment( 61 );
+$codes61  = $tf->confirm_enrolment( 61, TwoFactor::totp( $secret61, $now ) );
+check( 'field-gating fixture enrolled', is_array( $codes61 ) );
+$render = static function ( $method ) use ( $tf ) {
+	ob_start();
+	$tf->$method();
+	return ob_get_clean();
+};
+// TOTP on, passkeys off: two-factor field.
+$html = $render( 'render_login_field' );
+check( 'TOTP-only: two-factor field shown', false !== strpos( $html, 'Two-factor code' ) && false !== strpos( $html, 'inputmode="numeric"' ) );
+// Both on: still the two-factor field (recovery also accepted there).
+Settings::update( array( 'two_factor_enabled' => true, 'passkeys_enabled' => true ) );
+$html = $render( 'render_login_field' );
+check( 'both on: two-factor field shown', false !== strpos( $html, 'Two-factor code' ) );
+$html = $render( 'render_woocommerce_login_field' );
+check( 'both on: Woo two-factor field shown', false !== strpos( $html, 'Two-factor code' ) );
+// Passkey-only: recovery-labelled field, no TOTP label/numeric hint.
+Settings::update( array( 'two_factor_enabled' => false, 'passkeys_enabled' => true ) );
+$html = $render( 'render_login_field' );
+check( 'passkey-only: recovery field shown', false !== strpos( $html, 'Recovery code' ) && false !== strpos( $html, 'name="abss_2fa_code"' ) );
+check( 'passkey-only: no two-factor label or numeric hint', false === strpos( $html, 'Two-factor code' ) && false === strpos( $html, 'inputmode="numeric"' ) );
+$html = $render( 'render_woocommerce_login_field' );
+check( 'passkey-only: Woo recovery field shown', false !== strpos( $html, 'Recovery code' ) && false === strpos( $html, 'Two-factor code' ) );
+// Passkey-only acceptance: recovery code works, leftover
+// authenticator code does not.
+$now += 30;
+check( 'passkey-only: TOTP code rejected', ! $tf->verify_code( 61, TwoFactor::totp( $secret61, $now ) ) );
+check( 'passkey-only: recovery code accepted', $tf->verify_code( 61, $codes61[0] ) );
+check( 'passkey-only: recovery code single use', ! $tf->verify_code( 61, $codes61[0] ) );
+// Neither on: no field at all.
+Settings::update( array( 'two_factor_enabled' => false, 'passkeys_enabled' => false ) );
+check( 'neither on: no login field', '' === trim( $render( 'render_login_field' ) ) );
+check( 'neither on: no Woo login field', '' === trim( $render( 'render_woocommerce_login_field' ) ) );
+Settings::update( array( 'two_factor_enabled' => true, 'passkeys_enabled' => false ) );
+
 echo $failures ? "\n{$failures} failure(s)\n" : "\nAll two-factor tests passed.\n";
 exit( $failures ? 1 : 0 );

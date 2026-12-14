@@ -199,26 +199,43 @@ if ( ! defined( 'DAY_IN_SECONDS' ) ) {
 }
 
 class WP_Error {
-	private $code;
-	private $message;
+	private $errors = array();
 	private $data;
 	public function __construct( $code = '', $message = '', $data = '' ) {
-		$this->code    = $code;
-		$this->message = $message;
-		$this->data    = $data;
+		$this->data = $data;
+		if ( '' !== $code ) {
+			$this->errors[ $code ][] = $message;
+		}
 	}
 	public function get_error_data() {
 		return $this->data;
 	}
 	public function add( $code, $message ) {
-		$this->code    = $code;
-		$this->message = $message;
+		$this->errors[ $code ][] = $message;
 	}
 	public function get_error_code() {
-		return $this->code;
+		$codes = $this->get_error_codes();
+		return $codes ? $codes[0] : '';
 	}
-	public function get_error_message() {
-		return $this->message;
+	public function get_error_codes() {
+		return array_keys( $this->errors );
+	}
+	public function get_error_message( $code = '' ) {
+		$messages = $this->get_error_messages( $code );
+		return $messages ? $messages[0] : '';
+	}
+	public function get_error_messages( $code = '' ) {
+		if ( '' !== $code ) {
+			return $this->errors[ $code ] ?? array();
+		}
+		$all = array();
+		foreach ( $this->errors as $messages ) {
+			$all = array_merge( $all, $messages );
+		}
+		return $all;
+	}
+	public function has_errors() {
+		return array() !== $this->errors;
 	}
 }
 

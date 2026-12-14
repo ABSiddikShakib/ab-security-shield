@@ -77,6 +77,27 @@
 		});
 	}
 
+	/*
+	 * Whether the form carries a CAPTCHA the user (or its
+	 * script) still has to satisfy: our built-in question, a
+	 * visible Turnstile/hCaptcha/reCAPTCHA v2 widget (or the
+	 * response field those widgets inject), or the hidden
+	 * reCAPTCHA v3 token field. v3 has no visible widget and
+	 * its token is fetched asynchronously and expires after
+	 * two minutes, so auto-submitting could send an empty or
+	 * stale token; never auto-submit past any of these.
+	 */
+	function captchaPresent(form) {
+		return !!form.querySelector(
+			'input[name="abss_captcha_answer"], ' +
+			'.cf-turnstile, .h-captcha, .g-recaptcha, ' +
+			'[name="cf-turnstile-response"], ' +
+			'[name="h-captcha-response"], ' +
+			'[name="g-recaptcha-response"], ' +
+			'[name="abss_recaptcha_token"]'
+		);
+	}
+
 	/* ---------------- Login assertion ---------------- */
 
 	function initLoginButton(button) {
@@ -147,13 +168,25 @@
 					button.disabled = false;
 
 					// Submit straight away when the password is
-					// already filled and no CAPTCHA answer is
-					// being asked for; otherwise let the user
-					// finish the form.
+					// already filled and no CAPTCHA (built-in
+					// or external provider) is on the form;
+					// otherwise let the user finish the form
+					// and submit manually, so a Turnstile /
+					// hCaptcha / reCAPTCHA challenge is never
+					// skipped or sent half-completed.
+					// requestSubmit() (where available) fires
+					// submit listeners and validation that a
+					// bare form.submit() would bypass.
 					var passwordField = form.querySelector('input[name="pwd"], input[name="password"]');
-					var captchaField = form.querySelector('input[name="abss_captcha_answer"]');
-					if (passwordField && passwordField.value && !captchaField) {
-						form.submit();
+					if (captchaPresent(form)) {
+						setStatus(strings.completeCaptcha ||
+							'Passkey verified. Complete the CAPTCHA, then sign in.');
+					} else if (passwordField && passwordField.value) {
+						if (form.requestSubmit) {
+							form.requestSubmit();
+						} else {
+							form.submit();
+						}
 					} else if (passwordField) {
 						passwordField.focus();
 					}

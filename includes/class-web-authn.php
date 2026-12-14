@@ -1999,14 +1999,15 @@ class WebAuthn {
 				'assertNonce'   => wp_create_nonce( 'abss_passkey_assert' ),
 				'registerNonce' => wp_create_nonce( 'abss_passkey_register' ),
 				'strings'       => array(
-					'unsupported'   => __( 'This browser does not support passkeys. Enter a two-factor code instead.', 'ab-security-shield' ),
-					'usernameFirst' => __( 'Enter your username first, then use your passkey.', 'ab-security-shield' ),
-					'waiting'       => __( 'Waiting for your passkey…', 'ab-security-shield' ),
-					'verified'      => __( 'Passkey verified. Enter your password and sign in.', 'ab-security-shield' ),
-					'failed'        => __( 'Passkey verification failed. Please try again, or enter a two-factor code.', 'ab-security-shield' ),
-					'passwordFirst' => __( 'Enter your current password to add a passkey.', 'ab-security-shield' ),
-					'added'         => __( 'Passkey added.', 'ab-security-shield' ),
-					'recoveryIntro' => __( 'Save these recovery codes now. Each works once, they will not be shown again, and they are your way back in if you lose your passkey.', 'ab-security-shield' ),
+					'unsupported'     => __( 'This browser does not support passkeys. Enter a two-factor code instead.', 'ab-security-shield' ),
+					'usernameFirst'   => __( 'Enter your username first, then use your passkey.', 'ab-security-shield' ),
+					'waiting'         => __( 'Waiting for your passkey…', 'ab-security-shield' ),
+					'verified'        => __( 'Passkey verified. Enter your password and sign in.', 'ab-security-shield' ),
+					'completeCaptcha' => __( 'Passkey verified. Complete the CAPTCHA, then sign in.', 'ab-security-shield' ),
+					'failed'          => __( 'Passkey verification failed. Please try again, or enter a two-factor code.', 'ab-security-shield' ),
+					'passwordFirst'   => __( 'Enter your current password to add a passkey.', 'ab-security-shield' ),
+					'added'           => __( 'Passkey added.', 'ab-security-shield' ),
+					'recoveryIntro'   => __( 'Save these recovery codes now. Each works once, they will not be shown again, and they are your way back in if you lose your passkey.', 'ab-security-shield' ),
 				),
 			)
 		);

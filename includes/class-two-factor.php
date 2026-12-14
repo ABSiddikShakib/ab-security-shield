@@ -282,12 +282,15 @@ class TwoFactor {
 			}
 		}
 
-		return new WP_Error(
-			'abss_two_factor_failed',
-			$this->passkeys_enabled()
-				? __( '<strong>Error:</strong> Enter the two-factor code from your authenticator app or a recovery code, or use your passkey.', 'ab-security-shield' )
-				: __( '<strong>Error:</strong> Enter the two-factor code from your authenticator app, or a recovery code.', 'ab-security-shield' )
-		);
+		if ( $this->is_enabled() && $this->passkeys_enabled() ) {
+			$message = __( '<strong>Error:</strong> Enter the two-factor code from your authenticator app or a recovery code, or use your passkey.', 'ab-security-shield' );
+		} elseif ( $this->passkeys_enabled() ) {
+			$message = __( '<strong>Error:</strong> Use your passkey, or enter a recovery code.', 'ab-security-shield' );
+		} else {
+			$message = __( '<strong>Error:</strong> Enter the two-factor code from your authenticator app, or a recovery code.', 'ab-security-shield' );
+		}
+
+		return new WP_Error( 'abss_two_factor_failed', $message );
 	}
 
 	/**
@@ -305,19 +308,51 @@ class TwoFactor {
 	}
 
 	/**
-	 * Code field on the login form. Shown to everyone when the
-	 * feature is on, so it never reveals who is enrolled.
+	 * Label + input hints for the login code field, or null
+	 * when no factor is on. With TOTP on it is the usual
+	 * two-factor field. In passkey-only mode authenticator
+	 * codes are not accepted (see verify_code()), so the
+	 * field is labelled for what it actually is there: the
+	 * recovery-code fallback for a lost passkey, without
+	 * the numeric keyboard hint recovery codes do not fit.
+	 *
+	 * @return array{label:string,autocomplete:string,inputmode:string}|null
+	 */
+	private function login_code_field() {
+		if ( $this->is_enabled() ) {
+			return array(
+				'label'        => __( 'Two-factor code (if enabled for your account)', 'ab-security-shield' ),
+				'autocomplete' => 'one-time-code',
+				'inputmode'    => 'numeric',
+			);
+		}
+
+		if ( $this->passkeys_enabled() ) {
+			return array(
+				'label'        => __( 'Recovery code (only if you cannot use your passkey)', 'ab-security-shield' ),
+				'autocomplete' => 'off',
+				'inputmode'    => 'text',
+			);
+		}
+
+		return null;
+	}
+
+	/**
+	 * Code field on the login form. Shown to everyone when a
+	 * factor is on, so it never reveals who is enrolled.
 	 *
 	 * @return void
 	 */
 	public function render_login_field() {
-		if ( ! $this->any_factor_enabled() ) {
+		$field = $this->login_code_field();
+		if ( null === $field ) {
 			return;
 		}
 		?>
 		<p>
-			<label for="abss_2fa_code"><?php echo esc_html__( 'Two-factor code (if enabled for your account)', 'ab-security-shield' ); ?></label>
-			<input type="text" name="abss_2fa_code" id="abss_2fa_code" class="input" autocomplete="one-time-code" inputmode="numeric" />
+			<label for="abss_2fa_code"><?php echo esc_html( $field['label'] ); ?></label>
+			<input type="text" name="abss_2fa_code" id="abss_2fa_code" class="input" autocomplete="<?php echo esc_attr( $field['autocomplete'] ); ?>" inputmode="<?php echo esc_attr( $field['inputmode'] ); ?>" />
 		</p>
 		<?php
 	}
@@ -330,13 +365,14 @@ class TwoFactor {
 	 * @return void
 	 */
 	public function render_woocommerce_login_field() {
-		if ( ! $this->any_factor_enabled() ) {
+		$field = $this->login_code_field();
+		if ( null === $field ) {
 			return;
 		}
 		?>
 		<p class="form-row form-row-wide">
-			<label for="abss_2fa_code"><?php echo esc_html__( 'Two-factor code (if enabled for your account)', 'ab-security-shield' ); ?></label>
-			<input type="text" name="abss_2fa_code" id="abss_2fa_code" class="input-text" autocomplete="one-time-code" inputmode="numeric" />
+			<label for="abss_2fa_code"><?php echo esc_html( $field['label'] ); ?></label>
+			<input type="text" name="abss_2fa_code" id="abss_2fa_code" class="input-text" autocomplete="<?php echo esc_attr( $field['autocomplete'] ); ?>" inputmode="<?php echo esc_attr( $field['inputmode'] ); ?>" />
 		</p>
 		<?php
 	}
@@ -590,17 +626,25 @@ class TwoFactor {
 	}
 
 	/**
-	 * Verify a submitted code: TOTP first, then recovery codes.
+	 * Verify a submitted code: TOTP first (when TOTP is on), then recovery codes (always, as the passkey fallback).
 	 *
 	 * @param int    $user_id User ID.
 	 * @param string $code    Submitted code.
 	 * @return bool
 	 */
 	public function verify_code( $user_id, $code ) {
-		$secret = $this->decrypt( (string) $this->meta_first( $user_id, self::META_SECRET ) );
+		// Authenticator codes count only while TOTP is
+		// switched on site-wide: in passkey-only mode a
+		// leftover TOTP secret must not remain a working
+		// factor the admin believes is disabled. Recovery
+		// codes stay valid in every mode -- they are the
+		// fallback when a passkey is lost.
+		if ( $this->is_enabled() ) {
+			$secret = $this->decrypt( (string) $this->meta_first( $user_id, self::META_SECRET ) );
 
-		if ( '' !== $secret && $this->verify_totp( $secret, $code, $user_id ) ) {
-			return true;
+			if ( '' !== $secret && $this->verify_totp( $secret, $code, $user_id ) ) {
+				return true;
+			}
 		}
 
 		return $this->verify_recovery_code( $user_id, $code );

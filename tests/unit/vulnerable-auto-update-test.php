@@ -477,10 +477,13 @@ foreach ( array( 'file.php', 'misc.php', 'plugin.php' ) as $fx_file ) {
 	file_put_contents( $fx_admin . '/' . $fx_file, "<?php\n" );
 }
 file_put_contents( $fx_admin . '/class-wp-upgrader.php', "<?php\nclass WP_Upgrader {}\n" );
-file_put_contents( $fx_admin . '/class-automatic-upgrader-skin.php', "<?php\nclass Automatic_Upgrader_Skin {}\n" );
+file_put_contents(
+	$fx_admin . '/class-automatic-upgrader-skin.php',
+	"<?php\nclass Automatic_Upgrader_Skin {\n\tpublic function __construct( \$args = array() ) {}\n\tpublic function error( \$errors ) {}\n\tpublic function feedback( \$feedback, ...\$args ) {}\n}\n"
+);
 file_put_contents(
 	$fx_admin . '/class-plugin-upgrader.php',
-	"<?php\nclass Plugin_Upgrader {\n\tpublic function __construct( \$skin = null ) {}\n\tpublic function upgrade( \$basename ) {\n\t\t\$GLOBALS['abss_test_plugins'][ \$basename ]['__active'] = false;\n\t\t\$GLOBALS['abss_test_network_plugins'] = array_values( array_diff( \$GLOBALS['abss_test_network_plugins'], array( \$basename ) ) );\n\t\t\$GLOBALS['abss_test_plugins'][ \$basename ]['Version'] = '5.9.8';\n\t\treturn true;\n\t}\n}\n"
+	"<?php\nclass Plugin_Upgrader {\n\tprivate \$skin;\n\tpublic function __construct( \$skin = null ) { \$this->skin = \$skin; }\n\tpublic function upgrade( \$basename ) {\n\t\tif ( ! empty( \$GLOBALS['abss_test_upgrader_skin_error'] ) ) { \$this->skin->error( new WP_Error( \$GLOBALS['abss_test_upgrader_skin_error'], 'stub failure' ) ); return false; }\n\t\tif ( ! empty( \$GLOBALS['abss_test_upgrader_feedback_error'] ) ) { \$this->skin->feedback( new WP_Error( \$GLOBALS['abss_test_upgrader_feedback_error'], 'stub failure' ) ); return false; }\n\t\tif ( ! empty( \$GLOBALS['abss_test_upgrader_return_error'] ) ) { return new WP_Error( \$GLOBALS['abss_test_upgrader_return_error'], 'stub failure' ); }\n\t\tif ( ! empty( \$GLOBALS['abss_test_upgrader_plain_false'] ) ) { return false; }\n\t\t\$GLOBALS['abss_test_plugins'][ \$basename ]['__active'] = false;\n\t\t\$GLOBALS['abss_test_network_plugins'] = array_values( array_diff( \$GLOBALS['abss_test_network_plugins'], array( \$basename ) ) );\n\t\t\$GLOBALS['abss_test_plugins'][ \$basename ]['Version'] = '5.9.8';\n\t\treturn true;\n\t}\n}\n"
 );
 $fx_candidate = array(
 	'type' => 'plugin', 'basename' => 'contact-form-7/wp-contact-form-7.php',
@@ -510,6 +513,62 @@ foreach ( array( 'file.php', 'misc.php', 'plugin.php', 'class-wp-upgrader.php', 
 	unlink( $fx_admin . '/' . $fx_file );
 }
 
+
+
+// --- 2.3.6 regression: specific upgrader error codes ------------------
+// upgrade() returning false with the real WP_Error passed
+// through the skin must surface that code, not the generic
+// upgrader_failed. Core's Automatic_Upgrader_Skin has no
+// get_errors(); AutoUpdateSkin captures codes in error()/
+// feedback(). Fixture stubs mirror that core surface.
+$fx_admin = ABSPATH . 'wp-admin/includes';
+if ( ! is_dir( $fx_admin ) ) {
+	mkdir( $fx_admin, 0777, true );
+}
+foreach ( array( 'file.php', 'misc.php', 'plugin.php', 'theme.php' ) as $fx_file ) {
+	file_put_contents( $fx_admin . '/' . $fx_file, "<?php\n" );
+}
+file_put_contents( $fx_admin . '/class-wp-upgrader.php', "<?php\nclass WP_Upgrader {}\n" );
+file_put_contents(
+	$fx_admin . '/class-automatic-upgrader-skin.php',
+	"<?php\nclass Automatic_Upgrader_Skin {\n\tpublic function __construct( \$args = array() ) {}\n\tpublic function error( \$errors ) {}\n\tpublic function feedback( \$feedback, ...\$args ) {}\n}\n"
+);
+$fx_upgrader_stub = static function ( $class ) {
+	return "<?php\nclass {$class} {\n\tprivate \$skin;\n\tpublic function __construct( \$skin = null ) { \$this->skin = \$skin; }\n\tpublic function upgrade( \$basename ) {\n\t\tif ( ! empty( \$GLOBALS['abss_test_upgrader_skin_error'] ) ) {\n\t\t\t\$this->skin->error( new WP_Error( \$GLOBALS['abss_test_upgrader_skin_error'], 'stub failure' ) );\n\t\t\treturn false;\n\t\t}\n\t\tif ( ! empty( \$GLOBALS['abss_test_upgrader_feedback_error'] ) ) {\n\t\t\t\$this->skin->feedback( new WP_Error( \$GLOBALS['abss_test_upgrader_feedback_error'], 'stub failure' ) );\n\t\t\treturn false;\n\t\t}\n\t\tif ( ! empty( \$GLOBALS['abss_test_upgrader_return_error'] ) ) {\n\t\t\treturn new WP_Error( \$GLOBALS['abss_test_upgrader_return_error'], 'stub failure' );\n\t\t}\n\t\treturn false;\n\t}\n}\n";
+};
+file_put_contents( $fx_admin . '/class-plugin-upgrader.php', $fx_upgrader_stub( 'Plugin_Upgrader' ) );
+file_put_contents( $fx_admin . '/class-theme-upgrader.php', $fx_upgrader_stub( 'Theme_Upgrader' ) );
+$fx_theme_candidate = array(
+	'type' => 'theme', 'basename' => 'twentytwentyfive',
+	'active' => false, 'installed_version' => '1.0', 'new_version' => '1.1',
+);
+// Plugin: false + skin error -> specific code.
+$GLOBALS['abss_test_upgrader_skin_error'] = 'download_failed';
+$outcome = $fx_do_upgrade->invoke( $fx_bare, $fx_candidate );
+check( 'plugin false+skin error surfaces code', false === $outcome['ok'] && 'download_failed' === $outcome['error'] );
+// Theme: false + skin error -> specific code.
+$GLOBALS['abss_test_upgrader_skin_error'] = 'copy_failed';
+$outcome = $fx_do_upgrade->invoke( $fx_bare, $fx_theme_candidate );
+check( 'theme false+skin error surfaces code', false === $outcome['ok'] && 'copy_failed' === $outcome['error'] );
+$GLOBALS['abss_test_upgrader_skin_error'] = '';
+// Feedback-path WP_Error is captured too.
+$GLOBALS['abss_test_upgrader_feedback_error'] = 'incompatible_archive';
+$outcome = $fx_do_upgrade->invoke( $fx_bare, $fx_candidate );
+check( 'feedback error surfaces code', 'incompatible_archive' === $outcome['error'] );
+$GLOBALS['abss_test_upgrader_feedback_error'] = '';
+// WP_Error return value keeps its code.
+$GLOBALS['abss_test_upgrader_return_error'] = 'fs_unavailable';
+$outcome = $fx_do_upgrade->invoke( $fx_bare, $fx_candidate );
+check( 'WP_Error outcome keeps code', 'fs_unavailable' === $outcome['error'] );
+$GLOBALS['abss_test_upgrader_return_error'] = '';
+// Plain false, nothing recorded: generic code remains.
+$GLOBALS['abss_test_upgrader_plain_false'] = true;
+$outcome = $fx_do_upgrade->invoke( $fx_bare, $fx_candidate );
+check( 'plain false stays generic', 'upgrader_failed' === $outcome['error'] );
+$GLOBALS['abss_test_upgrader_plain_false'] = false;
+foreach ( array( 'file.php', 'misc.php', 'plugin.php', 'theme.php', 'class-wp-upgrader.php', 'class-automatic-upgrader-skin.php', 'class-plugin-upgrader.php', 'class-theme-upgrader.php' ) as $fx_file ) {
+	unlink( $fx_admin . '/' . $fx_file );
+}
 
 echo $failures ? "\n{$failures} failure(s)\n" : "\nAll vulnerable auto-update tests passed.\n";
 exit( $failures ? 1 : 0 );
