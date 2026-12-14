@@ -302,6 +302,29 @@ class Settings {
 			'threat_report_enabled'               => false,
 			'threat_report_url'                   => '',
 			'threat_report_secret'                => '',
+
+			// Central management (2.3.2). Standalone is the
+			// historical behaviour and the default: no agent
+			// endpoints answer and no hub cron runs. 'agent'
+			// exposes HMAC-signed status/settings/scan
+			// endpoints to ONE paired hub; 'hub' keeps a
+			// registry of paired client sites and can read
+			// their status, push export-safe settings and
+			// trigger scans. These keys are never exported,
+			// imported or pushed (see SettingsTransfer::
+			// NON_TRANSFERABLE_KEYS) so a hub can never change
+			// a client site's role or weaken its SSRF policy.
+			'central_role'                        => 'standalone',
+			// Hub only: allow pairing/refreshing sites on
+			// private/loopback addresses over plain HTTP
+			// (local staging). Off by default: remote sites
+			// must be public HTTPS, which is also the SSRF
+			// boundary for hub outbound requests.
+			'central_allow_private_sites'         => false,
+			// Hub only: email the alerts recipient when a
+			// site turns critical/offline or reports new
+			// critical findings (transition-only, deduped).
+			'central_alerts_enabled'              => true,
 		);
 	}
 
@@ -378,6 +401,7 @@ class Settings {
 			'xmlrpc_mode'                  => array( 'default', 'disable_pingback', 'disable_all' ),
 			'malware_scan_schedule'        => array( 'off', 'daily', 'weekly' ),
 			'file_integrity_schedule'      => array( 'twicedaily', 'daily', 'weekly' ),
+			'central_role'                 => array( 'standalone', 'agent', 'hub' ),
 			'bot_mode'                     => array( 'monitor', 'block' ),
 			'bot_captcha_provider'         => array( 'builtin', 'turnstile', 'hcaptcha', 'recaptcha_v2', 'recaptcha_v3' ),
 		);
@@ -531,6 +555,8 @@ class Settings {
 			'bot_protect_comments',
 			'bot_protect_checkout',
 			'bot_protect_woo_account',
+			'central_allow_private_sites',
+			'central_alerts_enabled',
 		);
 
 		foreach ( $booleans as $key ) {

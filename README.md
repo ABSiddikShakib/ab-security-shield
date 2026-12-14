@@ -2,7 +2,7 @@
 
 Lightweight WordPress security plugin for small business and WooCommerce sites, by [AB Siddik Shakib](https://absiddikshakib.com/).
 
-> **Status: 2.3.1.** Tested on a local WordPress 7.2 install (including WooCommerce 11.3.2 and Elementor 4.4.3) and with the official Plugin Check tool. As with any security plugin, test on staging first and keep a current backup.
+> **Status: 2.3.2.** Tested on a local WordPress 7.2 install (including WooCommerce 11.3.2 and Elementor 4.4.3) and with the official Plugin Check tool. As with any security plugin, test on staging first and keep a current backup.
 
 ## Features
 
@@ -21,6 +21,7 @@ Lightweight WordPress security plugin for small business and WooCommerce sites, 
 - **Two-factor authentication** — TOTP authenticator codes with a locally generated QR code (secret never leaves the site), encrypted secrets, atomic replay-table protection and hashed single-use recovery codes; plus optional passkeys (WebAuthn, off by default, HTTPS/localhost) as a second factor AFTER the password - no passwordless login, ES256/RS256, none + packed self-attestation only (packed x5c/TPM rejected), single-use challenges, sign-count clone detection. Administrator 2FA enforcement covers admin screens, REST and AJAX. Login CAPTCHA challenges are database-backed (distributed).
 - **Database check & cleanup** — read-only health checks (prefix, autoloaded options, expired transients incl. site transients, revisions, spam, orphaned meta, duplicate user emails count-only, administrators, serialized-object options named without values, unknown cron hooks, tables without a primary key where schema is available, size) and conservative manual cleanup, batched with hard limits and backup warnings. Never automatic; never changes the prefix, deletes users/options or truncates tables. Settings export/import (recovery) on the same screen: HMAC-signed JSON export (same-site only; tampered/unsigned rejected) with scan-state summary and no secrets; strict-validated, preview/confirm, settings-only import that keeps the saved API key and ignores scan state.
 - **Signed threat-intel feeds + watchdog** — optional signed signature / known-bad-hash / malicious-IP (login-only) feeds and anonymised aggregate threat reporting, all off by default with no built-in endpoint (owner-supplied HTTPS URL + HMAC secret, whole-feed validation, rollback, secrets never exported); bounded malware scan history with new/resolved comparison; suspicious WP-Cron reporting (report-only); optional 5-minute integrity watchdog (off by default, WP-Cron dependent, alert-only).
+- **Central management** — hub/agent roles (standalone by default): pair client sites with a one-time code, see health/version/counts for every site on one dashboard, hourly refresh, push settings profiles (secrets/central keys never pushed), trigger scans in bulk, transition email alerts. HMAC-signed requests, replay-protected, SSRF-guarded hub requests (public HTTPS; staging toggle for local sites), counts only leave client sites. A paired hub is highly privileged — protect it and revoke on agents when retired. `ABSS_DISABLE_CENTRAL` bypass.
 - **Honest dashboard** — real configured state per module, no invented security score.
 
 ## Requirements
@@ -29,9 +30,9 @@ Lightweight WordPress security plugin for small business and WooCommerce sites, 
 - PHP 8.1+
 - Multisite: per-site settings/state, no network-admin UI; configure each site separately
 
-## Upgrade / rollback (2.3.1)
+## Upgrade / rollback (2.3.2)
 
-Back up files and database first. Updating preserves settings and fills bot-protection defaults (built-in CAPTCHA, no external request until an external provider is selected and configured); no table changes in 2.3.1. Rollback: restore the 2.3.0 plugin files - new settings/counters are ignored and the previous login-only arithmetic CAPTCHA returns. (2.3.0 itself added four per-site tables via dbDelta; see its changelog.)
+Back up files and database first. Updating preserves settings; central management defaults to standalone (no behaviour change, no network requests) and its two tables are created only when an agent/hub role is chosen. Rollback: restore the 2.3.1 plugin files - central settings/tables are ignored (revoke pairing on agent sites first if you paired any).
 
 ## Installation
 

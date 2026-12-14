@@ -571,3 +571,19 @@ function has_action( $hook ) {
 function wp_json_encode( $data, $options = 0 ) {
 	return json_encode( $data, $options );
 }
+
+$GLOBALS['abss_test_rest_routes'] = array();
+
+function register_rest_route( $namespace, $route, $args = array() ) {
+	$GLOBALS['abss_test_rest_routes'][ $namespace . $route ] = $args;
+	return true;
+}
+
+class WP_REST_Response {
+	public $data;
+	public $status;
+	public function __construct( $data = null, $status = 200 ) {
+		$this->data   = $data;
+		$this->status = $status;
+	}
+}

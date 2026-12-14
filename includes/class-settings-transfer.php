@@ -65,6 +65,17 @@ class SettingsTransfer {
 	const SECRET_KEYS = array( 'vulnerability_api_key', 'waf_rule_feed_secret', 'threat_signature_feed_secret', 'threat_hash_feed_secret', 'threat_ip_feed_secret', 'threat_report_secret', 'bot_captcha_secret_key' );
 
 	/**
+	 * Settings keys that must never be exported, imported
+	 * or pushed by a central-management hub. Not secrets,
+	 * but site-local trust decisions: a hub must never be
+	 * able to change a client site's central role, allow
+	 * private-site pairing on it, or silence its alerts.
+	 *
+	 * @var string[]
+	 */
+	const NON_TRANSFERABLE_KEYS = array( 'central_role', 'central_allow_private_sites', 'central_alerts_enabled' );
+
+	/**
 	 * Signature algorithm identifier stored in exports.
 	 */
 	const SIGNATURE_ALGORITHM = 'HMAC-SHA256';
@@ -90,17 +101,42 @@ class SettingsTransfer {
 	 *
 	 * @return array<string,mixed>
 	 */
-	public function build_export() {
-		$settings = Settings::all();
+	/**
+	 * The export-safe subset of a settings array: every
+	 * known setting except secrets, secret-looking keys
+	 * and non-transferable central-management keys. This
+	 * is the only settings shape that may leave the site
+	 * (export file, hub settings pull, hub profile).
+	 *
+	 * @param array<string,mixed>|null $settings Settings to filter; current settings when null.
+	 * @return array<string,mixed>
+	 */
+	public static function exportable_settings( $settings = null ) {
+		$settings = is_array( $settings ) ? $settings : Settings::all();
+		$defaults = Settings::defaults();
 		foreach ( array_keys( $settings ) as $key ) {
 			// Belt and braces: named secret keys plus any
 			// key that merely looks secret-bearing never
 			// leave the site, even if a future setting is
-			// added before this list is updated.
-			if ( in_array( $key, self::SECRET_KEYS, true ) || self::looks_secret_key( $key ) ) {
+			// added before this list is updated. Unknown
+			// keys are dropped too.
+			if ( ! array_key_exists( $key, $defaults )
+				|| in_array( $key, self::SECRET_KEYS, true )
+				|| in_array( $key, self::NON_TRANSFERABLE_KEYS, true )
+				|| self::looks_secret_key( $key ) ) {
 				unset( $settings[ $key ] );
 			}
 		}
+		return $settings;
+	}
+
+	/**
+	 * Build the export payload (no secrets).
+	 *
+	 * @return array<string,mixed>
+	 */
+	public function build_export() {
+		$settings = self::exportable_settings();
 
 		$payload = array(
 			'format'              => self::FORMAT,
@@ -289,12 +325,42 @@ class SettingsTransfer {
 			return $result;
 		}
 
-		$incoming = $decoded['settings'];
+		return $this->validate_settings_map( $decoded['settings'] );
+	}
+
+	/**
+	 * Strictly validate an incoming settings map (import
+	 * file contents or a central-management hub push).
+	 * Unknown keys, secret keys, non-transferable keys,
+	 * wrong types and invalid enum values reject the
+	 * whole map; nothing is applied partially. On success
+	 * the returned settings are the full sanitised array
+	 * that would be stored, with this site's secrets and
+	 * central-management keys preserved.
+	 *
+	 * @param array<string,mixed> $incoming Incoming settings.
+	 * @return array{ok:bool,errors:string[],settings:array<string,mixed>,changes:array<string,array{from:mixed,to:mixed}>}
+	 */
+	public function validate_settings_map( array $incoming ) {
+		$result = array(
+			'ok'       => false,
+			'errors'   => array(),
+			'settings' => array(),
+			'changes'  => array(),
+		);
+
+		if ( empty( $incoming ) ) {
+			$result['errors'][] = __( 'No settings were provided.', 'ab-security-shield' );
+			return $result;
+		}
+
 		$defaults = Settings::defaults();
 		$enums    = Settings::enum_options();
 
 		foreach ( $incoming as $key => $value ) {
-			if ( in_array( $key, self::SECRET_KEYS, true ) || self::looks_secret_key( $key ) ) {
+			if ( in_array( $key, self::SECRET_KEYS, true )
+				|| in_array( $key, self::NON_TRANSFERABLE_KEYS, true )
+				|| self::looks_secret_key( $key ) ) {
 				$result['errors'][] = sprintf(
 					/* translators: %s: setting key name. */
 					__( 'Setting %s can never be imported (secrets stay on the site they belong to). Remove it and try again.', 'ab-security-shield' ),
@@ -333,11 +399,12 @@ class SettingsTransfer {
 		}
 
 		// Merge over current settings (so a partial export
-		// cannot reset unrelated choices), keep the current
-		// API key, then run the one true sanitiser.
+		// cannot reset unrelated choices), keep this site's
+		// secrets and central-management keys, then run the
+		// one true sanitiser.
 		$current = Settings::all();
 		$merged  = array_merge( $current, $incoming );
-		foreach ( self::SECRET_KEYS as $key ) {
+		foreach ( array_merge( self::SECRET_KEYS, self::NON_TRANSFERABLE_KEYS ) as $key ) {
 			$merged[ $key ] = $current[ $key ];
 		}
 		$sanitised = Settings::sanitize( $merged );

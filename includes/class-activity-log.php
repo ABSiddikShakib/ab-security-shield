@@ -185,6 +185,15 @@ class ActivityLog {
 			'bot_blocked'                   => __( 'Bot protection blocked a submission', 'ab-security-shield' ),
 			'bot_monitored'                 => __( 'Bot protection match monitored (allowed)', 'ab-security-shield' ),
 			'bot_captcha_error'             => __( 'Bot protection CAPTCHA provider error', 'ab-security-shield' ),
+			'central_paired'                => __( 'Central management hub paired', 'ab-security-shield' ),
+			'central_revoked'               => __( 'Central management hub revoked', 'ab-security-shield' ),
+			'central_auth_failed'           => __( 'Central management authentication failed', 'ab-security-shield' ),
+			'central_settings_pushed'       => __( 'Settings pushed by central hub', 'ab-security-shield' ),
+			'central_scan_triggered'        => __( 'Scan triggered by central hub', 'ab-security-shield' ),
+			'central_site_added'            => __( 'Central hub site added', 'ab-security-shield' ),
+			'central_site_removed'          => __( 'Central hub site removed', 'ab-security-shield' ),
+			'central_site_alert'            => __( 'Central hub site alert', 'ab-security-shield' ),
+			'central_hub_action'            => __( 'Central hub action', 'ab-security-shield' ),
 		);
 	}
 
@@ -275,6 +284,18 @@ class ActivityLog {
 				'threat_report_failed',
 				'integrity_watchdog_change',
 				'suspicious_cron',
+				'bot_blocked',
+				'bot_monitored',
+				'bot_captcha_error',
+				'central_paired',
+				'central_revoked',
+				'central_auth_failed',
+				'central_settings_pushed',
+				'central_scan_triggered',
+				'central_site_added',
+				'central_site_removed',
+				'central_site_alert',
+				'central_hub_action',
 			);
 		}
 

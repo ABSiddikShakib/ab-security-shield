@@ -876,6 +876,20 @@ class Waf {
 			return null;
 		}
 
+		// Central-management agent endpoints are HMAC-signed
+		// (pairing code for /pair) and a settings push
+		// legitimately contains WAF rule patterns, so body
+		// inspection there would only break pairing/pushes.
+		// The signature check in CentralManagement is the
+		// protection; unsigned requests get a generic 403
+		// and the endpoints do not exist unless the role is
+		// agent. Anchored to the exact REST route.
+		$central_route = self::rest_route( $path, $request );
+		if ( null !== $central_route && 0 === strpos( $central_route, '/abss/v1/agent/' ) ) {
+			$this->coverage['kind'] = 'skipped';
+			return null;
+		}
+
 		// HTTP method validation: WordPress only ever needs
 		// the standard verbs. TRACE/CONNECT/WebDAV/invented
 		// methods are probing or smuggling attempts.

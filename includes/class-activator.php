@@ -30,6 +30,12 @@ class Activator {
 		WafRateLimit::ensure_table_if_needed();
 		TwoFactor::ensure_replay_table_if_needed();
 		WebAuthn::ensure_tables_if_needed();
+		// Central tables only when a non-standalone role was
+		// already chosen (reactivation); fresh installs stay
+		// standalone and grow no central tables.
+		if ( 'standalone' !== CentralManagement::role() ) {
+			CentralManagement::ensure_tables_if_needed();
+		}
 
 		update_option( Settings::VERSION_OPTION, ABSS_VERSION, false );
 	}

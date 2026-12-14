@@ -99,6 +99,13 @@ class AdminMenu {
 	private $sessions_page;
 
 	/**
+	 * Central management page object.
+	 *
+	 * @var CentralPage
+	 */
+	private $central_page;
+
+	/**
 	 * Page hooks returned by WordPress, used to load assets only
 	 * on this plugin's screens.
 	 *
@@ -119,6 +126,7 @@ class AdminMenu {
 		$this->vulnerability_page  = new VulnerabilityPage();
 		$this->database_page       = new DatabasePage();
 		$this->sessions_page       = new SessionsPage();
+		$this->central_page        = new CentralPage();
 	}
 
 	/**
@@ -143,6 +151,13 @@ class AdminMenu {
 		add_action( 'admin_post_abss_threat_feed_rollback', array( $this->settings_page, 'handle_threat_feed_rollback' ) );
 		add_action( 'admin_post_abss_threat_report_send', array( $this->settings_page, 'handle_threat_report_send' ) );
 		add_action( 'admin_post_abss_verify_log_chain', array( $this->activity_log_page, 'handle_verify_chain' ) );
+		add_action( 'admin_post_abss_central_role', array( $this->central_page, 'handle_role' ) );
+		add_action( 'admin_post_abss_central_pairing_code', array( $this->central_page, 'handle_pairing_code' ) );
+		add_action( 'admin_post_abss_central_revoke', array( $this->central_page, 'handle_revoke' ) );
+		add_action( 'admin_post_abss_central_add_site', array( $this->central_page, 'handle_add_site' ) );
+		add_action( 'admin_post_abss_central_bulk', array( $this->central_page, 'handle_bulk' ) );
+		add_action( 'admin_post_abss_central_profile_save', array( $this->central_page, 'handle_profile_save' ) );
+		add_action( 'admin_post_abss_central_profile_delete', array( $this->central_page, 'handle_profile_delete' ) );
 	}
 
 	/**
@@ -224,6 +239,15 @@ class AdminMenu {
 			array( $this->sessions_page, 'render' )
 		);
 
+		$central_hook = add_submenu_page(
+			self::DASHBOARD_SLUG,
+			__( 'Central Management', 'ab-security-shield' ),
+			__( 'Central', 'ab-security-shield' ),
+			self::CAPABILITY,
+			CentralPage::SLUG,
+			array( $this->central_page, 'render' )
+		);
+
 		$settings_hook = add_submenu_page(
 			self::DASHBOARD_SLUG,
 			__( 'Security Shield Settings', 'ab-security-shield' ),
@@ -244,7 +268,7 @@ class AdminMenu {
 			array( $this->dashboard_page, 'render' )
 		);
 
-		$this->page_hooks = array_filter( array( $dashboard_hook, $lockouts_hook, $activity_hook, $integrity_hook, $malware_hook, $vuln_hook, $database_hook, $sessions_hook, $settings_hook ) );
+		$this->page_hooks = array_filter( array( $dashboard_hook, $lockouts_hook, $activity_hook, $integrity_hook, $malware_hook, $vuln_hook, $database_hook, $sessions_hook, $central_hook, $settings_hook ) );
 	}
 
 	/**

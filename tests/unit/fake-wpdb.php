@@ -97,6 +97,7 @@ class ABSS_Fake_WPDB {
 			'abss_totp_replay'          => 'user_id',
 			'abss_webauthn_credentials' => 'credential_id_hash',
 			'abss_webauthn_challenges'  => 'token_hash',
+			'abss_central_nonces'      => 'nonce_hash',
 		);
 		foreach ( $unique_keys as $suffix => $key ) {
 			if ( false !== strpos( $table, $suffix ) && isset( $data[ $key ] ) ) {
@@ -165,6 +166,15 @@ class ABSS_Fake_WPDB {
 			foreach ( $this->rows( $table ) as $row ) {
 				if ( isset( $row->token_hash, $row->purpose )
 					&& $row->token_hash === $m[1] && $row->purpose === $m[2] ) {
+					return $row;
+				}
+			}
+			return null;
+		}
+		if ( false !== strpos( $query, 'abss_central_sites' )
+			&& preg_match( '/WHERE id = (\d+)/', $query, $m ) ) {
+			foreach ( $this->rows( $table ) as $row ) {
+				if ( isset( $row->id ) && (int) $row->id === (int) $m[1] ) {
 					return $row;
 				}
 			}
@@ -670,6 +680,35 @@ class ABSS_Fake_WPDB {
 			}
 			$this->tables[ $m[1] ] = $kept;
 			return $deleted;
+		}
+
+		// Central nonce expiry cleanup (no LIMIT: portable).
+		if ( preg_match( "/DELETE FROM `([a-z0-9_]+)` WHERE expires_at < (\d+)$/", $query, $m ) ) {
+			$before = count( $this->rows( $m[1] ) );
+			$this->tables[ $m[1] ] = array_values(
+				array_filter(
+					$this->rows( $m[1] ),
+					static function ( $row ) use ( $m ) {
+						return ! isset( $row->expires_at ) || (int) $row->expires_at >= (int) $m[2];
+					}
+				)
+			);
+			return $before - count( $this->tables[ $m[1] ] );
+		}
+
+		// Central site removal by id.
+		if ( false !== strpos( $query, 'abss_central_sites' )
+			&& preg_match( "/DELETE FROM `([a-z0-9_]+)` WHERE id = (\d+)$/", $query, $m ) ) {
+			$before = count( $this->rows( $m[1] ) );
+			$this->tables[ $m[1] ] = array_values(
+				array_filter(
+					$this->rows( $m[1] ),
+					static function ( $row ) use ( $m ) {
+						return ! isset( $row->id ) || (int) $row->id !== (int) $m[2];
+					}
+				)
+			);
+			return $before - count( $this->tables[ $m[1] ] );
 		}
 
 		// Options LIKE delete (uninstall transient cleanup).

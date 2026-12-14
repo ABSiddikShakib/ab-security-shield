@@ -62,7 +62,8 @@ check( 'malware scan submenu registered', 'ab-security-shield-malware-scan' === 
 check( 'vulnerabilities submenu registered', 'ab-security-shield-vulnerabilities' === $menus[5]['slug'] );
 check( 'database submenu registered', 'ab-security-shield-database' === $menus[6]['slug'] );
 check( 'sessions submenu registered', 'ab-security-shield-sessions' === $menus[7]['slug'] );
-check( 'settings submenu registered', 'ab-security-shield-settings' === $menus[8]['slug'] );
+check( 'central submenu registered', 'ab-security-shield-central' === $menus[8]['slug'] );
+check( 'settings submenu registered', 'ab-security-shield-settings' === $menus[9]['slug'] );
 check(
 	'all menus require manage_options',
 	array_reduce(

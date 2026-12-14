@@ -949,6 +949,7 @@ class DatabaseCheck {
 			WeeklyReport::CRON_HOOK,
 			MalwareScan::CRON_HOOK,
 			MalwareScan::CONTINUE_HOOK,
+			CentralManagement::CRON_HOOK,
 		);
 	}
 
@@ -1107,6 +1108,12 @@ class DatabaseCheck {
 			// This plugin.
 			'abss_login_attempts',
 			'abss_activity_log',
+			'abss_rate_limits',
+			'abss_totp_replay',
+			'abss_webauthn_credentials',
+			'abss_webauthn_challenges',
+			'abss_central_sites',
+			'abss_central_nonces',
 			// WooCommerce (incl. HPOS).
 			'woocommerce_order_items',
 			'woocommerce_order_itemmeta',

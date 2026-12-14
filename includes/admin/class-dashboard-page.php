@@ -24,6 +24,7 @@ use ABSecurityShield\Settings;
 use ABSecurityShield\DatabaseCheck;
 use ABSecurityShield\WeeklyReport;
 use ABSecurityShield\Waf;
+use ABSecurityShield\CentralManagement;
 
 defined( 'ABSPATH' ) || exit;
 
@@ -51,7 +52,7 @@ class DashboardPage {
 
 			<div class="notice notice-info">
 				<p>
-					<strong><?php echo esc_html__( 'All modules: web application firewall, login protection, IP/country blocking, hardening, activity log, file integrity, malware scan, vulnerability check, email alerts, weekly security report, two-factor authentication and database check/cleanup.', 'ab-security-shield' ); ?></strong>
+					<strong><?php echo esc_html__( 'All modules: web application firewall, login protection, IP/country blocking, hardening, activity log, file integrity, malware scan, vulnerability check, email alerts, weekly security report, two-factor authentication, bot protection/CAPTCHA, central management and database check/cleanup.', 'ab-security-shield' ); ?></strong>
 					<?php echo esc_html__( 'This dashboard shows how the plugin is configured, module by module. As with any security plugin, test changes on staging first and keep a current backup.', 'ab-security-shield' ); ?>
 				</p>
 			</div>
@@ -312,6 +313,16 @@ class DashboardPage {
 					: __( 'Switched off. Enable it in settings, then enrol from your profile.', 'ab-security-shield' ),
 			),
 			array(
+				'label'       => __( 'Central management', 'ab-security-shield' ),
+				'configured'  => 'standalone' !== $settings['central_role'] && ! CentralManagement::is_bypassed(),
+				'active'      => true,
+				'phase'       => 25,
+				'section'     => 'central',
+				'url'         => add_query_arg( array( 'page' => CentralPage::SLUG ), admin_url( 'admin.php' ) ),
+				'description' => __( 'Manage many client sites from one hub dashboard: health/counts, settings profiles, scan triggers and alerts. Standalone by default.', 'ab-security-shield' ),
+				'detail'      => $this->central_detail( $settings ),
+			),
+			array(
 				'label'       => __( 'Database check & cleanup', 'ab-security-shield' ),
 				'configured'  => true,
 				'active'      => true,
@@ -322,6 +333,32 @@ class DashboardPage {
 				'detail'      => $this->database_detail(),
 			),
 		);
+	}
+
+	/**
+	 * Central management card detail: role and pairing/site count.
+	 *
+	 * @param array<string,mixed> $settings Current settings.
+	 * @return string
+	 */
+	private function central_detail( array $settings ) {
+		if ( CentralManagement::is_bypassed() ) {
+			return __( 'Bypassed by the ABSS_DISABLE_CENTRAL constant in wp-config.php.', 'ab-security-shield' );
+		}
+		$central = new CentralManagement();
+		if ( 'agent' === $settings['central_role'] ) {
+			return $central->agent_is_paired()
+				? __( 'Agent role: paired with a hub. Manage or revoke under Security Shield > Central.', 'ab-security-shield' )
+				: __( 'Agent role: no hub paired yet. Generate a pairing code under Security Shield > Central.', 'ab-security-shield' );
+		}
+		if ( 'hub' === $settings['central_role'] ) {
+			return sprintf(
+				/* translators: %d: paired client site count. */
+				__( 'Hub role: %d client site(s) paired. Open Security Shield > Central for the dashboard.', 'ab-security-shield' ),
+				count( $central->list_sites() )
+			);
+		}
+		return __( 'Standalone. Choose hub or agent under Security Shield > Central to manage client sites centrally.', 'ab-security-shield' );
 	}
 
 	/**
