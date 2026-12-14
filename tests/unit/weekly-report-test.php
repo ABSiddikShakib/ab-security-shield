@@ -96,6 +96,42 @@ $GLOBALS['abss_test_mail'] = array();
 check( 'scheduled run silent when disabled', ! $report->run_scheduled_report() && 0 === count( $GLOBALS['abss_test_mail'] ) );
 Settings::update( array( 'weekly_report_enabled' => true ) );
 
+// 2.3.7 regression: a due/overdue matching event must be
+// kept for WP-Cron, not cleared and pushed a week out by
+// sync_schedule() running on an ordinary request.
+Settings::update( array( 'weekly_report_enabled' => true, 'weekly_report_day' => 'mon' ) );
+$due = strtotime( '2026-12-14 09:00:00 UTC' ); // Today 09:00, now is 12:00.
+$GLOBALS['abss_test_cron'][ WeeklyReport::CRON_HOOK ]      = $due;
+$GLOBALS['abss_test_schedules'][ WeeklyReport::CRON_HOOK ] = 'weekly';
+$report->sync_schedule();
+check( 'overdue matching weekly event kept', $due === $GLOBALS['abss_test_cron'][ WeeklyReport::CRON_HOOK ] );
+
+// The due event fires: mail sent, next run a week out.
+$GLOBALS['abss_test_mail'] = array();
+check( 'due weekly report sends', $report->run_scheduled_report() && 1 === count( $GLOBALS['abss_test_mail'] ) );
+check(
+	'next weekly run scheduled after send',
+	strtotime( '2026-12-21 09:00:00 UTC' ) === $GLOBALS['abss_test_cron'][ WeeklyReport::CRON_HOOK ]
+);
+
+// Not-due matching event untouched by sync.
+$report->sync_schedule();
+check(
+	'future matching weekly event untouched',
+	strtotime( '2026-12-21 09:00:00 UTC' ) === $GLOBALS['abss_test_cron'][ WeeklyReport::CRON_HOOK ]
+);
+
+// Settings change still reschedules (even from overdue).
+$GLOBALS['abss_test_cron'][ WeeklyReport::CRON_HOOK ] = $due;
+Settings::update( array( 'weekly_report_day' => 'wed' ) );
+$report->sync_schedule();
+check(
+	'day change from overdue reschedules to Wednesday',
+	strtotime( '2026-12-16 09:00:00 UTC' ) === $GLOBALS['abss_test_cron'][ WeeklyReport::CRON_HOOK ]
+);
+Settings::update( array( 'weekly_report_day' => 'mon' ) );
+$report->sync_schedule();
+
 // Seed activity: recent rows count, old rows do not.
 function seed_event( $type, $created_at ) {
 	$GLOBALS['wpdb']->insert(
@@ -259,7 +295,7 @@ list( $to, $subject ) = $GLOBALS['abss_test_mail'][0];
 check( 'recipient and subject', 'owner@example.com' === $to && false !== strpos( $subject, '[Test Site] Weekly security report' ) );
 check( 'last sent recorded', $now === $report->last_sent() );
 $rows = $GLOBALS['wpdb']->get_results( "SELECT * FROM `wp_abss_activity_log` WHERE event_type = 'weekly_report_sent'" );
-check( 'sent event logged', 1 === count( $rows ) );
+check( 'sent event logged', 2 === count( $rows ) ); // Due-event send above + this one.
 
 // Configured alerts recipient wins.
 Settings::update( array( 'alerts_email' => 'security@example.com' ) );

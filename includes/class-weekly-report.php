@@ -149,9 +149,13 @@ class WeeklyReport {
 	 *
 	 * Uses the core 'weekly' recurrence (WordPress 5.4+; this
 	 * plugin requires 6.5+), anchored to the next chosen day at
-	 * 09:00 site time. An existing event is kept only when it
-	 * already falls on the chosen day at 09:00 site time, so
-	 * changing the day reschedules and disabling clears it.
+	 * 09:00 site time. An existing event is kept when it falls
+	 * on the chosen day at 09:00 site time — including when it
+	 * is already due or overdue. Clearing a due event here
+	 * (sync runs on every request, before WP-Cron fires) would
+	 * push the report a week out forever and it would never
+	 * send; a due matching event must be left for WP-Cron.
+	 * Changing the day reschedules and disabling clears it.
 	 *
 	 * @return void
 	 */
@@ -165,7 +169,7 @@ class WeeklyReport {
 
 		$existing = $this->next_scheduled();
 
-		if ( $existing > $this->now() && $this->matches_schedule( $existing ) ) {
+		if ( $existing && $this->matches_schedule( $existing ) ) {
 			return;
 		}
 
@@ -206,7 +210,22 @@ class WeeklyReport {
 			return false;
 		}
 
-		return $this->send_report();
+		$sent = $this->send_report();
+
+		// WordPress normally moves the weekly recurrence a
+		// week out when the event fires. If the next event is
+		// still due (recurrence lost, or a one-off event),
+		// schedule the next chosen day explicitly so the
+		// report neither repeats on every request nor stops.
+		$next = $this->next_scheduled();
+		if ( ! $next || $next <= $this->now() ) {
+			if ( $next ) {
+				wp_clear_scheduled_hook( self::CRON_HOOK );
+			}
+			wp_schedule_event( $this->next_run_timestamp(), 'weekly', self::CRON_HOOK );
+		}
+
+		return $sent;
 	}
 
 	/**

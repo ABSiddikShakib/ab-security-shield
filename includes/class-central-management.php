@@ -1044,35 +1044,61 @@ class CentralManagement {
 	 * Queue a scan via cron (async; the scan itself keeps
 	 * its own locking/batching).
 	 *
+	 * Uses the dedicated FORCE_HOOK single events, never
+	 * the recurring scan hooks: a one-off on the recurring
+	 * hook made schedule sync add duplicate recurring
+	 * events, and was cleared when the schedule was off
+	 * while the hub was told "queued". Repeated triggers
+	 * while one is pending dedupe to that single event and
+	 * report already_queued honestly. A forced scan runs
+	 * even when the recurring schedule is off.
+	 *
 	 * @param string $type malware|integrity.
-	 * @return array{ok:bool,queued:string,error:string}
+	 * @return array{ok:bool,queued:string,status:string,error:string}
 	 */
 	public function queue_scan( $type ) {
 		$hooks = array(
-			'malware'   => MalwareScan::CRON_HOOK,
-			'integrity' => FileIntegrity::CRON_HOOK,
+			'malware'   => MalwareScan::FORCE_HOOK,
+			'integrity' => FileIntegrity::FORCE_HOOK,
 		);
 		if ( ! isset( $hooks[ $type ] ) ) {
 			return array(
 				'ok'     => false,
 				'queued' => '',
+				'status' => '',
 				'error'  => 'unknown_scan',
 			);
 		}
-		if ( function_exists( 'wp_schedule_single_event' ) ) {
-			wp_schedule_single_event( $this->now() + 10, $hooks[ $type ] );
+		$already = function_exists( 'wp_next_scheduled' )
+			&& false !== wp_next_scheduled( $hooks[ $type ] );
+		if ( ! $already ) {
+			$scheduled = function_exists( 'wp_schedule_single_event' )
+				? wp_schedule_single_event( $this->now() + 10, $hooks[ $type ] ) : false;
+			if ( false === $scheduled || ( function_exists( 'is_wp_error' ) && is_wp_error( $scheduled ) ) ) {
+				return array(
+					'ok'     => false,
+					'queued' => '',
+					'status' => '',
+					'error'  => 'queue_failed',
+				);
+			}
+			// A concurrent trigger may have won the race;
+			// either way exactly the pending event matters.
+			$already = false;
 		}
 		$this->log_event(
 			'central_scan_triggered',
 			sprintf(
-				/* translators: %s: scan type, malware or integrity. */
-				__( 'The paired central hub triggered a %s scan (queued).', 'ab-security-shield' ),
-				(string) $type
+				/* translators: 1: scan type, malware or integrity. 2: queued or already queued. */
+				__( 'The paired central hub triggered a %1$s scan (%2$s).', 'ab-security-shield' ),
+				(string) $type,
+				$already ? __( 'already queued', 'ab-security-shield' ) : __( 'queued', 'ab-security-shield' )
 			)
 		);
 		return array(
 			'ok'     => true,
 			'queued' => (string) $type,
+			'status' => $already ? 'already_queued' : 'queued',
 			'error'  => '',
 		);
 	}
@@ -2217,6 +2243,18 @@ class CentralManagement {
 	public function trigger_scan_on_site( array $site, $type ) {
 		$route    = 'integrity' === $type ? '/abss/v1/agent/scan/integrity' : '/abss/v1/agent/scan/malware';
 		$response = $this->site_request( $site, 'POST', $route, array() );
+		$status   = isset( $response['data']['status'] ) ? (string) $response['data']['status'] : '';
+		if ( $response['ok'] ) {
+			$result = 'already_queued' === $status
+				? __( 'already queued', 'ab-security-shield' )
+				: __( 'queued', 'ab-security-shield' );
+		} else {
+			$result = sprintf(
+				/* translators: %s: error code. */
+				__( 'failed (%s)', 'ab-security-shield' ),
+				(string) $response['error']
+			);
+		}
 		$this->log_event(
 			'central_hub_action',
 			sprintf(
@@ -2224,11 +2262,7 @@ class CentralManagement {
 				__( 'Central hub triggered a %2$s scan on %1$s: %3$s.', 'ab-security-shield' ),
 				$site['name'],
 				(string) $type,
-				$response['ok'] ? __( 'queued', 'ab-security-shield' ) : sprintf(
-					/* translators: %s: error code. */
-					__( 'failed (%s)', 'ab-security-shield' ),
-					(string) $response['error']
-				)
+				$result
 			)
 		);
 		return array(

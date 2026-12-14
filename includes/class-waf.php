@@ -3780,10 +3780,16 @@ class Waf {
 	 * Anchored parsing only: the path must be exactly
 	 * <home-path>/wp-json/<route> (home path honoured for
 	 * subdirectory installs), or the plain-permalink
-	 * ?rest_route=/<route> form. A path merely containing
+	 * ?rest_route=/<route> form ON the home path itself
+	 * (<home>, <home>/ or <home>/index.php — the only places
+	 * WordPress dispatches plain-permalink REST). A forged
+	 * ?rest_route= on any other endpoint (admin-ajax,
+	 * wp-login, xmlrpc, arbitrary paths) is not REST and
+	 * earns no relief or exemption: the request is inspected
+	 * as what it really is. A path merely containing
 	 * /wp-json/ somewhere (e.g. /anything/wp-json/wc/) is not
-	 * a REST request and earns no relief, and routes with ..
-	 * segments (e.g. /wc/../wp/v2/users) are rejected outright.
+	 * a REST request either, and routes with .. segments
+	 * (e.g. /wc/../wp/v2/users) are rejected outright.
 	 *
 	 * @param string              $path    Lowercased request path.
 	 * @param array<string,mixed> $request Request data.
@@ -3792,6 +3798,10 @@ class Waf {
 	private static function rest_route( $path, array $request ) {
 		if ( isset( $request['get']['rest_route'] ) && is_string( $request['get']['rest_route'] )
 			&& '' !== $request['get']['rest_route'] && '/' === $request['get']['rest_route'][0] ) {
+			$home = self::home_path();
+			if ( ! in_array( $path, array( $home, $home . '/', $home . '/index.php' ), true ) ) {
+				return null;
+			}
 			$route = strtolower( $request['get']['rest_route'] );
 			return false === strpos( $route, '..' ) ? $route : null;
 		}

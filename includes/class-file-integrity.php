@@ -51,6 +51,13 @@ class FileIntegrity {
 	const CONTINUE_HOOK = 'abss_file_integrity_continue';
 
 	/**
+	 * Single-event forced-scan hook (central hub trigger).
+	 * Dedicated hook, never the recurring CRON_HOOK: see
+	 * MalwareScan::FORCE_HOOK for why.
+	 */
+	const FORCE_HOOK = 'abss_file_integrity_force';
+
+	/**
 	 * Option storing scan state and the last result.
 	 */
 	const STATE_OPTION = 'abss_file_integrity_state';
@@ -199,6 +206,7 @@ class FileIntegrity {
 	public function register() {
 		add_action( self::CRON_HOOK, array( $this, 'run_scheduled_scan' ) );
 		add_action( self::CONTINUE_HOOK, array( $this, 'run_scheduled_scan' ) );
+		add_action( self::FORCE_HOOK, array( $this, 'run_forced_scan' ) );
 		$this->sync_schedule();
 	}
 
@@ -220,6 +228,17 @@ class FileIntegrity {
 		if ( $this->is_enabled() ) {
 			$this->scan();
 		}
+	}
+
+	/**
+	 * Forced-scan entry point (central hub trigger). An
+	 * explicit trigger runs even when scheduled integrity
+	 * scans are switched off; scan locking still applies.
+	 *
+	 * @return void
+	 */
+	public function run_forced_scan() {
+		$this->scan();
 	}
 
 	/**
@@ -636,12 +655,34 @@ class FileIntegrity {
 
 		$existing = wp_get_schedule( self::CRON_HOOK );
 
-		if ( $existing !== $schedule ) {
-			if ( false !== $existing ) {
+		// Also collapse duplicate recurring events left by
+		// the pre-2.3.7 central-trigger bug. Exactly one
+		// recurring event may exist.
+		if ( $existing !== $schedule || $this->scheduled_event_count( self::CRON_HOOK ) > 1 ) {
+			if ( false !== $existing || wp_next_scheduled( self::CRON_HOOK ) ) {
 				wp_clear_scheduled_hook( self::CRON_HOOK );
 			}
 			wp_schedule_event( $this->now() + HOUR_IN_SECONDS, $schedule, self::CRON_HOOK );
 		}
+	}
+
+	/**
+	 * Number of scheduled events for a hook.
+	 *
+	 * @param string $hook Cron hook.
+	 * @return int
+	 */
+	private function scheduled_event_count( $hook ) {
+		if ( ! function_exists( '_get_cron_array' ) ) {
+			return wp_next_scheduled( $hook ) ? 1 : 0;
+		}
+		$count = 0;
+		foreach ( (array) _get_cron_array() as $events ) {
+			if ( is_array( $events ) && isset( $events[ $hook ] ) && is_array( $events[ $hook ] ) ) {
+				$count += count( $events[ $hook ] );
+			}
+		}
+		return $count;
 	}
 
 	/**

@@ -27,8 +27,10 @@ class Deactivator {
 	const CRON_HOOKS = array(
 		'abss_file_integrity_scan',
 		'abss_file_integrity_continue',
+		'abss_file_integrity_force',
 		'abss_malware_scan',
 		'abss_malware_scan_continue',
+		'abss_malware_scan_force',
 		'abss_vulnerability_check',
 		'abss_prune_activity_log',
 		'abss_weekly_report',

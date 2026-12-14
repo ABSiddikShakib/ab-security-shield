@@ -2,7 +2,7 @@
 
 Lightweight WordPress security plugin for small business and WooCommerce sites, by [AB Siddik Shakib](https://absiddikshakib.com/).
 
-> **Status: 2.3.6.** Tested on a local WordPress 7.2 install (including WooCommerce 11.3.2 and Elementor 4.4.3) and with the official Plugin Check tool. As with any security plugin, test on staging first and keep a current backup.
+> **Status: 2.3.7.** Tested on a local WordPress 7.2 install (including WooCommerce 11.3.2 and Elementor 4.4.3) and with the official Plugin Check tool. As with any security plugin, test on staging first and keep a current backup.
 
 ## Features
 
@@ -32,9 +32,9 @@ Lightweight WordPress security plugin for small business and WooCommerce sites, 
 - PHP 8.1+
 - Multisite: per-site settings/state, no network-admin UI; configure each site separately
 
-## Upgrade / rollback (2.3.6)
+## Upgrade / rollback (2.3.7)
 
-Bug-fix release; updating preserves settings and needs no migration. Note: with TOTP off and passkeys on, authenticator codes are no longer accepted at login (recovery codes still are). Rollback: restore the 2.3.5 plugin files (the three issues return; no data changes to undo).
+Security bug-fix release — update promptly. Updating preserves settings and needs no migration; two forced-scan cron hooks are added and duplicate recurring scan events from the old central trigger are collapsed. TOTP enrolment/recovery regeneration now require the current password (plus existing-authenticator code when re-enrolling), and the weekly report now actually sends when due. Rollback: restore the 2.3.6 plugin files (the four issues return; no data changes to undo).
 
 ## Installation
 

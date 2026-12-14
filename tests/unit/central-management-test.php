@@ -201,9 +201,16 @@ check( 'push preserved API key', 'wpscan-secret-value-123' === Settings::get( 'v
 check( 'push preserved role', 'agent' === CentralManagement::role() );
 Settings::update( array( 'waf_mode' => 'monitor' ) );
 
-// Scan queue.
+// Scan queue (2.3.7: dedicated force hooks, deduped).
+unset( $GLOBALS['abss_test_cron']['abss_malware_scan_force'], $GLOBALS['abss_test_cron']['abss_file_integrity_force'] );
 $queued = $central->queue_scan( 'malware' );
-check( 'malware scan queued', $queued['ok'] && false !== wp_next_scheduled( 'abss_malware_scan' ) );
+check( 'malware scan queued on force hook', $queued['ok'] && 'queued' === $queued['status'] && false !== wp_next_scheduled( 'abss_malware_scan_force' ) );
+check( 'recurring malware hook untouched by trigger', ! isset( $GLOBALS['abss_test_schedules']['abss_malware_scan'] ) || 'weekly' === $GLOBALS['abss_test_schedules']['abss_malware_scan'] );
+$again = $central->queue_scan( 'malware' );
+check( 'repeated trigger dedupes as already_queued', $again['ok'] && 'already_queued' === $again['status'] );
+check( 'force event timestamp unchanged by repeat', wp_next_scheduled( 'abss_malware_scan_force' ) === $now + 10 );
+$integrity = $central->queue_scan( 'integrity' );
+check( 'integrity scan queued on force hook', $integrity['ok'] && 'queued' === $integrity['status'] && false !== wp_next_scheduled( 'abss_file_integrity_force' ) );
 check( 'unknown scan rejected', ! $central->queue_scan( 'everything' )['ok'] );
 
 // Health computation.

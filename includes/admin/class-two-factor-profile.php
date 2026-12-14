@@ -13,6 +13,7 @@
 
 namespace ABSecurityShield\Admin;
 
+use ABSecurityShield\ActivityLog;
 use ABSecurityShield\QrCode;
 use ABSecurityShield\TwoFactor;
 use ABSecurityShield\WebAuthn;
@@ -79,6 +80,8 @@ class TwoFactorProfile {
 			<div class="notice notice-success inline"><p><?php echo esc_html__( 'Passkey removed. Other sessions for this account were signed out.', 'ab-security-shield' ); ?></p></div>
 		<?php elseif ( 'passkey_error' === $flag ) : ?>
 			<div class="notice notice-error inline"><p><?php echo esc_html__( 'That passkey could not be removed. Check your current password and try again.', 'ab-security-shield' ); ?></p></div>
+		<?php elseif ( 'step_up_error' === $flag ) : ?>
+			<div class="notice notice-error inline"><p><?php echo esc_html__( 'For your security, enter your current password (and a code from your existing authenticator, if you already have one) and try again. Too many failed attempts will pause this for a while.', 'ab-security-shield' ); ?></p></div>
 		<?php elseif ( 'error' === $flag ) : ?>
 			<div class="notice notice-error inline"><p><?php echo esc_html__( 'That code was not accepted. Check the time on your authenticator device and try again.', 'ab-security-shield' ); ?></p></div>
 		<?php endif; ?>
@@ -118,6 +121,10 @@ class TwoFactorProfile {
 								<input type="hidden" name="action" value="abss_2fa_recovery" />
 								<?php wp_nonce_field( 'abss_2fa_recovery' ); ?>
 								<label>
+									<?php echo esc_html__( 'Current password:', 'ab-security-shield' ); ?>
+									<input type="password" name="abss_current_password" autocomplete="current-password" required />
+								</label>
+								<label>
 									<?php echo esc_html__( 'Enter a code to regenerate recovery codes (old codes stop working):', 'ab-security-shield' ); ?>
 									<input type="text" name="abss_2fa_code" autocomplete="one-time-code" />
 								</label>
@@ -151,6 +158,10 @@ class TwoFactorProfile {
 							<input type="hidden" name="action" value="abss_2fa_confirm" />
 							<?php wp_nonce_field( 'abss_2fa_confirm' ); ?>
 							<label>
+								<?php echo esc_html__( 'Current password:', 'ab-security-shield' ); ?>
+								<input type="password" name="abss_current_password" autocomplete="current-password" required />
+							</label>
+							<label>
 								<?php echo esc_html__( 'Confirmation code:', 'ab-security-shield' ); ?>
 								<input type="text" name="abss_2fa_code" autocomplete="one-time-code" inputmode="numeric" required />
 							</label>
@@ -161,6 +172,10 @@ class TwoFactorProfile {
 						<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
 							<input type="hidden" name="action" value="abss_2fa_start" />
 							<?php wp_nonce_field( 'abss_2fa_start' ); ?>
+							<label>
+								<?php echo esc_html__( 'Current password:', 'ab-security-shield' ); ?>
+								<input type="password" name="abss_current_password" autocomplete="current-password" required />
+							</label>
 							<?php submit_button( __( 'Set up two-factor authentication', 'ab-security-shield' ), 'primary', 'submit', false ); ?>
 						</form>
 					<?php endif; ?>
@@ -182,6 +197,9 @@ class TwoFactorProfile {
 	public function handle_start() {
 		$this->require_login();
 		check_admin_referer( 'abss_2fa_start' );
+		if ( ! $this->verify_step_up( 'start' ) ) {
+			$this->redirect_profile( 'step_up_error' );
+		}
 
 		$secret = ( new TwoFactor() )->start_enrolment( get_current_user_id() );
 
@@ -196,6 +214,9 @@ class TwoFactorProfile {
 	public function handle_confirm() {
 		$this->require_login();
 		check_admin_referer( 'abss_2fa_confirm' );
+		if ( ! $this->verify_step_up( 'confirm' ) ) {
+			$this->redirect_profile( 'step_up_error' );
+		}
 
 		$codes = ( new TwoFactor() )->confirm_enrolment( get_current_user_id(), $this->posted_code() );
 
@@ -217,6 +238,14 @@ class TwoFactorProfile {
 
 		$two_factor = new TwoFactor();
 		$user_id    = get_current_user_id();
+
+		// Password step-up first, so a wrong password never
+		// consumes a recovery code; the existing-factor code
+		// is verified right after (that check is the factor
+		// proof for regeneration).
+		if ( ! $this->verify_step_up( 'recovery', false ) ) {
+			$this->redirect_profile( 'step_up_error' );
+		}
 
 		if ( ! $two_factor->verify_code( $user_id, $this->posted_code() ) ) {
 			$this->redirect_profile( 'error' );
@@ -391,6 +420,10 @@ class TwoFactorProfile {
 				<input type="hidden" name="action" value="abss_2fa_recovery" />
 				<?php wp_nonce_field( 'abss_2fa_recovery' ); ?>
 				<label>
+					<?php echo esc_html__( 'Current password:', 'ab-security-shield' ); ?>
+					<input type="password" name="abss_current_password" autocomplete="current-password" required />
+				</label>
+				<label>
 					<?php echo esc_html__( 'Enter a recovery code to regenerate recovery codes (old codes stop working):', 'ab-security-shield' ); ?>
 					<input type="text" name="abss_2fa_code" autocomplete="one-time-code" />
 				</label>
@@ -470,6 +503,115 @@ class TwoFactorProfile {
 		</div>
 		<?php
 		exit;
+	}
+
+	/**
+	 * Step-up authentication for enrolment changes.
+	 *
+	 * A stolen session alone must not be able to enrol an
+	 * attacker's authenticator (which would survive a
+	 * password reset): starting/confirming enrolment and
+	 * regenerating recovery codes require the current
+	 * password, matching passkey registration. When TOTP
+	 * is already enrolled, start/confirm additionally
+	 * require a code from the existing authenticator
+	 * (field abss_2fa_existing_code; recovery codes are
+	 * not accepted there, so nothing is consumed).
+	 * Failures are rate-limited per user (5 per 15
+	 * minutes) and logged. Returns false on failure;
+	 * callers redirect.
+	 *
+	 * @param string $context                start|confirm|recovery (for the log).
+	 * @param bool   $require_existing_factor Whether an enrolled user must also prove the existing TOTP.
+	 * @return bool
+	 */
+	private function verify_step_up( $context, $require_existing_factor = true ) {
+		$user_id    = get_current_user_id();
+		$two_factor = new TwoFactor();
+		$user       = get_userdata( $user_id );
+
+		if ( $this->step_up_locked( $user_id ) ) {
+			$this->log_step_up_failure( $user_id, $context, 'rate_limited' );
+			return false;
+		}
+
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Nonce verified by caller; passwords must not be sanitised.
+		$password = isset( $_POST['abss_current_password'] ) ? (string) wp_unslash( $_POST['abss_current_password'] ) : '';
+
+		if ( ! $user || '' === $password
+			|| ! wp_check_password( $password, $user->user_pass, $user->ID ) ) {
+			$this->record_step_up_failure( $user_id );
+			$this->log_step_up_failure( $user_id, $context, 'password' );
+			return false;
+		}
+
+		if ( $require_existing_factor && $two_factor->user_enrolled( $user_id ) ) {
+			// phpcs:ignore WordPress.Security.NonceVerification.Missing -- Nonce verified by caller.
+			$existing = isset( $_POST['abss_2fa_existing_code'] ) ? sanitize_text_field( wp_unslash( $_POST['abss_2fa_existing_code'] ) ) : ''; // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Nonce verified by caller.
+			if ( ! $two_factor->verify_existing_totp( $user_id, $existing ) ) {
+				$this->record_step_up_failure( $user_id );
+				$this->log_step_up_failure( $user_id, $context, 'existing_factor' );
+				return false;
+			}
+		}
+
+		delete_transient( 'abss_2fa_stepup_' . $user_id );
+		return true;
+	}
+
+	/**
+	 * Whether step-up attempts are paused for this user.
+	 *
+	 * @param int $user_id User ID.
+	 * @return bool
+	 */
+	private function step_up_locked( $user_id ) {
+		$state = get_transient( 'abss_2fa_stepup_' . $user_id );
+		return is_array( $state ) && isset( $state['count'] ) && (int) $state['count'] >= 5;
+	}
+
+	/**
+	 * Count a failed step-up attempt (15-minute window).
+	 *
+	 * @param int $user_id User ID.
+	 * @return void
+	 */
+	private function record_step_up_failure( $user_id ) {
+		$key   = 'abss_2fa_stepup_' . $user_id;
+		$state = get_transient( $key );
+		$count = is_array( $state ) && isset( $state['count'] ) ? (int) $state['count'] : 0;
+		set_transient( $key, array( 'count' => $count + 1 ), 15 * MINUTE_IN_SECONDS );
+	}
+
+	/**
+	 * Log a failed step-up attempt (never the password).
+	 *
+	 * @param int    $user_id User ID.
+	 * @param string $context start|confirm|recovery.
+	 * @param string $reason  password|existing_factor|rate_limited.
+	 * @return void
+	 */
+	private function log_step_up_failure( $user_id, $context, $reason ) {
+		try {
+			$user  = get_userdata( $user_id );
+			$login = $user ? $user->user_login : (string) $user_id;
+			( new ActivityLog() )->log(
+				'two_factor_step_up_failed',
+				sprintf(
+					/* translators: 1: username, 2: action (start/confirm/recovery), 3: failure reason. */
+					__( 'Two-factor step-up authentication failed for user %1$s during %2$s (%3$s).', 'ab-security-shield' ),
+					$login,
+					$context,
+					$reason
+				),
+				array(
+					'user_id'    => $user_id,
+					'user_login' => $login,
+				)
+			);
+		} catch ( \Throwable $e ) {
+			return;
+		}
 	}
 
 	/**

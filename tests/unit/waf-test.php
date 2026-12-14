@@ -432,6 +432,54 @@ check(
 		'post'   => array( 'evil' => '1 UNION SELECT password' ),
 	) ) )
 );
+// 2.3.7: forged ?rest_route= on non-REST endpoints earns
+// no REST treatment and no central-agent exemption.
+foreach ( array( '/wp-admin/admin-ajax.php', '/wp-login.php', '/xmlrpc.php', '/some/page/' ) as $forged_path ) {
+	check(
+		"forged rest_route on {$forged_path} does not bypass WAF",
+		null !== $waf->evaluate( waf_request( array(
+			'uri'    => $forged_path . '?rest_route=/abss/v1/agent/settings/push',
+			'method' => 'POST',
+			'get'    => array( 'rest_route' => '/abss/v1/agent/settings/push' ),
+			'post'   => array( 'evil' => '1 UNION SELECT password' ),
+		) ) )
+	);
+}
+check(
+	'forged rest_route Woo route on admin-ajax gets no field relief',
+	null !== $waf->evaluate( waf_request( array(
+		'uri'    => '/wp-admin/admin-ajax.php?rest_route=/wc/store/v1/checkout',
+		'method' => 'POST',
+		'get'    => array( 'rest_route' => '/wc/store/v1/checkout' ),
+		'post'   => array( 'billing_first_name' => "x' UNION SELECT password -- " ),
+	) ) )
+);
+check(
+	'genuine plain-permalink agent route still exempt (HMAC is the protection)',
+	null === $waf->evaluate( waf_request( array(
+		'uri'    => '/?rest_route=/abss/v1/agent/settings/push',
+		'method' => 'POST',
+		'get'    => array( 'rest_route' => '/abss/v1/agent/settings/push' ),
+		'post'   => array( 'settings' => 'waf rule pattern UNION SELECT' ),
+	) ) )
+);
+check(
+	'genuine index.php rest_route still REST',
+	null === $waf->evaluate( waf_request( array(
+		'uri'    => '/index.php?rest_route=/wc/store/v1/checkout',
+		'method' => 'POST',
+		'get'    => array( 'rest_route' => '/wc/store/v1/checkout' ),
+		'post'   => array( 'billing_first_name' => "O'Brien" ),
+	) ) )
+);
+check(
+	'normal admin-ajax action passes',
+	null === $waf->evaluate( waf_request( array(
+		'uri'    => '/wp-admin/admin-ajax.php',
+		'method' => 'POST',
+		'post'   => array( 'action' => 'heartbeat', 'data' => 'screen' ),
+	) ) )
+);
 check(
 	'POST field named s gets no search exemption',
 	null !== $waf->evaluate( waf_request( array(

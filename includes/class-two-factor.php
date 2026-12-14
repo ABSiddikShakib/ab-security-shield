@@ -651,6 +651,24 @@ class TwoFactor {
 	}
 
 	/**
+	 * Verify a code against the currently enrolled TOTP
+	 * secret only (step-up proof of the existing factor
+	 * before re-enrolment). Recovery codes are deliberately
+	 * not accepted here, so checking never consumes one.
+	 *
+	 * @param int    $user_id User ID.
+	 * @param string $code    Submitted code.
+	 * @return bool
+	 */
+	public function verify_existing_totp( $user_id, $code ) {
+		if ( ! $this->is_enabled() || ! $this->user_enrolled( $user_id ) ) {
+			return false;
+		}
+		$secret = $this->decrypt( (string) $this->meta_first( $user_id, self::META_SECRET ) );
+		return '' !== $secret && $this->verify_totp( $secret, $code, $user_id );
+	}
+
+	/**
 	 * Generate fresh recovery codes, replacing any existing set.
 	 *
 	 * @param int $user_id User ID.

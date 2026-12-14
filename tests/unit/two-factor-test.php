@@ -372,5 +372,58 @@ check( 'neither on: no login field', '' === trim( $render( 'render_login_field' 
 check( 'neither on: no Woo login field', '' === trim( $render( 'render_woocommerce_login_field' ) ) );
 Settings::update( array( 'two_factor_enabled' => true, 'passkeys_enabled' => false ) );
 
+// 2.3.7: TOTP enrolment step-up authentication.
+$profile   = new ABSecurityShield\Admin\TwoFactorProfile();
+$step_up   = new ReflectionMethod( $profile, 'verify_step_up' );
+$step_up->setAccessible( true );
+$step_user = new WP_User( 71, 'stepup' );
+$step_user->user_pass = wp_hash_password( 'correct horse battery' );
+$GLOBALS['abss_test_users'][]          = $step_user;
+$GLOBALS['abss_test_current_user_id']  = 71;
+$GLOBALS['abss_test_logged_in']        = true;
+delete_transient( 'abss_2fa_stepup_71' );
+
+$_POST = array();
+check( 'step-up: enrol without password rejected', ! $step_up->invoke( $profile, 'start' ) );
+$_POST = array( 'abss_current_password' => 'wrong password' );
+check( 'step-up: enrol with wrong password rejected', ! $step_up->invoke( $profile, 'start' ) );
+$_POST = array( 'abss_current_password' => 'correct horse battery' );
+check( 'step-up: enrol with correct password accepted', $step_up->invoke( $profile, 'start' ) );
+
+// Already enrolled: existing authenticator code also required.
+$real_tf   = new TwoFactor();
+$secret71  = $real_tf->start_enrolment( 71 );
+$codes71   = $real_tf->confirm_enrolment( 71, TwoFactor::totp( $secret71, time() ) );
+check( 'step-up fixture enrolled', is_array( $codes71 ) );
+$_POST = array( 'abss_current_password' => 'correct horse battery' );
+check( 'step-up: re-enrol without existing code rejected', ! $step_up->invoke( $profile, 'confirm' ) );
+$_POST = array(
+	'abss_current_password'   => 'correct horse battery',
+	'abss_2fa_existing_code'  => TwoFactor::totp( $secret71, time() + 30 ),
+);
+check( 'step-up: re-enrol with password + existing code accepted', $step_up->invoke( $profile, 'confirm' ) );
+
+// Recovery regeneration: password step-up (existing code is
+// verified by the handler itself, so it is not consumed here).
+$_POST = array( 'abss_current_password' => 'wrong password' );
+check( 'step-up: recovery regen with wrong password rejected', ! $step_up->invoke( $profile, 'recovery', false ) );
+$_POST = array( 'abss_current_password' => 'correct horse battery' );
+check( 'step-up: recovery regen with correct password accepted', $step_up->invoke( $profile, 'recovery', false ) );
+check( 'step-up: recovery codes not consumed by step-up', $real_tf->recovery_remaining( 71 ) === count( $codes71 ) );
+
+// Rate limiting: 5 failures pause further attempts, even
+// with the correct password, and failures are logged.
+delete_transient( 'abss_2fa_stepup_71' );
+$_POST = array( 'abss_current_password' => 'wrong password' );
+for ( $i = 0; $i < 5; $i++ ) {
+	$step_up->invoke( $profile, 'start' );
+}
+$_POST = array( 'abss_current_password' => 'correct horse battery' );
+check( 'step-up: rate limited after 5 failures', ! $step_up->invoke( $profile, 'start' ) );
+$rows = $GLOBALS['wpdb']->get_results( "SELECT * FROM `wp_abss_activity_log` WHERE event_type = 'two_factor_step_up_failed'" );
+check( 'step-up failures logged', count( $rows ) >= 5 );
+delete_transient( 'abss_2fa_stepup_71' );
+$_POST = array();
+
 echo $failures ? "\n{$failures} failure(s)\n" : "\nAll two-factor tests passed.\n";
 exit( $failures ? 1 : 0 );

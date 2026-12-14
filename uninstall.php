@@ -58,7 +58,7 @@ delete_option( 'abss_backup_lock' );
 // the plugin could destroy evidence or a needed file.
 // Remove that directory manually once reviewed.
 
-foreach ( array( 'abss_file_integrity_scan', 'abss_file_integrity_continue', 'abss_malware_scan', 'abss_malware_scan_continue', 'abss_vulnerability_check', 'abss_prune_activity_log', 'abss_weekly_report', 'abss_cf_ranges_update', 'abss_rate_limit_cleanup', 'abss_waf_rule_feed_update', 'abss_verify_activity_chain', 'abss_threat_signature_feed_update', 'abss_threat_hash_feed_update', 'abss_threat_ip_feed_update', 'abss_integrity_watchdog', 'abss_central_refresh', 'abss_vulnerable_auto_update', 'abss_backup_schedule' ) as $abss_hook ) {
+foreach ( array( 'abss_file_integrity_scan', 'abss_file_integrity_continue', 'abss_file_integrity_force', 'abss_malware_scan', 'abss_malware_scan_continue', 'abss_malware_scan_force', 'abss_vulnerability_check', 'abss_prune_activity_log', 'abss_weekly_report', 'abss_cf_ranges_update', 'abss_rate_limit_cleanup', 'abss_waf_rule_feed_update', 'abss_verify_activity_chain', 'abss_threat_signature_feed_update', 'abss_threat_hash_feed_update', 'abss_threat_ip_feed_update', 'abss_integrity_watchdog', 'abss_central_refresh', 'abss_vulnerable_auto_update', 'abss_backup_schedule' ) as $abss_hook ) {
 	wp_clear_scheduled_hook( $abss_hook );
 }
 
