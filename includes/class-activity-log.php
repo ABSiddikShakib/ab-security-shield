@@ -94,6 +94,8 @@ class ActivityLog {
 			'two_factor_enabled'            => __( 'Two-factor enabled', 'ab-security-shield' ),
 			'two_factor_disabled'           => __( 'Two-factor disabled', 'ab-security-shield' ),
 			'database_cleanup'              => __( 'Database cleanup', 'ab-security-shield' ),
+			'weekly_report_sent'            => __( 'Weekly report sent', 'ab-security-shield' ),
+			'weekly_report_failed'          => __( 'Weekly report email failed', 'ab-security-shield' ),
 		);
 	}
 
@@ -721,6 +723,60 @@ class ActivityLog {
 		}
 
 		return (int) $count;
+	}
+
+	/**
+	 * Count events by type since a timestamp (UTC storage).
+	 * Unknown types are ignored; every requested known type is
+	 * present in the result, zero-filled. One bounded,
+	 * prepared GROUP BY query over the indexed columns.
+	 *
+	 * @param string[] $event_types Event type keys to count.
+	 * @param int      $since       Unix timestamp lower bound.
+	 * @return array<string,int> Counts by event type.
+	 */
+	public function count_by_type_since( array $event_types, $since ) {
+		global $wpdb;
+
+		$known  = self::event_types();
+		$types  = array();
+		$counts = array();
+
+		foreach ( $event_types as $type ) {
+			if ( isset( $known[ $type ] ) && ! isset( $counts[ $type ] ) ) {
+				$types[]         = $type;
+				$counts[ $type ] = 0;
+			}
+		}
+
+		if ( empty( $types ) ) {
+			return $counts;
+		}
+
+		$placeholders = implode( ', ', array_fill( 0, count( $types ), '%s' ) );
+		$args         = array_merge(
+			array( self::table_name() ),
+			$types,
+			array( gmdate( 'Y-m-d H:i:s', (int) $since ) )
+		);
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom plugin table; prepared statement below.
+		$rows = $wpdb->get_results(
+			// phpcs:ignore WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- One %s placeholder per validated event type is generated above; sniff cannot count them.
+			$wpdb->prepare(
+				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Only generated %s placeholders are interpolated; every value goes through prepare().
+				"SELECT event_type, COUNT(*) AS total FROM %i WHERE event_type IN ({$placeholders}) AND created_at >= %s GROUP BY event_type",
+				$args
+			)
+		);
+
+		foreach ( (array) $rows as $row ) {
+			if ( isset( $row->event_type, $counts[ $row->event_type ] ) ) {
+				$counts[ $row->event_type ] = (int) $row->total;
+			}
+		}
+
+		return $counts;
 	}
 
 	/**

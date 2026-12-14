@@ -117,6 +117,29 @@ class ABSS_Fake_WPDB {
 		$table = $this->table_from_query( $query );
 		$rows  = $this->rows( $table );
 
+		if ( false !== strpos( $query, 'GROUP BY event_type' )
+			&& preg_match( "/event_type IN \(([^)]*)\) AND created_at >= '([^']*)'/", $query, $m ) ) {
+			preg_match_all( "/'([^']*)'/", $m[1], $type_matches );
+			$wanted = $type_matches[1];
+			$totals = array();
+			foreach ( $rows as $row ) {
+				if ( isset( $row->event_type, $row->created_at )
+					&& in_array( $row->event_type, $wanted, true )
+					&& $row->created_at >= $m[2] ) {
+					$totals[ $row->event_type ] = isset( $totals[ $row->event_type ] )
+						? $totals[ $row->event_type ] + 1 : 1;
+				}
+			}
+			$grouped = array();
+			foreach ( $totals as $type => $total ) {
+				$grouped[] = (object) array(
+					'event_type' => $type,
+					'total'      => (string) $total,
+				);
+			}
+			return $grouped;
+		}
+
 		if ( false !== strpos( $query, 'LENGTH(option_value) AS size_bytes' ) ) {
 			$rows = $this->core_filter( $query, $table );
 			foreach ( $rows as $row ) {

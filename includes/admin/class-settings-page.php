@@ -14,6 +14,7 @@ namespace ABSecurityShield\Admin;
 
 use ABSecurityShield\IpBlocking;
 use ABSecurityShield\Settings;
+use ABSecurityShield\WeeklyReport;
 
 defined( 'ABSPATH' ) || exit;
 
@@ -339,7 +340,7 @@ class SettingsPage {
 			),
 			'alerts'      => array(
 				'title' => __( 'Email alerts', 'ab-security-shield' ),
-				'intro' => __( 'Active. Alerts cover login lockouts, file integrity issues, known vulnerabilities and administrator logins from new IP addresses. Repeat alerts are throttled and capped daily; suppressed events are counted and summarised in the next alert. Send a test email from the dashboard.', 'ab-security-shield' ),
+				'intro' => __( 'Active. Alerts cover login lockouts, file integrity issues, known vulnerabilities and administrator logins from new IP addresses. Repeat alerts are throttled and capped daily; suppressed events are counted and summarised in the next alert. The weekly security report (on by default) summarises the last 7 days from data already stored on this site — it triggers no scans and contacts no external service. Send a test email or the report now from the dashboard.', 'ab-security-shield' ),
 			),
 			'two_factor'  => array(
 				'title' => __( 'Two-factor authentication', 'ab-security-shield' ),
@@ -378,6 +379,9 @@ class SettingsPage {
 		$current_ip   = $this->current_ip();
 		$self_blocked = '' !== $current_ip && ( new IpBlocking() )->ip_is_blocklisted( $current_ip );
 		$cf_country   = IpBlocking::cloudflare_country();
+		$report       = new WeeklyReport();
+		$last_sent    = $report->last_sent();
+		$next_report  = $report->next_scheduled();
 		$country_warn = null !== $cf_country
 			&& (bool) Settings::get( 'country_block_enabled', false )
 			&& in_array( $cf_country, (array) Settings::get( 'blocked_countries', array() ), true );
@@ -614,6 +618,39 @@ class SettingsPage {
 				'description' => __( 'Minimum gap between repeat alerts of the same type (5–1440).', 'ab-security-shield' ),
 				'min'         => 5,
 				'max'         => 1440,
+			),
+			array(
+				'key'            => 'weekly_report_enabled',
+				'section'        => 'alerts',
+				'type'           => 'checkbox',
+				'label'          => __( 'Weekly security report', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Email me a weekly security summary', 'ab-security-shield' ),
+				'description'    => sprintf(
+					/* translators: 1: last sent date/time or never, 2: next scheduled date/time or not scheduled. */
+					__( 'Sent to the alert email address above (site admin email if blank) at 09:00 site time on the chosen day. Built only from data already stored on this site. Last sent: %1$s. Next scheduled: %2$s. Note: WordPress cron runs when the site gets visits, so on a low-traffic site the report can arrive late.', 'ab-security-shield' ),
+					$last_sent > 0
+						? wp_date( get_option( 'date_format', 'Y-m-d' ) . ' ' . get_option( 'time_format', 'H:i' ), $last_sent )
+						: __( 'never', 'ab-security-shield' ),
+					$next_report > 0
+						? wp_date( get_option( 'date_format', 'Y-m-d' ) . ' ' . get_option( 'time_format', 'H:i' ), $next_report )
+						: __( 'not scheduled', 'ab-security-shield' )
+				),
+			),
+			array(
+				'key'         => 'weekly_report_day',
+				'section'     => 'alerts',
+				'type'        => 'select',
+				'label'       => __( 'Report day', 'ab-security-shield' ),
+				'description' => __( 'Day the weekly report is sent (09:00 site time).', 'ab-security-shield' ),
+				'options'     => array(
+					'mon' => __( 'Monday', 'ab-security-shield' ),
+					'tue' => __( 'Tuesday', 'ab-security-shield' ),
+					'wed' => __( 'Wednesday', 'ab-security-shield' ),
+					'thu' => __( 'Thursday', 'ab-security-shield' ),
+					'fri' => __( 'Friday', 'ab-security-shield' ),
+					'sat' => __( 'Saturday', 'ab-security-shield' ),
+					'sun' => __( 'Sunday', 'ab-security-shield' ),
+				),
 			),
 
 			// Two-factor.

@@ -29,6 +29,7 @@ class Deactivator {
 		'abss_file_integrity_continue',
 		'abss_vulnerability_check',
 		'abss_prune_activity_log',
+		'abss_weekly_report',
 	);
 
 	/**

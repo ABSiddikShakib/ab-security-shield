@@ -21,6 +21,7 @@ use ABSecurityShield\VulnerabilityCheck;
 use ABSecurityShield\LoginProtection;
 use ABSecurityShield\Settings;
 use ABSecurityShield\DatabaseCheck;
+use ABSecurityShield\WeeklyReport;
 
 defined( 'ABSPATH' ) || exit;
 
@@ -48,7 +49,7 @@ class DashboardPage {
 
 			<div class="notice notice-info">
 				<p>
-					<strong><?php echo esc_html__( 'All modules: login protection, IP/country blocking, hardening, activity log, file integrity, vulnerability check, email alerts, two-factor authentication and database check/cleanup.', 'ab-security-shield' ); ?></strong>
+					<strong><?php echo esc_html__( 'All modules: login protection, IP/country blocking, hardening, activity log, file integrity, vulnerability check, email alerts, weekly security report, two-factor authentication and database check/cleanup.', 'ab-security-shield' ); ?></strong>
 					<?php echo esc_html__( 'This dashboard shows how the plugin is configured, module by module. As with any security plugin, test changes on staging first and keep a current backup.', 'ab-security-shield' ); ?>
 				</p>
 			</div>
@@ -99,10 +100,30 @@ class DashboardPage {
 				</div>
 			<?php endif; ?>
 
+			<?php
+			// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only status flag after a nonce-verified report redirect; value only compared, never output.
+			$weekly_report = isset( $_GET['abss-weekly-report'] ) ? sanitize_text_field( wp_unslash( $_GET['abss-weekly-report'] ) ) : '';
+			?>
+			<?php if ( 'sent' === $weekly_report ) : ?>
+				<div class="notice notice-success is-dismissible">
+					<p><?php echo esc_html__( 'Weekly security report sent. Check the inbox (and spam folder) for the configured recipient.', 'ab-security-shield' ); ?></p>
+				</div>
+			<?php elseif ( 'failed' === $weekly_report ) : ?>
+				<div class="notice notice-error is-dismissible">
+					<p><?php echo esc_html__( 'Weekly security report could not be sent. Check the recipient address and site mail delivery (an SMTP plugin is often needed).', 'ab-security-shield' ); ?></p>
+				</div>
+			<?php endif; ?>
+
 			<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
 				<input type="hidden" name="action" value="abss_send_test_alert" />
 				<?php wp_nonce_field( 'abss_send_test_alert' ); ?>
 				<?php submit_button( __( 'Send test alert email', 'ab-security-shield' ), 'secondary', 'submit', false ); ?>
+			</form>
+
+			<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
+				<input type="hidden" name="action" value="abss_send_weekly_report" />
+				<?php wp_nonce_field( 'abss_send_weekly_report' ); ?>
+				<?php submit_button( __( 'Send weekly report now', 'ab-security-shield' ), 'secondary', 'submit', false ); ?>
 			</form>
 
 			<p class="abss-meta">
@@ -235,6 +256,15 @@ class DashboardPage {
 				),
 			),
 			array(
+				'label'       => __( 'Weekly security report', 'ab-security-shield' ),
+				'configured'  => (bool) $settings['weekly_report_enabled'],
+				'active'      => true,
+				'phase'       => 13,
+				'section'     => 'alerts',
+				'description' => __( 'A plain-text summary of the last 7 days, built from data already stored on this site. No scans are triggered and no external service is contacted.', 'ab-security-shield' ),
+				'detail'      => $this->weekly_report_detail( $settings ),
+			),
+			array(
 				'label'       => __( 'Two-factor authentication', 'ab-security-shield' ),
 				'configured'  => (bool) $settings['two_factor_enabled'],
 				'active'      => true,
@@ -257,6 +287,30 @@ class DashboardPage {
 				'description' => __( 'Read-only database health checks and conservative manual cleanup of expired transients, revisions, spam and orphaned meta. Never automatic.', 'ab-security-shield' ),
 				'detail'      => $this->database_detail(),
 			),
+		);
+	}
+
+	/**
+	 * Weekly report card detail: schedule and last sent.
+	 *
+	 * @param array<string,mixed> $settings Current settings.
+	 * @return string
+	 */
+	private function weekly_report_detail( array $settings ) {
+		if ( ! $settings['weekly_report_enabled'] ) {
+			return __( 'Switched off. Turn it on under Settings > Email alerts, or send one now with the button below.', 'ab-security-shield' );
+		}
+
+		$report    = new WeeklyReport();
+		$next      = $report->next_scheduled();
+		$last_sent = $report->last_sent();
+		$format    = get_option( 'date_format', 'Y-m-d' ) . ' ' . get_option( 'time_format', 'H:i' );
+
+		return sprintf(
+			/* translators: 1: next scheduled date/time, 2: last sent date/time or never. */
+			__( 'On. Next report: %1$s (site timezone). Last sent: %2$s.', 'ab-security-shield' ),
+			$next > 0 ? wp_date( $format, $next ) : __( 'not scheduled yet', 'ab-security-shield' ),
+			$last_sent > 0 ? wp_date( $format, $last_sent ) : __( 'never', 'ab-security-shield' )
 		);
 	}
 

@@ -75,6 +75,11 @@ class Settings {
 			'alerts_email'                       => '',
 			'alerts_throttle_minutes'            => 60,
 
+			// Weekly report (Phase 13). On by default like
+			// alerts; sent to the alerts recipient above.
+			'weekly_report_enabled'              => true,
+			'weekly_report_day'                  => 'mon',
+
 			// Login IP & country blocking (Phase 10). Country
 			// blocking is off by default: it can lock out real
 			// admins travelling or behind a VPN, and (without a
@@ -191,6 +196,7 @@ class Settings {
 			'vulnerability_check_enabled',
 			'activity_log_enabled',
 			'alerts_enabled',
+			'weekly_report_enabled',
 			'two_factor_enabled',
 			'two_factor_require_admins',
 			'country_block_enabled',
@@ -223,6 +229,13 @@ class Settings {
 			$input,
 			'hardening_frame_options',
 			array( 'sameorigin', 'deny', 'off' ),
+			$defaults
+		);
+
+		$output['weekly_report_day'] = self::sanitize_enum(
+			$input,
+			'weekly_report_day',
+			array( 'mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun' ),
 			$defaults
 		);
 

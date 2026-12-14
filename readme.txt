@@ -4,7 +4,7 @@ Tags: security, login protection, hardening, file integrity, activity log
 Requires at least: 6.5
 Tested up to: 7.2
 Requires PHP: 8.1
-Stable tag: 1.0.0
+Stable tag: 1.1.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -20,10 +20,11 @@ AB Security Shield is a lightweight security plugin for small business and WooCo
 * WordPress core file integrity checks against official checksums.
 * Known-vulnerability alerts for plugins and themes (optional, uses your own API key).
 * Activity log and throttled email alerts for serious events.
+* Weekly email security report: a plain-text summary of the last 7 days (login activity, file integrity, vulnerabilities, database warnings, administrator two-factor enrolment) built only from data already stored on your site. On by default, sent to the alert recipient.
 * Optional authenticator-app two-factor authentication (TOTP) with recovery codes.
 * Database check & manual cleanup: read-only health checks (table prefix, autoloaded options, expired transients, revisions, spam, orphaned meta, database size) plus conservative one-click-at-a-time cleanup of well-defined junk. Never automatic.
 
-Version 1.0.0 is the first stable release. It has been tested on a local WordPress 7.2 install (activation, login lockout, IP/country blocking, hardening headers/enumeration blocks, activity log, file-integrity scan including modified-file detection, two-factor login, database cleanup, and every admin screen), locally with WooCommerce and Elementor active, and checked with the official Plugin Check tool. Honest limitations: it is not a web application firewall and does not remove malware; login IP detection uses the direct connection IP, so behind some proxies/CDNs lockouts can be blunt (see the FAQ); the optional vulnerability check needs your own WPScan token and its free plan is quota-limited and non-commercial. As with any security plugin, test on staging first and keep a current backup.
+Version 1.1.0 adds the weekly email security report. Version 1.0.0 was the first stable release. It has been tested on a local WordPress 7.2 install (activation, login lockout, IP/country blocking, hardening headers/enumeration blocks, activity log, file-integrity scan including modified-file detection, two-factor login, database cleanup, and every admin screen), locally with WooCommerce and Elementor active, and checked with the official Plugin Check tool. Honest limitations: it is not a web application firewall and does not remove malware; login IP detection uses the direct connection IP, so behind some proxies/CDNs lockouts can be blunt (see the FAQ); the optional vulnerability check needs your own WPScan token and its free plan is quota-limited and non-commercial. As with any security plugin, test on staging first and keep a current backup.
 
 Single-site installs only. Multisite is not supported in v1.
 
@@ -79,6 +80,10 @@ Enable it under Security Shield > Settings > Two-factor authentication, then eac
 
 Cleanup is manual only — nothing runs on a schedule. Back up your database first; deletions cannot be undone. Each button deletes at most 1,000 rows per click (100 for revisions, auto-drafts and comments, which are deleted through WordPress core so hooks and caches stay correct), reports how many remain, and is recorded in the activity log. It can delete: expired transients (timeout and value together), post revisions, auto-drafts older than 7 days, spam comments, trashed comments, orphaned post/comment/user meta rows (whose parent no longer exists), and oEmbed cache meta. It will never: change your table prefix (the check warns about the default wp_ prefix, but renaming a live prefix is risky and only a minor obstacle to attackers), delete users, delete options other than expired transients (bloated autoloaded options are reported by name and size so you can fix the plugin that owns them), delete trashed posts or orphaned term relationships (report only), truncate tables, or run table optimize/repair, which can lock tables on shared hosting.
 
+= How does the weekly security report work? =
+
+Once a week at 09:00 site time on the day you choose (Monday by default), AB Security Shield emails a plain-text summary of the last 7 days to the alert email address (the site admin email if that field is blank): failed logins, lockouts and blocked attempts, the last file-integrity result, vulnerability-check status, database-check warnings, how many administrators have two-factor authentication, and activity highlights. Action items are listed only when a real issue exists in the stored data; otherwise it says no action is needed. There is no security score. The report is built only from data already stored on your site: it triggers no scans and contacts no external service. Counts that cannot be known (for example when the activity log is switched off) are reported as unavailable, never as zero, and expired vulnerability details are reported as needing a re-check, never as safe. It is on by default; turn it off or change the day under Security Shield > Settings > Email alerts, or send one immediately with the dashboard button. Note: WordPress cron runs when the site receives visits, so on a low-traffic site the report can arrive later than 09:00.
+
 = Does this replace Wordfence or a firewall? =
 
 No. Version 1 focuses on login protection, hardening, integrity checks and alerts. It is not a full web application firewall and does not remove malware.
@@ -96,6 +101,9 @@ The vulnerability check contacts the WPScan API (https://wpscan.com/api/v3/) whe
 Country blocking contacts the ipapi.co API (https://ipapi.co/) only when country blocking is enabled, a login is attempted, and no Cloudflare CF-IPCountry header is present. Only the visitor's IP address is sent, in the request URL over HTTPS, to https://ipapi.co/{ip}/country/ ; the plain-text two-letter country code returned is cached on this site for 24 hours. Private/reserved IP addresses are never sent. If the lookup fails, the login is allowed. ipapi.co privacy policy: https://ipapi.co/privacy/ Terms of service: https://ipapi.co/terms/
 
 == Upgrade Notice ==
+
+= 1.1.0 =
+Adds a weekly email security report, ON by default (Mondays 09:00 site time, to the alert recipient). It summarises data already stored on your site and contacts no external service. Turn it off or change the day under Security Shield > Settings > Email alerts.
 
 = 1.0.0 =
 First stable release. Stored WPScan vulnerability details now expire and are deleted 24 hours after fetching (component then shows as not verified until re-checked, never as safe). No settings changes; safe to upgrade in place. Keep a current backup, as with any security plugin update.
@@ -119,6 +127,9 @@ Adds optional TOTP two-factor authentication (off by default). Test enrolment an
 QA build. Tested on local WordPress 7.2 and with Plugin Check.
 
 == Changelog ==
+
+= 1.1.0 =
+* New weekly email security report (a new feature, so 1.1.0 rather than 1.1.1): plain-text summary of the last 7 days sent via WP-Cron at 09:00 site time on a chosen day (Monday default) to the existing alert recipient, using the core weekly recurrence. On by default like email alerts; disable or change the day under Settings > Email alerts, or send one now from the dashboard (capability + nonce). Content comes only from stored state — activity-log counts (one bounded prepared GROUP BY query; unavailable rather than zero when the log is off), current lockouts, last file-integrity result, vulnerability status respecting the 24-hour details expiry (expired = re-check needed, never safe), last database-check summary, and administrator two-factor counts (no usernames). Action items appear only for real stored issues; no score or grade. No scans are triggered and no external service is contacted. Send success/failure is recorded in the activity log; last-sent time is shown on the dashboard card and settings. Note WP-Cron depends on site visits, so low-traffic sites may receive it late.
 
 = 1.0.0 =
 * First stable release, bringing together all modules: login protection with IP+username lockouts and allowlist; login IP & country blocking; safe reversible hardening; activity log with secret redaction; core file-integrity checks against official WordPress.org checksums; optional WPScan vulnerability check with your own token; throttled email alerts; TOTP two-factor authentication with locally generated QR code and recovery codes; database health check with conservative manual cleanup; honest dashboard with no invented security score.

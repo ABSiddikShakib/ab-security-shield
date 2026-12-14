@@ -463,3 +463,38 @@ function wp_doing_ajax() {
 function delete_metadata( $type, $id, $key, $value = '', $delete_all = false ) {
 	return true;
 }
+
+function get_users( $args = array() ) {
+	$users = $GLOBALS['abss_test_users'];
+	if ( isset( $args['role'] ) ) {
+		$users = array_values(
+			array_filter(
+				$users,
+				static function ( $user ) use ( $args ) {
+					return isset( $user->roles ) && in_array( $args['role'], (array) $user->roles, true );
+				}
+			)
+		);
+	}
+	if ( isset( $args['fields'] ) && array( 'ID' ) === $args['fields'] ) {
+		return array_map(
+			static function ( $user ) {
+				return (object) array( 'ID' => $user->ID );
+			},
+			$users
+		);
+	}
+	return $users;
+}
+
+function wp_timezone() {
+	$name = get_option( 'timezone_string', '' );
+	if ( is_string( $name ) && '' !== $name ) {
+		try {
+			return new DateTimeZone( $name );
+		} catch ( Exception $e ) {
+			return new DateTimeZone( 'UTC' );
+		}
+	}
+	return new DateTimeZone( 'UTC' );
+}

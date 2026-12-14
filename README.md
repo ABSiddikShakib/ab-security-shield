@@ -2,7 +2,7 @@
 
 Lightweight WordPress security plugin for small business and WooCommerce sites, by [AB Siddik Shakib](https://absiddikshakib.com/).
 
-> **Status: 1.0.0.** Tested on a local WordPress 7.2 install (including WooCommerce and Elementor) and with the official Plugin Check tool. As with any security plugin, test on staging first and keep a current backup.
+> **Status: 1.1.0.** Tested on a local WordPress 7.2 install (including WooCommerce and Elementor) and with the official Plugin Check tool. As with any security plugin, test on staging first and keep a current backup.
 
 ## Features
 
@@ -13,6 +13,7 @@ Lightweight WordPress security plugin for small business and WooCommerce sites, 
 - **Vulnerability check** — plugins, themes and core checked against the WPScan database using the site owner's own API token (off by default; free plan is non-commercial and quota-limited, so checks rotate). Not-checked is never reported as safe.
 - **Activity log** — security events with secret redaction; settings changes logged by key name only.
 - **Email alerts** — lockouts, integrity issues, vulnerabilities and new-IP admin logins, throttled with a daily cap and suppression summaries.
+- **Weekly security report** — plain-text 7-day summary emailed via WP-Cron (chosen day, 09:00 site time, on by default) to the alert recipient, built only from stored state: login activity, integrity/vulnerability/database status, admin 2FA counts, action items only for real issues, no score. Log-off counts reported unavailable, expired vulnerability details as re-check needed.
 - **Two-factor authentication** — TOTP authenticator codes with a locally generated QR code (secret never leaves the site), encrypted secrets, replay protection and hashed single-use recovery codes.
 - **Database check & cleanup** — read-only health checks (prefix, autoloaded options, expired transients, revisions, spam, orphaned meta, size) and conservative manual cleanup, batched with hard limits and backup warnings. Never automatic; never changes the prefix, deletes users/options or truncates tables.
 - **Honest dashboard** — real configured state per module, no invented security score.

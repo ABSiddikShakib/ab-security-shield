@@ -30,7 +30,7 @@ function check( $label, $condition ) {
 // Bootstrap the plugin exactly as WordPress would include it.
 require dirname( __DIR__, 2 ) . '/ab-security-shield.php';
 
-check( 'version constant defined', defined( 'ABSS_VERSION' ) && '1.0.0' === ABSS_VERSION );
+check( 'version constant defined', defined( 'ABSS_VERSION' ) && '1.1.0' === ABSS_VERSION );
 check( 'activation hook registered', isset( $GLOBALS['abss_test_hooks']['activation'] ) );
 check( 'deactivation hook registered', isset( $GLOBALS['abss_test_hooks']['deactivation'] ) );
 check( 'plugins_loaded hook registered', isset( $GLOBALS['abss_test_hooks']['plugins_loaded'] ) );
@@ -47,14 +47,14 @@ check( 'admin_init hook registered in admin', isset( $GLOBALS['abss_test_hooks']
 // Activation stores defaults + version.
 call_user_func( $GLOBALS['abss_test_hooks']['activation'] );
 check( 'activation stores settings', is_array( get_option( 'abss_settings' ) ) );
-check( 'activation stores version', '1.0.0' === get_option( 'abss_version' ) );
+check( 'activation stores version', '1.1.0' === get_option( 'abss_version' ) );
 check( 'activation creates login table via dbDelta', count( $GLOBALS['abss_test_dbdelta'] ) >= 1 && false !== strpos( $GLOBALS['abss_test_dbdelta'][0], 'wp_abss_login_attempts' ) );
 check( 'activation stores db version', 2 === (int) get_option( 'abss_db_version' ) );
 check( 'activity log table created via dbDelta', false !== strpos( implode( ' ', $GLOBALS['abss_test_dbdelta'] ), 'wp_abss_activity_log' ) );
 
 // Deactivation clears cron/transients but keeps settings.
 call_user_func( $GLOBALS['abss_test_hooks']['deactivation'] );
-check( 'deactivation clears cron hooks', 4 === count( $GLOBALS['abss_test_cleared'] ) );
+check( 'deactivation clears cron hooks', 5 === count( $GLOBALS['abss_test_cleared'] ) );
 check( 'deactivation clears transients', 2 === count( $GLOBALS['abss_test_transients'] ) );
 check( 'deactivation keeps settings', is_array( get_option( 'abss_settings' ) ) );
 
