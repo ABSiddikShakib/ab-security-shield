@@ -47,7 +47,7 @@ class DashboardPage {
 
 			<div class="notice notice-warning">
 				<p>
-					<strong><?php echo esc_html__( 'Pre-release build — all modules are active: login protection, hardening, activity log, file integrity, vulnerability check, email alerts and two-factor authentication.', 'ab-security-shield' ); ?></strong>
+					<strong><?php echo esc_html__( 'Pre-release build — all modules are active: login protection, IP/country blocking, hardening, activity log, file integrity, vulnerability check, email alerts and two-factor authentication.', 'ab-security-shield' ); ?></strong>
 					<?php echo esc_html__( 'This dashboard shows how the plugin is configured. Each module switches on in its build phase, listed on its card. Do not rely on this build to protect a live site yet.', 'ab-security-shield' ); ?>
 				</p>
 			</div>
@@ -163,6 +163,17 @@ class DashboardPage {
 					),
 			),
 			array(
+				'label'       => __( 'Login IP & country blocking', 'ab-security-shield' ),
+				'configured'  => ! LoginProtection::is_bypassed()
+					&& ( ! empty( $settings['ip_blocklist'] )
+						|| ( (bool) $settings['country_block_enabled'] && ! empty( $settings['blocked_countries'] ) ) ),
+				'active'      => true,
+				'phase'       => 10,
+				'section'     => 'ip_blocking',
+				'description' => __( 'Rejects login attempts from blocklisted IPs/CIDR ranges or blocked countries. Browsing and WooCommerce checkout are never blocked.', 'ab-security-shield' ),
+				'detail'      => $this->ip_blocking_detail( $settings ),
+			),
+			array(
 				'label'       => __( 'Hardening', 'ab-security-shield' ),
 				'configured'  => $hardening_selected > 0,
 				'active'      => true,
@@ -235,6 +246,33 @@ class DashboardPage {
 						: __( 'Optional per user.', 'ab-security-shield' ) )
 					: __( 'Switched off. Enable it in settings, then enrol from your profile.', 'ab-security-shield' ),
 			),
+		);
+	}
+
+	/**
+	 * IP/country blocking card detail.
+	 *
+	 * @param array<string,mixed> $settings Current settings.
+	 * @return string
+	 */
+	private function ip_blocking_detail( array $settings ) {
+		if ( LoginProtection::is_bypassed() ) {
+			return __( 'Bypassed by the ABSS_DISABLE_LOGIN_PROTECTION constant in wp-config.php.', 'ab-security-shield' );
+		}
+
+		$ip_rules  = count( (array) $settings['ip_blocklist'] );
+		$countries = count( (array) $settings['blocked_countries'] );
+
+		if ( 0 === $ip_rules && ! $settings['country_block_enabled'] ) {
+			return __( 'Off: no IP rules and country blocking is disabled.', 'ab-security-shield' );
+		}
+
+		return sprintf(
+			/* translators: 1: IP rule count, 2: country blocking on/off, 3: blocked country count. */
+			__( '%1$d IP/CIDR rule(s). Country blocking %2$s (%3$d countr(ies) listed). Allowlisted IPs are exempt.', 'ab-security-shield' ),
+			$ip_rules,
+			$settings['country_block_enabled'] ? __( 'on', 'ab-security-shield' ) : __( 'off', 'ab-security-shield' ),
+			$countries
 		);
 	}
 

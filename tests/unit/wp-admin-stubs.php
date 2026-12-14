@@ -214,6 +214,16 @@ class WP_Error {
 	}
 }
 
+$GLOBALS['abss_test_filter_values'] = array();
+
+function apply_filters( $hook, $value, ...$args ) {
+	if ( array_key_exists( $hook, $GLOBALS['abss_test_filter_values'] ) ) {
+		$override = $GLOBALS['abss_test_filter_values'][ $hook ];
+		return is_callable( $override ) ? call_user_func_array( $override, array_merge( array( $value ), $args ) ) : $override;
+	}
+	return $value;
+}
+
 function add_filter( $hook, $callback, $priority = 10, $accepted_args = 1 ) {
 	$GLOBALS['abss_test_filters'][ $hook ][] = array(
 		'callback' => $callback,

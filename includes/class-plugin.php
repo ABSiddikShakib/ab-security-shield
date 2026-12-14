@@ -51,6 +51,7 @@ class Plugin {
 	 */
 	public function run() {
 		( new LoginProtection() )->register();
+		( new IpBlocking() )->register();
 		( new Hardening() )->register();
 		( new ActivityLog() )->register();
 		( new FileIntegrity() )->register();

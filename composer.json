@@ -4,7 +4,7 @@
             "dealerdirect/phpcodesniffer-composer-installer": true
         }
     },
-    "description": "Lightweight WordPress security plugin: login protection, hardening, file integrity, vulnerability alerts, activity log.",
+    "description": "Lightweight WordPress security plugin: login protection, IP/country blocking, hardening, file integrity, vulnerability alerts, activity log, email alerts, two-factor authentication.",
     "license": "GPL-2.0-or-later",
     "name": "absiddikshakib/ab-security-shield",
     "require": {
@@ -18,7 +18,7 @@
     },
     "scripts": {
         "lint": "phpcs",
-        "test": "php tests/unit/settings-sanitize-test.php && php tests/unit/smoke-test.php && php tests/unit/admin-ui-test.php && php tests/unit/login-protection-test.php && php tests/unit/login-bypass-test.php && php tests/unit/hardening-test.php && php tests/unit/activity-log-test.php && php tests/unit/file-integrity-test.php && php tests/unit/vulnerability-test.php && php tests/unit/email-alerts-test.php && php tests/unit/two-factor-test.php"
+        "test": "php tests/unit/settings-sanitize-test.php && php tests/unit/smoke-test.php && php tests/unit/admin-ui-test.php && php tests/unit/login-protection-test.php && php tests/unit/login-bypass-test.php && php tests/unit/hardening-test.php && php tests/unit/activity-log-test.php && php tests/unit/file-integrity-test.php && php tests/unit/vulnerability-test.php && php tests/unit/email-alerts-test.php && php tests/unit/two-factor-test.php && php tests/unit/ip-blocking-test.php"
     },
     "type": "wordpress-plugin"
 }

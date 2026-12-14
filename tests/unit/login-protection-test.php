@@ -68,7 +68,9 @@ Settings::update(
 	)
 );
 
-$now        = strtotime( '2026-12-12 10:00:00 UTC' );
+// Relative to real time: the lockouts page reads the real clock,
+// so a fixed date would expire and fail days later.
+$now        = time();
 $protection = new LoginProtection(
 	static function () use ( &$now ) {
 		return $now;

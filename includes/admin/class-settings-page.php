@@ -12,6 +12,7 @@
 
 namespace ABSecurityShield\Admin;
 
+use ABSecurityShield\IpBlocking;
 use ABSecurityShield\Settings;
 
 defined( 'ABSPATH' ) || exit;
@@ -160,7 +161,7 @@ class SettingsPage {
 			<hr />
 
 			<h2><?php echo esc_html__( 'Reset', 'ab-security-shield' ); ?></h2>
-			<p><?php echo esc_html__( 'Restore every setting to the safe defaults. This also clears the saved vulnerability API key and the IP allowlist.', 'ab-security-shield' ); ?></p>
+			<p><?php echo esc_html__( 'Restore every setting to the safe defaults. This also clears the saved vulnerability API key, the IP allowlist and the IP/country blocklists.', 'ab-security-shield' ); ?></p>
 			<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
 				<input type="hidden" name="action" value="abss_reset_settings" />
 				<?php wp_nonce_field( 'abss_reset_settings' ); ?>
@@ -171,7 +172,7 @@ class SettingsPage {
 					'submit',
 					true,
 					array(
-						'data-confirm' => __( 'Reset all Security Shield settings to safe defaults? The saved API key and IP allowlist will be cleared.', 'ab-security-shield' ),
+						'data-confirm' => __( 'Reset all Security Shield settings to safe defaults? The saved API key, IP allowlist and IP/country blocklists will be cleared.', 'ab-security-shield' ),
 					)
 				);
 				?>
@@ -251,6 +252,19 @@ class SettingsPage {
 				<?php
 				break;
 
+			case 'text':
+				?>
+				<input
+					type="text"
+					id="<?php echo esc_attr( $id ); ?>"
+					name="<?php echo esc_attr( $name ); ?>"
+					value="<?php echo esc_attr( implode( ', ', (array) $value ) ); ?>"
+					class="regular-text code"
+					autocomplete="off"
+				/>
+				<?php
+				break;
+
 			case 'email':
 				?>
 				<input
@@ -307,27 +321,31 @@ class SettingsPage {
 	 */
 	private function sections() {
 		return array(
-			'login'      => array(
+			'login'       => array(
 				'title' => __( 'Login protection', 'ab-security-shield' ),
 				'intro' => __( 'Active. Failed logins are counted per IP address plus username; allowlisted IPs are never locked out. Emergency bypass: define ABSS_DISABLE_LOGIN_PROTECTION as true in wp-config.php.', 'ab-security-shield' ),
 			),
-			'hardening'  => array(
+			'ip_blocking' => array(
+				'title' => __( 'Login IP & country blocking', 'ab-security-shield' ),
+				'intro' => __( 'Blocks login attempts only — visitors and WooCommerce customers can still browse and buy. Allowlisted IPs are always exempt. Country blocking is off by default: without a Cloudflare country header, the login IP address is sent to ipapi.co to detect its country (cached 24 hours); unknown countries are never blocked. Emergency bypass: ABSS_DISABLE_LOGIN_PROTECTION in wp-config.php also disables this blocking.', 'ab-security-shield' ),
+			),
+			'hardening'   => array(
 				'title' => __( 'Hardening', 'ab-security-shield' ),
 				'intro' => __( 'Active. Safe options are on by default; risky options are off and marked with a warning. Every toggle reverses on the next request after you switch it off.', 'ab-security-shield' ),
 			),
-			'scans'      => array(
+			'scans'       => array(
 				'title' => __( 'Scans', 'ab-security-shield' ),
 				'intro' => __( 'File integrity and the vulnerability check are active. The vulnerability check uses your own WPScan API token: the free plan allows 25 requests per day for non-commercial use, so checks rotate through components. Business/client sites need a paid WPScan plan — check their terms.', 'ab-security-shield' ),
 			),
-			'alerts'     => array(
+			'alerts'      => array(
 				'title' => __( 'Email alerts', 'ab-security-shield' ),
 				'intro' => __( 'Active. Alerts cover login lockouts, file integrity issues, known vulnerabilities and administrator logins from new IP addresses. Repeat alerts are throttled and capped daily; suppressed events are counted and summarised in the next alert. Send a test email from the dashboard.', 'ab-security-shield' ),
 			),
-			'two_factor' => array(
+			'two_factor'  => array(
 				'title' => __( 'Two-factor authentication', 'ab-security-shield' ),
 				'intro' => __( 'Authenticator-app (TOTP) codes entered on the login form. Users enrol from their profile screen; recovery codes are issued at enrolment. Application passwords are not challenged. Off by default.', 'ab-security-shield' ),
 			),
-			'log'        => array(
+			'log'         => array(
 				'title' => __( 'Activity log', 'ab-security-shield' ),
 				'intro' => __( 'Active. Passwords, tokens, cookies and API keys are never logged. Entries older than the retention period are deleted daily.', 'ab-security-shield' ),
 			),
@@ -357,7 +375,12 @@ class SettingsPage {
 	 * @return array<int,array<string,mixed>>
 	 */
 	private function fields() {
-		$current_ip = $this->current_ip();
+		$current_ip   = $this->current_ip();
+		$self_blocked = '' !== $current_ip && ( new IpBlocking() )->ip_is_blocklisted( $current_ip );
+		$cf_country   = IpBlocking::cloudflare_country();
+		$country_warn = null !== $cf_country
+			&& (bool) Settings::get( 'country_block_enabled', false )
+			&& in_array( $cf_country, (array) Settings::get( 'blocked_countries', array() ), true );
 
 		return array(
 			// Login.
@@ -399,6 +422,43 @@ class SettingsPage {
 						$current_ip
 					)
 					: __( 'One IP address per line. Allowlisted IPs are never locked out.', 'ab-security-shield' ),
+			),
+
+			// Login IP & country blocking.
+			array(
+				'key'         => 'ip_blocklist',
+				'section'     => 'ip_blocking',
+				'type'        => 'textarea',
+				'label'       => __( 'IP blocklist', 'ab-security-shield' ),
+				'description' => $self_blocked
+					? sprintf(
+						/* translators: %s: the admin's current IP address. */
+						__( 'WARNING: your current IP %s matches the blocklist. You are only still signed in because allowlisted IPs are exempt or your session already exists — add your IP to the allowlist before saving, or you may lock yourself out. One IP address or CIDR range per line (e.g. 203.0.113.10 or 203.0.113.0/24). Invalid entries are removed on save.', 'ab-security-shield' ),
+						$current_ip
+					)
+					: __( 'One IP address or CIDR range per line (e.g. 203.0.113.10, 203.0.113.0/24, 2001:db8::/32). Login attempts from these addresses are rejected; browsing is unaffected. Invalid entries are removed on save. Allowlisted IPs are always exempt.', 'ab-security-shield' ),
+			),
+			array(
+				'key'            => 'country_block_enabled',
+				'section'        => 'ip_blocking',
+				'type'           => 'checkbox',
+				'label'          => __( 'Country blocking', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Block logins from the countries below', 'ab-security-shield' ),
+				'description'    => __( 'Country is read from the Cloudflare CF-IPCountry header when present (only trustworthy behind Cloudflare); otherwise the login IP is sent to ipapi.co over HTTPS and the result cached for 24 hours. If the country cannot be detected, the login is allowed. Add your own IP to the allowlist first.', 'ab-security-shield' ),
+				'warning'        => __( 'Country blocking can lock out real admins who travel or use a VPN, and IP-to-country data is approximate. Make sure your current IP is on the allowlist before enabling.', 'ab-security-shield' ),
+			),
+			array(
+				'key'         => 'blocked_countries',
+				'section'     => 'ip_blocking',
+				'type'        => 'text',
+				'label'       => __( 'Blocked countries', 'ab-security-shield' ),
+				'description' => $country_warn
+					? sprintf(
+						/* translators: %s: detected country code. */
+						__( 'WARNING: your detected country (%s, from the Cloudflare header) is in the blocked list. Add your IP to the allowlist or remove the country before relying on this. Two-letter country codes, comma separated (e.g. RU, CN).', 'ab-security-shield' ),
+						$cf_country
+					)
+					: __( 'Two-letter ISO country codes, comma separated (e.g. RU, CN). Only used when country blocking is on. Invalid codes are removed on save.', 'ab-security-shield' ),
 			),
 
 			// Hardening — safe defaults.

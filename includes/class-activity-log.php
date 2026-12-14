@@ -68,6 +68,7 @@ class ActivityLog {
 			'failed_login'                  => __( 'Failed login', 'ab-security-shield' ),
 			'lockout_created'               => __( 'Lockout created', 'ab-security-shield' ),
 			'lockout_unlocked'              => __( 'Lockout unlocked', 'ab-security-shield' ),
+			'ip_blocked'                    => __( 'Login blocked by IP/country rule', 'ab-security-shield' ),
 			'user_created'                  => __( 'User created', 'ab-security-shield' ),
 			'user_deleted'                  => __( 'User deleted', 'ab-security-shield' ),
 			'user_role_changed'             => __( 'User role changed', 'ab-security-shield' ),
@@ -293,7 +294,9 @@ class ActivityLog {
 	 * @return void
 	 */
 	public function log_failed_login( $username, $error = null ) {
-		if ( is_object( $error ) && method_exists( $error, 'get_error_code' ) && 'abss_login_locked' === $error->get_error_code() ) {
+		if ( is_object( $error ) && method_exists( $error, 'get_error_code' ) && in_array( $error->get_error_code(), array( 'abss_login_locked', IpBlocking::ERROR_CODE ), true ) ) {
+			// Lockouts and IP/country blocks log their own
+			// throttled events; per-retry entries would flood.
 			return;
 		}
 

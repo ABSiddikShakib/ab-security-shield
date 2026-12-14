@@ -75,6 +75,15 @@ class Settings {
 			'alerts_email'                       => '',
 			'alerts_throttle_minutes'            => 60,
 
+			// Login IP & country blocking (Phase 10). Country
+			// blocking is off by default: it can lock out real
+			// admins travelling or behind a VPN, and (without a
+			// Cloudflare country header) sends the login IP to
+			// ipapi.co. The blocklist is empty by default.
+			'ip_blocklist'                       => array(),
+			'country_block_enabled'              => false,
+			'blocked_countries'                  => array(),
+
 			// Two-factor authentication (Phase 9). Off by default:
 			// enabling adds a code field to the login form.
 			'two_factor_enabled'                 => false,
@@ -184,6 +193,7 @@ class Settings {
 			'alerts_enabled',
 			'two_factor_enabled',
 			'two_factor_require_admins',
+			'country_block_enabled',
 		);
 
 		foreach ( $booleans as $key ) {
@@ -199,6 +209,14 @@ class Settings {
 
 		$output['login_allowlist'] = self::sanitize_ip_list(
 			isset( $input['login_allowlist'] ) ? $input['login_allowlist'] : array()
+		);
+
+		$output['ip_blocklist'] = self::sanitize_ip_cidr_list(
+			isset( $input['ip_blocklist'] ) ? $input['ip_blocklist'] : array()
+		);
+
+		$output['blocked_countries'] = self::sanitize_country_list(
+			isset( $input['blocked_countries'] ) ? $input['blocked_countries'] : array()
 		);
 
 		$output['hardening_frame_options'] = self::sanitize_enum(
@@ -296,5 +314,104 @@ class Settings {
 		}
 
 		return array_values( array_unique( $ips ) );
+	}
+
+	/**
+	 * Sanitise a list of IP addresses and CIDR ranges (IPv4 and
+	 * IPv6). Invalid entries and duplicates are removed. A CIDR
+	 * prefix must fit the address family: /0-/32 for IPv4,
+	 * /0-/128 for IPv6.
+	 *
+	 * @param mixed $value Raw value: array, or newline/comma separated string.
+	 * @return string[] Valid, unique IPs and CIDR ranges.
+	 */
+	private static function sanitize_ip_cidr_list( $value ) {
+		if ( is_string( $value ) ) {
+			$value = preg_split( '/[\s,]+/', $value );
+		}
+
+		if ( ! is_array( $value ) ) {
+			return array();
+		}
+
+		$rules = array();
+
+		foreach ( $value as $candidate ) {
+			if ( ! is_string( $candidate ) ) {
+				continue;
+			}
+
+			$candidate = trim( $candidate );
+
+			if ( '' !== $candidate && self::is_valid_ip_or_cidr( $candidate ) ) {
+				$rules[] = $candidate;
+			}
+		}
+
+		return array_values( array_unique( $rules ) );
+	}
+
+	/**
+	 * Whether a string is a valid IP address or CIDR range.
+	 *
+	 * @param string $candidate Candidate rule.
+	 * @return bool
+	 */
+	private static function is_valid_ip_or_cidr( $candidate ) {
+		if ( false === strpos( $candidate, '/' ) ) {
+			return false !== filter_var( $candidate, FILTER_VALIDATE_IP );
+		}
+
+		$parts = explode( '/', $candidate );
+
+		if ( 2 !== count( $parts ) || ! ctype_digit( $parts[1] ) ) {
+			return false;
+		}
+
+		$is_v6 = false !== filter_var( $parts[0], FILTER_VALIDATE_IP, FILTER_FLAG_IPV6 );
+		$is_v4 = false !== filter_var( $parts[0], FILTER_VALIDATE_IP, FILTER_FLAG_IPV4 );
+
+		if ( ! $is_v4 && ! $is_v6 ) {
+			return false;
+		}
+
+		$prefix = (int) $parts[1];
+
+		return $prefix >= 0 && $prefix <= ( $is_v6 ? 128 : 32 );
+	}
+
+	/**
+	 * Sanitise a list of ISO 3166-1 alpha-2 country codes.
+	 * Codes are uppercased, format-validated and deduplicated.
+	 * Format only: a well-formed code for a non-existent country
+	 * simply never matches a detected country.
+	 *
+	 * @param mixed $value Raw value: array, or comma/space separated string.
+	 * @return string[] Valid, unique uppercase country codes.
+	 */
+	private static function sanitize_country_list( $value ) {
+		if ( is_string( $value ) ) {
+			$value = preg_split( '/[\s,]+/', $value );
+		}
+
+		if ( ! is_array( $value ) ) {
+			return array();
+		}
+
+		$codes = array();
+
+		foreach ( $value as $candidate ) {
+			if ( ! is_string( $candidate ) ) {
+				continue;
+			}
+
+			$candidate = strtoupper( trim( $candidate ) );
+
+			if ( 1 === preg_match( '/^[A-Z]{2}$/', $candidate ) ) {
+				$codes[] = $candidate;
+			}
+		}
+
+		return array_values( array_unique( $codes ) );
 	}
 }

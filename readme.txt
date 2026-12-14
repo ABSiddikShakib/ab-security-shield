@@ -4,7 +4,7 @@ Tags: security, login protection, hardening, file integrity, activity log
 Requires at least: 6.5
 Tested up to: 7.2
 Requires PHP: 8.1
-Stable tag: 0.11.1
+Stable tag: 0.12.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -15,13 +15,14 @@ Lightweight WordPress security: login protection, safe hardening, file integrity
 AB Security Shield is a lightweight security plugin for small business and WooCommerce sites:
 
 * Login protection with lockouts and an IP allowlist.
+* Login IP & country blocking: reject login attempts from blocklisted IPs/CIDR ranges or blocked countries (browsing and WooCommerce checkout are never blocked).
 * Safe, reversible hardening toggles.
 * WordPress core file integrity checks against official checksums.
 * Known-vulnerability alerts for plugins and themes (optional, uses your own API key).
 * Activity log and throttled email alerts for serious events.
 * Optional authenticator-app two-factor authentication (TOTP) with recovery codes.
 
-**Current status: 0.11.1 is a pre-release build.** All MVP modules are active. It has been tested on a local WordPress 7.2 install (activation, login lockout, hardening headers/enumeration blocks, activity log, file-integrity scan including modified-file detection, and every admin screen) and checked with the official Plugin Check tool. It has also been tested locally with WooCommerce and Elementor active. It has not yet been tested on shared hosting or behind a CDN — test on staging before relying on it for a live site.
+**Current status: 0.12.0 is a pre-release build.** All MVP modules are active. It has been tested on a local WordPress 7.2 install (activation, login lockout, hardening headers/enumeration blocks, activity log, file-integrity scan including modified-file detection, and every admin screen) and checked with the official Plugin Check tool. It has also been tested locally with WooCommerce and Elementor active. It has not yet been tested on shared hosting or behind a CDN — test on staging before relying on it for a live site.
 
 Single-site installs only. Multisite is not supported in v1.
 
@@ -34,7 +35,7 @@ Single-site installs only. Multisite is not supported in v1.
 == Screenshots ==
 
 1. Dashboard: honest module checklist with real configured state — no invented security score.
-2. Settings: login protection, hardening, scans, alerts, two-factor and activity log sections with risky-toggle warnings.
+2. Settings: login protection, IP/country blocking, hardening, scans, alerts, two-factor and activity log sections with risky-toggle warnings.
 3. Activity log: security events with user, IP and description; secrets are never logged.
 4. File integrity: core files checked against official WordPress.org checksums, report only.
 5. Two-factor enrolment on the profile screen with a locally generated QR code and manual setup key.
@@ -44,6 +45,14 @@ Single-site installs only. Multisite is not supported in v1.
 = I am locked out. How do I get back in? =
 
 Lockouts apply to one IP address plus one username and expire automatically. If you can sign in from another IP or another admin account, unlock the pair under Security Shield > Lockouts. Otherwise define `ABSS_DISABLE_LOGIN_PROTECTION` as `true` in `wp-config.php` to bypass login protection, sign in, then remove the constant. Renaming the plugin folder via FTP or your hosting file manager also deactivates the plugin.
+
+= How does login IP & country blocking work, and how do I get back in if I block myself? =
+
+Under Security Shield > Settings > Login IP & country blocking you can list IP addresses or CIDR ranges (IPv4 and IPv6) whose login attempts are always rejected, and optionally block logins from selected countries. Only login attempts are blocked: visitors and WooCommerce customers can still browse, register and check out. Allowlisted IPs are always exempt, so add your own IP to the allowlist before enabling country blocking. Blocked attempts do not count toward lockouts and are logged at most once per IP per hour. If you lock yourself out, sign in from an allowlisted IP or another network and fix the rules, define `ABSS_DISABLE_LOGIN_PROTECTION` as `true` in `wp-config.php` (the same emergency bypass also disables IP/country blocking), remove the rules from the `abss_settings` option in the database, or rename the plugin folder via FTP/hosting file manager.
+
+= Where does the country come from? Is the Cloudflare header trustworthy? =
+
+If your site is behind Cloudflare, the country is read from its CF-IPCountry header and nothing is sent anywhere. That header is only trustworthy when traffic really passes through Cloudflare: if visitors can reach your origin server directly, they can spoof the header to evade country blocking (IP rules are unaffected, and spoofing cannot block anyone else). Without the header, the plugin asks ipapi.co for the login IP's country over HTTPS and caches the answer for 24 hours. IP-to-country data is approximate (VPNs, mobile networks, recent reassignments), and if the country cannot be detected the login is allowed rather than blocked.
 
 = What does hardening change, and can I undo it? =
 
@@ -71,7 +80,7 @@ No. Version 1 focuses on login protection, hardening, integrity checks and alert
 
 == Privacy ==
 
-Login protection stores failed-login IP addresses and usernames; rows are pruned after 7 days. The activity log records security events (logins, lockouts, user/plugin/theme changes, updates, settings changes) with IP addresses and usernames, kept for a configurable retention period (default 30 days, deleted daily, with a hard row cap). Passwords, tokens, cookies and API keys are never logged, and settings changes are logged by key name only, never by value. The vulnerability check, when enabled by the site owner, sends plugin/theme slugs and the WordPress version to WPScan using the site owner's own API token; installed plugin/theme versions are compared on this site and are not sent.
+Login protection stores failed-login IP addresses and usernames; rows are pruned after 7 days. The activity log records security events (logins, lockouts, user/plugin/theme changes, updates, settings changes) with IP addresses and usernames, kept for a configurable retention period (default 30 days, deleted daily, with a hard row cap). Passwords, tokens, cookies and API keys are never logged, and settings changes are logged by key name only, never by value. The vulnerability check, when enabled by the site owner, sends plugin/theme slugs and the WordPress version to WPScan using the site owner's own API token; installed plugin/theme versions are compared on this site and are not sent. Country blocking, when enabled and no Cloudflare country header is present, sends the login visitor's IP address to ipapi.co; the detected country is cached on this site for 24 hours. Blocked login attempts are recorded in the activity log at most once per IP per hour.
 
 == External services ==
 
@@ -79,7 +88,12 @@ File integrity scans contact the WordPress.org core checksums API (https://api.w
 
 The vulnerability check contacts the WPScan API (https://wpscan.com/api/v3/) when enabled with your own API token, manually or daily. Only component slugs (plugin/theme) and the WordPress version are sent, with your token in the Authorization header over HTTPS; installed versions are compared on this site. Responses are cached for 24 hours. The free WPScan plan allows 25 requests per day for non-commercial use; business use needs a paid plan. See wpscan.com for their privacy policy and API terms.
 
+Country blocking contacts the ipapi.co API (https://ipapi.co/) only when country blocking is enabled, a login is attempted, and no Cloudflare CF-IPCountry header is present. Only the visitor's IP address is sent, in the request URL over HTTPS, to https://ipapi.co/{ip}/country/ ; the plain-text two-letter country code returned is cached on this site for 24 hours. Private/reserved IP addresses are never sent. If the lookup fails, the login is allowed. ipapi.co privacy policy: https://ipapi.co/privacy/ Terms of service: https://ipapi.co/terms/
+
 == Upgrade Notice ==
+
+= 0.12.0 =
+Adds login IP & country blocking (IP/CIDR blocklist always available; country blocking off by default). Only login attempts are blocked. Add your own IP to the allowlist before enabling country blocking.
 
 = 0.11.1 =
 Security fix: numeric author enumeration (?author=1) is now blocked before WordPress's canonical redirect, so it no longer leaks the username under pretty permalinks. Update recommended.
@@ -94,6 +108,9 @@ Adds optional TOTP two-factor authentication (off by default). Test enrolment an
 Pre-release QA build. Tested on local WordPress 7.2 and with Plugin Check. Test on staging before live use, especially with WooCommerce/Elementor or behind a CDN.
 
 == Changelog ==
+
+= 0.12.0 =
+* Phase 10 login IP & country blocking: login attempts from blocklisted IPv4/IPv6 addresses and CIDR ranges are rejected with a generic message (authenticate priority 25, after core credential checks and before lockout handling; blocked attempts never count toward lockouts). Optional country blocking (off by default) using the Cloudflare CF-IPCountry header when present, otherwise an ipapi.co lookup of the login IP cached for 24 hours; unknown country or lookup failure always allows the login. Allowlisted IPs are exempt, browsing/WooCommerce are unaffected, blocked attempts are logged throttled (once per IP per hour), and the ABSS_DISABLE_LOGIN_PROTECTION emergency bypass disables this blocking too. Settings section with self-block warnings and a dashboard card added.
 
 = 0.11.1 =
 * 2026-12-12: Fixed author-enumeration leak under pretty permalinks. The numeric ?author=N block now runs on template_redirect at priority 1, before core's redirect_canonical (priority 10), which previously 301-redirected logged-out ?author=1 requests for existing users to /author/<username>/ and leaked the username. Pretty author archives (/author/name/) remain public by design; logged-in users are unaffected.

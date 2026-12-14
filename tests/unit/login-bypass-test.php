@@ -23,6 +23,7 @@ foreach ( $GLOBALS['abss_test_hooks']['plugins_loaded'] as $callback ) {
 
 use ABSecurityShield\Settings;
 use ABSecurityShield\LoginProtection;
+use ABSecurityShield\IpBlocking;
 
 $failures = 0;
 function check( $label, $condition ) {
@@ -52,6 +53,12 @@ $fake_user = (object) array( 'user_login' => 'admin' );
 check(
 	'authentication untouched under bypass',
 	$protection->check_authentication( $fake_user, 'admin', 'pw' ) === $fake_user
+);
+
+Settings::update( array( 'ip_blocklist' => array( '203.0.113.0/24' ) ) );
+check(
+	'IP blocking also bypassed by the constant',
+	( new IpBlocking() )->check_authentication( $fake_user, 'admin', 'pw' ) === $fake_user
 );
 
 echo $failures ? "\n{$failures} failure(s)\n" : "\nAll bypass tests passed.\n";
