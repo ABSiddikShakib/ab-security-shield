@@ -2,8 +2,9 @@
 /**
  * Runs when the plugin is deleted from WordPress.
  *
- * Removes every option, transient, cron job and custom table the
- * plugin created.
+ * Removes every option, transient (including hashed per-IP /
+ * per-component transient rows), cron job, user meta key and
+ * custom table the plugin created.
  *
  * @package ABSecurityShield
  */
@@ -24,15 +25,26 @@ foreach ( array( 'abss_file_integrity_scan', 'abss_file_integrity_continue', 'ab
 	wp_clear_scheduled_hook( $abss_hook );
 }
 
-foreach ( array( 'abss_core_checksums', 'abss_vulnerability_results' ) as $abss_transient ) {
-	delete_transient( $abss_transient );
+// Delete every plugin transient, including hashed per-IP /
+// per-component names (abss_country_<hash>, abss_vuln_<hash>,
+// abss_waf_log_<hash>, ...), by option-name prefix. Patterns
+// are escaped with esc_like() so underscores match literally.
+global $wpdb;
+
+foreach ( array( '_transient_abss_', '_transient_timeout_abss_', '_site_transient_abss_', '_site_transient_timeout_abss_' ) as $abss_prefix ) {
+	// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Deleting this plugin's own transient rows on uninstall; prepared statement.
+	$wpdb->query(
+		$wpdb->prepare(
+			'DELETE FROM %i WHERE option_name LIKE %s',
+			$wpdb->prefix . 'options',
+			$wpdb->esc_like( $abss_prefix ) . '%'
+		)
+	);
 }
 
 foreach ( array( 'abss_2fa_secret', 'abss_2fa_enabled', 'abss_2fa_recovery', 'abss_2fa_last_step', 'abss_2fa_pending_secret', 'abss_2fa_pending_until' ) as $abss_meta_key ) {
 	delete_metadata( 'user', 0, $abss_meta_key, '', true );
 }
-
-global $wpdb;
 
 // Table names are built only from the site prefix plus fixed suffixes
 // owned by this plugin; no user input is involved.

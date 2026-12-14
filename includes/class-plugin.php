@@ -2,10 +2,9 @@
 /**
  * Main plugin class. Wires modules together.
  *
- * Phase 7: bootstrap, translations, admin UI and every MVP
- * module: login protection, hardening, activity log, file
- * integrity, vulnerability check and email alerts.
- * are added in later phases and registered from here.
+ * Bootstrap: registers every module (WAF is registered from
+ * the plugin file so it can inspect at plugins_loaded
+ * priority 1) and the admin UI.
  *
  * @package ABSecurityShield
  */
@@ -50,6 +49,12 @@ class Plugin {
 	 * @return void
 	 */
 	public function run() {
+		// Keep the stored version current across zip upgrades
+		// that never re-run the activation hook.
+		if ( ABSS_VERSION !== get_option( Settings::VERSION_OPTION ) ) {
+			update_option( Settings::VERSION_OPTION, ABSS_VERSION, false );
+		}
+
 		( new LoginProtection() )->register();
 		( new IpBlocking() )->register();
 		( new Hardening() )->register();

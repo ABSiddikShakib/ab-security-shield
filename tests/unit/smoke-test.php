@@ -30,7 +30,7 @@ function check( $label, $condition ) {
 // Bootstrap the plugin exactly as WordPress would include it.
 require dirname( __DIR__, 2 ) . '/ab-security-shield.php';
 
-check( 'version constant defined', defined( 'ABSS_VERSION' ) && '2.0.0' === ABSS_VERSION );
+check( 'version constant defined', defined( 'ABSS_VERSION' ) && '2.0.1' === ABSS_VERSION );
 check( 'activation hook registered', isset( $GLOBALS['abss_test_hooks']['activation'] ) );
 check( 'deactivation hook registered', isset( $GLOBALS['abss_test_hooks']['deactivation'] ) );
 check( 'plugins_loaded hook registered', isset( $GLOBALS['abss_test_hooks']['plugins_loaded'] ) );
@@ -47,18 +47,27 @@ check( 'admin_init hook registered in admin', isset( $GLOBALS['abss_test_hooks']
 // Activation stores defaults + version.
 call_user_func( $GLOBALS['abss_test_hooks']['activation'] );
 check( 'activation stores settings', is_array( get_option( 'abss_settings' ) ) );
-check( 'activation stores version', '2.0.0' === get_option( 'abss_version' ) );
+check( 'activation stores version', '2.0.1' === get_option( 'abss_version' ) );
 check( 'activation creates login table via dbDelta', count( $GLOBALS['abss_test_dbdelta'] ) >= 1 && false !== strpos( $GLOBALS['abss_test_dbdelta'][0], 'wp_abss_login_attempts' ) );
 check( 'activation stores db version', 2 === (int) get_option( 'abss_db_version' ) );
 check( 'activity log table created via dbDelta', false !== strpos( implode( ' ', $GLOBALS['abss_test_dbdelta'] ), 'wp_abss_activity_log' ) );
 
-// Deactivation clears cron/transients but keeps settings.
+// Deactivation clears cron but keeps settings and transients.
 call_user_func( $GLOBALS['abss_test_hooks']['deactivation'] );
 check( 'deactivation clears cron hooks', 5 === count( $GLOBALS['abss_test_cleared'] ) );
-check( 'deactivation clears transients', 2 === count( $GLOBALS['abss_test_transients'] ) );
+check( 'deactivation keeps transients (uninstall removes them)', 0 === count( $GLOBALS['abss_test_transients'] ) );
 check( 'deactivation keeps settings', is_array( get_option( 'abss_settings' ) ) );
 
-// Uninstall removes everything, including dropping plugin tables.
+// Uninstall removes everything, including dropping plugin tables
+// and hashed per-IP/per-component transient rows.
+$GLOBALS['wpdb']->tables['wp_options'] = array(
+	(object) array( 'option_name' => '_transient_abss_country_abc123' ),
+	(object) array( 'option_name' => '_transient_timeout_abss_country_abc123' ),
+	(object) array( 'option_name' => '_transient_abss_waf_log_def456' ),
+	(object) array( 'option_name' => '_site_transient_abss_vuln_ghi789' ),
+	(object) array( 'option_name' => '_transient_other_plugin_keep' ),
+	(object) array( 'option_name' => 'siteurl' ),
+);
 $GLOBALS['wpdb']->queries = array();
 define( 'WP_UNINSTALL_PLUGIN', true );
 require dirname( __DIR__, 2 ) . '/uninstall.php';
@@ -66,11 +75,29 @@ require dirname( __DIR__, 2 ) . '/uninstall.php';
 check( 'uninstall deletes settings', false === get_option( 'abss_settings' ) );
 check( 'uninstall deletes version', false === get_option( 'abss_version' ) );
 check( 'uninstall deletes db version', false === get_option( 'abss_db_version' ) );
-check( 'uninstall drops both plugin tables', 2 === count( $GLOBALS['wpdb']->queries ) );
+$remaining_options = array_map(
+	static function ( $row ) {
+		return $row->option_name;
+	},
+	$GLOBALS['wpdb']->tables['wp_options']
+);
+check(
+	'uninstall deletes hashed plugin transients only',
+	array( '_transient_other_plugin_keep', 'siteurl' ) === array_values( $remaining_options )
+);
+$drop_queries = array_values(
+	array_filter(
+		$GLOBALS['wpdb']->queries,
+		static function ( $query ) {
+			return 0 === stripos( $query, 'DROP TABLE' );
+		}
+	)
+);
+check( 'uninstall drops both plugin tables', 2 === count( $drop_queries ) );
 check(
 	'uninstall drops only prefixed plugin tables',
-	false !== strpos( $GLOBALS['wpdb']->queries[0], 'wp_abss_login_attempts' )
-		&& false !== strpos( $GLOBALS['wpdb']->queries[1], 'wp_abss_activity_log' )
+	false !== strpos( $drop_queries[0], 'wp_abss_login_attempts' )
+		&& false !== strpos( $drop_queries[1], 'wp_abss_activity_log' )
 );
 
 echo $failures ? "\n{$failures} failure(s)\n" : "\nAll smoke tests passed.\n";

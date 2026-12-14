@@ -186,5 +186,42 @@ $before = count( $log->get_events( 1, 50, 'failed_login' ) );
 $log->log_failed_login( 'admin', new WP_Error( IpBlocking::ERROR_CODE, 'blocked' ) );
 check( 'failed-login log skips blocked attempts', $before === count( $log->get_events( 1, 50, 'failed_login' ) ) );
 
+
+// --- M1 regressions (2.0.1): lookup only after password verified ----------
+Settings::update(
+	array(
+		'ip_blocklist'          => array(),
+		'login_allowlist'       => array(),
+		'country_block_enabled' => true,
+		'blocked_countries'     => array( 'RU' ),
+	)
+);
+$_SERVER['REMOTE_ADDR'] = '198.51.100.99';
+unset( $_SERVER['HTTP_CF_IPCOUNTRY'] );
+$GLOBALS['abss_test_remote']       = array( 'code' => 200, 'body' => 'RU' );
+$GLOBALS['abss_test_remote_calls'] = array();
+$wrong = new WP_Error( 'incorrect_password', 'nope' );
+check(
+	'wrong password triggers no country lookup',
+	$blocking->check_authentication( $wrong, 'admin', 'wrong' ) === $wrong
+		&& 0 === count( $GLOBALS['abss_test_remote_calls'] )
+);
+$result = $blocking->check_authentication( $fake_user, 'admin', 'correct' );
+check(
+	'verified password from blocked country rejected after lookup',
+	$result instanceof WP_Error && 1 === count( $GLOBALS['abss_test_remote_calls'] )
+);
+// Negative cache: failure is cached briefly, second call makes no request.
+$GLOBALS['abss_test_remote']       = new WP_Error( 'http_request_failed', 'boom' );
+$GLOBALS['abss_test_remote_calls'] = array();
+check( 'failed lookup unknown (negative cache set)', null === $blocking->country_for_ip( '198.51.100.77' ) );
+check(
+	'negative cache avoids second external call',
+	null === $blocking->country_for_ip( '198.51.100.77' )
+		&& 1 === count( $GLOBALS['abss_test_remote_calls'] )
+);
+$GLOBALS['abss_test_remote'] = null;
+Settings::update( array( 'country_block_enabled' => false ) );
+
 echo $failures ? "\n{$failures} failure(s)\n" : "\nAll IP blocking tests passed.\n";
 exit( $failures ? 1 : 0 );

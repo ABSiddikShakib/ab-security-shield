@@ -19,7 +19,7 @@ defined( 'ABSPATH' ) || exit;
 class Deactivator {
 
 	/**
-	 * Cron hooks used by later phases. Cleared here so deactivating
+	 * Cron hooks used by this plugin. Cleared here so deactivating
 	 * never leaves orphaned scheduled jobs behind.
 	 *
 	 * @var string[]
@@ -33,16 +33,6 @@ class Deactivator {
 	);
 
 	/**
-	 * Transients used by later phases.
-	 *
-	 * @var string[]
-	 */
-	const TRANSIENTS = array(
-		'abss_core_checksums',
-		'abss_vulnerability_results',
-	);
-
-	/**
 	 * Deactivate the plugin.
 	 *
 	 * @return void
@@ -52,8 +42,9 @@ class Deactivator {
 			wp_clear_scheduled_hook( $hook );
 		}
 
-		foreach ( self::TRANSIENTS as $transient ) {
-			delete_transient( $transient );
-		}
+		// Transients and data are deliberately kept on
+		// deactivation (they expire on their own, within 24h);
+		// uninstall.php removes them all, including hashed
+		// per-IP/per-component names.
 	}
 }

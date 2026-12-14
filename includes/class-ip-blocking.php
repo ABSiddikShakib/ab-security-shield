@@ -26,9 +26,13 @@
  *    use it to block anyone else, and IP rules are unaffected).
  * 2. An HTTPS lookup to ipapi.co (https://ipapi.co/{ip}/country/,
  *    plain-text ISO 3166-1 alpha-2 code). Only the visitor IP is
- *    sent, only on a login attempt with country blocking enabled
- *    and no Cloudflare header. Results are cached per IP for
- *    24 hours. Private/reserved IPs are never sent.
+ *    sent, only when country blocking is enabled, no Cloudflare
+ *    header is present, AND the submitted password has already
+ *    verified — unauthenticated attempts never trigger a lookup,
+ *    so attackers cannot use the login form to burn the ipapi.co
+ *    quota or add lookup latency. Results are cached per IP for
+ *    24 hours; lookup failures are negative-cached for 15
+ *    minutes. Private/reserved IPs are never sent.
  *
  * Emergency bypass: the existing ABSS_DISABLE_LOGIN_PROTECTION
  * constant also disables this module (no hooks registered), so a
@@ -39,9 +43,10 @@
 
 namespace ABSecurityShield;
 
+defined( 'ABSPATH' ) || exit;
+
 use WP_Error;
 
-defined( 'ABSPATH' ) || exit;
 
 /**
  * Blocks login attempts by IP/CIDR rule or country.
@@ -60,6 +65,13 @@ class IpBlocking {
 	 * results are kept no longer than a day.
 	 */
 	const COUNTRY_CACHE_TTL = DAY_IN_SECONDS;
+
+	/**
+	 * How long a failed lookup is negative-cached per IP, so a
+	 * service outage cannot turn every login into a fresh
+	 * external request.
+	 */
+	const COUNTRY_FAILURE_CACHE_TTL = 15 * MINUTE_IN_SECONDS;
 
 	/**
 	 * Minimum gap between activity-log entries per blocked IP.
@@ -99,7 +111,13 @@ class IpBlocking {
 			return $user;
 		}
 
-		$reason = $this->block_reason( $ip );
+		// Country detection (and any external lookup) runs only
+		// after core has verified the password: at priority 25 a
+		// user object means the credentials were correct, while
+		// WP_Error/null means they were not. IP blocklist rules
+		// are local and always apply.
+		$password_verified = is_object( $user ) && ! ( $user instanceof WP_Error );
+		$reason            = $this->block_reason( $ip, $password_verified );
 
 		if ( null === $reason ) {
 			return $user;
@@ -117,15 +135,17 @@ class IpBlocking {
 	/**
 	 * Why this IP is blocked, or null when it is not.
 	 *
-	 * @param string $ip Valid visitor IP address.
+	 * @param string $ip                   Valid visitor IP address.
+	 * @param bool   $allow_country_lookup Whether country detection may run
+	 *                                     (only after password verification).
 	 * @return string|null 'ip', 'country:XX', or null when allowed.
 	 */
-	public function block_reason( $ip ) {
+	public function block_reason( $ip, $allow_country_lookup = true ) {
 		if ( $this->ip_is_blocklisted( $ip ) ) {
 			return 'ip';
 		}
 
-		if ( (bool) Settings::get( 'country_block_enabled', false ) ) {
+		if ( $allow_country_lookup && (bool) Settings::get( 'country_block_enabled', false ) ) {
 			$blocked = Settings::get( 'blocked_countries', array() );
 
 			if ( is_array( $blocked ) && ! empty( $blocked ) ) {
@@ -293,10 +313,9 @@ class IpBlocking {
 	 *
 	 * Only public IPs are sent; private/reserved addresses return
 	 * null without any external request. Any failure returns
-	 * null (fail open). Failures are not cached, so a transient
-	 * outage does not disable country blocking for a day — the
-	 * cost is one short-timeout request per login attempt while
-	 * the service is down.
+	 * null (fail open) and is negative-cached for 15 minutes, so
+	 * an outage neither disables country blocking for a day nor
+	 * turns every login into a fresh external request.
 	 *
 	 * @param string $ip Valid visitor IP address.
 	 * @return string|null Country code, or null.
@@ -309,6 +328,11 @@ class IpBlocking {
 		$cache_key = 'abss_country_' . hash( 'sha256', $ip );
 		$cached    = get_transient( $cache_key );
 
+		if ( 'unknown' === $cached ) {
+			// Negative cache: a recent lookup failed.
+			return null;
+		}
+
 		if ( is_string( $cached ) && '' !== $cached ) {
 			return self::valid_country_code( $cached );
 		}
@@ -316,12 +340,13 @@ class IpBlocking {
 		$response = wp_remote_get(
 			'https://ipapi.co/' . rawurlencode( $ip ) . '/country/',
 			array(
-				'timeout'    => 5,
+				'timeout'    => 3,
 				'user-agent' => 'AB Security Shield/' . ABSS_VERSION,
 			)
 		);
 
 		if ( is_wp_error( $response ) || 200 !== (int) wp_remote_retrieve_response_code( $response ) ) {
+			set_transient( $cache_key, 'unknown', self::COUNTRY_FAILURE_CACHE_TTL );
 			return null;
 		}
 
@@ -329,6 +354,8 @@ class IpBlocking {
 
 		if ( null !== $country ) {
 			set_transient( $cache_key, $country, self::COUNTRY_CACHE_TTL );
+		} else {
+			set_transient( $cache_key, 'unknown', self::COUNTRY_FAILURE_CACHE_TTL );
 		}
 
 		return $country;

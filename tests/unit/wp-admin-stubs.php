@@ -296,6 +296,9 @@ $GLOBALS['abss_test_current_user_id'] = 1;
 $GLOBALS['abss_test_cron']            = array();
 $GLOBALS['abss_test_actions_fired']   = array();
 
+if ( ! defined( 'MINUTE_IN_SECONDS' ) ) {
+	define( 'MINUTE_IN_SECONDS', 60 );
+}
 if ( ! defined( 'HOUR_IN_SECONDS' ) ) {
 	define( 'HOUR_IN_SECONDS', 3600 );
 }

@@ -19,19 +19,18 @@
  * Pattern matching can have false positives, which is why
  * monitor mode is the default and block mode is opt-in.
  *
- * False-positive safeguards — never inspected or blocked:
- * administrators (manage_options), logged-in admin-ajax /
- * admin-post requests (covers Elementor editor saves),
- * authenticated REST requests, WooCommerce wc-ajax and Store
- * API endpoints, WooCommerce checkout/cart POST bodies,
- * allowlisted IPs, and password/nonce/token field values
- * (never scanned, never logged).
+ * False-positive safeguards: administrators, allowlisted IPs,
+ * logged-in admin-ajax/admin-post (Elementor saves), authenticated
+ * REST, WooCommerce checkout/cart POST bodies, and password/nonce/
+ * token values are never inspected. Genuine wc-ajax actions (known
+ * names only) and Store API skip POST-body inspection only — URI,
+ * query and user agent are still inspected, so appending
+ * &wc-ajax=x to an attack URL does not exempt it. The core search
+ * parameter (s) is exempt from SQL-injection rules only.
  *
- * Logging is throttled per IP + rule (once per hour) so an
- * attacker cannot flood the activity log; daily monitored /
- * blocked counters are kept separately in one option.
- * Descriptions contain the rule ID and request path only —
- * never query strings, parameter values or secrets.
+ * Logging is throttled per IP + rule (once per hour); daily
+ * counters are kept in one option. Log descriptions contain
+ * rule ID and path only — never values or secrets.
  *
  * Emergency bypass: define ABSS_DISABLE_WAF as true in
  * wp-config.php and no inspection hooks are registered. (The
@@ -45,6 +44,7 @@
 namespace ABSecurityShield;
 
 defined( 'ABSPATH' ) || exit;
+
 
 /**
  * Pattern-based request inspection with monitor/block modes.
@@ -75,6 +75,29 @@ class Waf {
 	 * Days of daily counters retained.
 	 */
 	const STATS_RETENTION_DAYS = 30;
+
+	/**
+	 * WooCommerce wc-ajax actions whose POST bodies are exempt
+	 * from inspection (URI/query/UA still inspected). These are
+	 * the nopriv actions registered by WooCommerce itself
+	 * (WC_AJAX::add_ajax_events); unknown actions get no
+	 * exemption at all.
+	 *
+	 * @var string[]
+	 */
+	const WC_AJAX_BODY_EXEMPT_ACTIONS = array(
+		'get_refreshed_fragments',
+		'apply_coupon',
+		'remove_coupon',
+		'update_shipping_method',
+		'get_cart_totals',
+		'update_order_review',
+		'add_to_cart',
+		'remove_from_cart',
+		'checkout',
+		'get_variation',
+		'get_customer_location',
+	);
 
 	/**
 	 * Clock callback returning a Unix timestamp. Injectable for tests.
@@ -178,9 +201,13 @@ class Waf {
 		$this->record_hit( $hit, $request, $mode );
 
 		if ( 'block' === $mode ) {
+			// Plain English, deliberately untranslated: the WAF
+			// runs at plugins_loaded priority 1, before init, and
+			// translating here triggers WordPress's
+			// _load_textdomain_just_in_time notice.
 			wp_die(
-				esc_html__( 'Your request was blocked by this site\'s security rules. If you believe this is a mistake, please contact the site owner.', 'ab-security-shield' ),
-				esc_html__( 'Forbidden', 'ab-security-shield' ),
+				esc_html( 'Your request was blocked by this site\'s security rules. If you believe this is a mistake, please contact the site owner.' ),
+				esc_html( 'Forbidden' ),
 				array( 'response' => 403 )
 			);
 		}
@@ -237,14 +264,14 @@ class Waf {
 			return null;
 		}
 
-		// WooCommerce AJAX and Store API endpoints are never
-		// inspected: blocking them breaks carts and checkout.
-		if ( false !== strpos( $path, '/wc-ajax/' )
-			|| false !== strpos( $path, '/wp-json/wc/' )
-			|| isset( $request['get']['wc-ajax'] )
-			|| false !== strpos( $uri, 'wc-ajax=' ) ) {
-			return null;
-		}
+		// Genuine WooCommerce wc-ajax / Store API requests skip
+		// POST-body inspection only (blocking their bodies breaks
+		// carts and checkout). URI, query string and user agent
+		// are still inspected, and an unknown wc-ajax action gets
+		// no exemption: appending &wc-ajax=x to an attack URL
+		// must not bypass the WAF.
+		$body_exempt = self::is_genuine_wc_ajax( $path, $request )
+			|| false !== strpos( $path, '/wp-json/wc/' );
 
 		$enabled = $this->enabled_categories();
 
@@ -268,8 +295,9 @@ class Waf {
 			return null;
 		}
 
-		// URI (path + query string).
-		$hit = self::match_rules( self::normalize( $uri ), $body_categories );
+		// URI (path + query string), with the core search
+		// parameter removed for SQLi purposes (see scan_params).
+		$hit = self::match_rules( self::normalize( self::uri_without_search_param( $uri ) ), $body_categories );
 		if ( null !== $hit ) {
 			$hit['source'] = 'uri';
 			return $hit;
@@ -286,6 +314,7 @@ class Waf {
 
 		// POST parameters, except WooCommerce checkout/cart bodies.
 		if ( 'POST' === $method && isset( $request['post'] ) && is_array( $request['post'] )
+			&& ! $body_exempt
 			&& ! self::is_woocommerce_checkout_post( $path, $request['post'] ) ) {
 			$hit = $this->scan_params( $request['post'], $body_categories, true );
 			if ( null !== $hit ) {
@@ -414,7 +443,9 @@ class Waf {
 	private function enabled_categories() {
 		$enabled = array();
 
-		foreach ( array_keys( self::categories() ) as $category ) {
+		// Fixed key list, not categories(): that method translates
+		// labels, which must not happen before init.
+		foreach ( array( 'sqli', 'xss', 'rce', 'lfi', 'scanner' ) as $category ) {
 			if ( (bool) Settings::get( 'waf_rule_' . $category, true ) ) {
 				$enabled[] = $category;
 			}
@@ -469,7 +500,16 @@ class Waf {
 
 		foreach ( $leaves as $leaf ) {
 			$text = $scan_keys ? $leaf['key'] . ' ' . $leaf['value'] : $leaf['value'];
-			$hit  = self::match_rules( self::normalize( $text ), $categories );
+			// Core search parameter: SQLi rules exempt so that
+			// searching for SQL phrases ("union select tutorial")
+			// is not blocked. Trade-off: a payload placed only in
+			// s is not SQLi-inspected; WordPress search itself
+			// parameterises the query, and all other categories
+			// (XSS/RCE/LFI) still apply to the value.
+			$leaf_categories = ( isset( $leaf['top_key'] ) && 's' === $leaf['top_key'] )
+				? array_values( array_diff( $categories, array( 'sqli' ) ) )
+				: $categories;
+			$hit             = self::match_rules( self::normalize( $text ), $leaf_categories );
 
 			if ( null !== $hit ) {
 				return $hit;
@@ -484,10 +524,11 @@ class Waf {
 	 *
 	 * @param array<string,mixed>             $params Parameters.
 	 * @param array<int,array<string,string>> $leaves Collected leaves, by reference.
-	 * @param int                             $depth  Recursion depth.
+	 * @param int                             $depth   Recursion depth.
+	 * @param string|null                     $top_key Top-level parameter name.
 	 * @return void
 	 */
-	private function collect_leaves( array $params, array &$leaves, $depth = 0 ) {
+	private function collect_leaves( array $params, array &$leaves, $depth = 0, $top_key = null ) {
 		if ( $depth > 4 ) {
 			return;
 		}
@@ -504,11 +545,12 @@ class Waf {
 			}
 
 			if ( is_array( $value ) ) {
-				$this->collect_leaves( $value, $leaves, $depth + 1 );
+				$this->collect_leaves( $value, $leaves, $depth + 1, null === $top_key ? $key : $top_key );
 			} elseif ( is_string( $value ) || is_numeric( $value ) ) {
 				$leaves[] = array(
-					'key'   => substr( $key, 0, 100 ),
-					'value' => substr( (string) $value, 0, self::MAX_VALUE_LENGTH ),
+					'key'     => substr( $key, 0, 100 ),
+					'top_key' => null === $top_key ? $key : $top_key,
+					'value'   => substr( (string) $value, 0, self::MAX_VALUE_LENGTH ),
 				);
 			}
 		}
@@ -603,6 +645,64 @@ class Waf {
 	}
 
 	/**
+	 * Whether this is a genuine WooCommerce wc-ajax request:
+	 * a known WooCommerce action name, supplied either as the
+	 * wc-ajax query parameter (how WooCommerce builds its
+	 * endpoint URLs) or as a /wc-ajax/<action>/ path segment.
+	 *
+	 * @param string              $path    Lowercased request path.
+	 * @param array<string,mixed> $request Request data.
+	 * @return bool
+	 */
+	private static function is_genuine_wc_ajax( $path, array $request ) {
+		$action = '';
+
+		if ( isset( $request['get']['wc-ajax'] ) && is_string( $request['get']['wc-ajax'] ) ) {
+			$action = strtolower( trim( $request['get']['wc-ajax'] ) );
+		} elseif ( isset( $request['uri'] ) && is_string( $request['uri'] )
+			&& 1 === preg_match( '/[?&]wc-ajax=([a-z0-9_]+)/i', $request['uri'], $matches ) ) {
+			$action = strtolower( $matches[1] );
+		} elseif ( 1 === preg_match( '#/wc-ajax/([a-z0-9_]+)(?:/|$)#', $path, $matches ) ) {
+			$action = $matches[1];
+		}
+
+		return '' !== $action && in_array( $action, self::WC_AJAX_BODY_EXEMPT_ACTIONS, true );
+	}
+
+	/**
+	 * URI with the core search parameter (s) removed, for
+	 * SQL-injection matching. The value is still inspected by
+	 * the parameter scan for every other category.
+	 *
+	 * @param string $uri Request URI.
+	 * @return string
+	 */
+	private static function uri_without_search_param( $uri ) {
+		$query_pos = strpos( $uri, '?' );
+
+		if ( false === $query_pos ) {
+			return $uri;
+		}
+
+		$path  = substr( $uri, 0, $query_pos );
+		$query = substr( $uri, $query_pos + 1 );
+		$kept  = array();
+
+		foreach ( explode( '&', $query ) as $pair ) {
+			$name = $pair;
+			$eq   = strpos( $pair, '=' );
+			if ( false !== $eq ) {
+				$name = substr( $pair, 0, $eq );
+			}
+			if ( 's' !== urldecode( $name ) ) {
+				$kept[] = $pair;
+			}
+		}
+
+		return empty( $kept ) ? $path : $path . '?' . implode( '&', $kept );
+	}
+
+	/**
 	 * Whether the request targets the REST API.
 	 *
 	 * @param string              $path    Lowercased request path.
@@ -661,29 +761,27 @@ class Waf {
 		$path = self::request_path( isset( $request['uri'] ) ? (string) $request['uri'] : '' );
 		$path = substr( '' !== $path ? $path : '/', 0, 120 );
 
-		$categories = self::categories();
-		$label      = isset( $categories[ $hit['category'] ] ) ? $categories[ $hit['category'] ] : $hit['category'];
+		// Untranslated category key: see wp_die note above.
+		$label = $hit['category'];
 
 		if ( 'block' === $mode ) {
 			$description = sprintf(
-				/* translators: 1: rule ID, 2: category label, 3: request path, 4: IP address. */
-				__( 'WAF blocked request: rule %1$s (%2$s) on path %3$s from IP %4$s.', 'ab-security-shield' ),
+				'WAF blocked request: rule %1$s (%2$s) on path %3$s from IP %4$s.',
 				$hit['rule'],
 				$label,
 				$path,
-				'' !== $ip ? $ip : __( 'unknown', 'ab-security-shield' )
+				'' !== $ip ? $ip : 'unknown'
 			);
-			$event = 'waf_blocked';
+			$event       = 'waf_blocked';
 		} else {
 			$description = sprintf(
-				/* translators: 1: rule ID, 2: category label, 3: request path, 4: IP address. */
-				__( 'WAF monitor: request matching rule %1$s (%2$s) on path %3$s from IP %4$s was allowed (monitor mode).', 'ab-security-shield' ),
+				'WAF monitor: request matching rule %1$s (%2$s) on path %3$s from IP %4$s was allowed (monitor mode).',
 				$hit['rule'],
 				$label,
 				$path,
-				'' !== $ip ? $ip : __( 'unknown', 'ab-security-shield' )
+				'' !== $ip ? $ip : 'unknown'
 			);
-			$event = 'waf_monitored';
+			$event       = 'waf_monitored';
 		}
 
 		( new ActivityLog() )->log(

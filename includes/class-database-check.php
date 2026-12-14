@@ -52,6 +52,36 @@ class DatabaseCheck {
 	const LARGE_COUNT = 1000;
 
 	/**
+	 * Post types whose old auto-drafts may be cleaned up.
+	 * Custom post types are excluded: some plugins park drafts
+	 * in auto-draft status as working data.
+	 *
+	 * @var string[]
+	 */
+	const AUTO_DRAFT_POST_TYPES = array( 'post', 'page', 'product' );
+
+	/**
+	 * Postmeta key prefixes that are never treated as orphaned.
+	 * These belong to WooCommerce orders: under HPOS order IDs
+	 * are not posts, so legacy order meta in postmeta looks
+	 * orphaned while still being live order data.
+	 *
+	 * @var string[]
+	 */
+	const PROTECTED_POSTMETA_PREFIXES = array(
+		'_order_',
+		'_billing_',
+		'_shipping_',
+		'_payment_',
+		'_transaction_',
+		'_customer_',
+		'_cart_',
+		'_recorded_',
+		'_coupons',
+		'_reduced_stock',
+	);
+
+	/**
 	 * Clock override for tests.
 	 *
 	 * @var callable|null
@@ -156,7 +186,7 @@ class DatabaseCheck {
 		$checks['auto_drafts'] = $this->count_check(
 			__( 'Old auto-drafts', 'ab-security-shield' ),
 			$this->count_old_auto_drafts(),
-			__( 'Abandoned auto-draft posts older than 7 days. Recent auto-drafts are never touched.', 'ab-security-shield' ),
+			__( 'Abandoned auto-drafts older than 7 days, for posts, pages and products only. Recent auto-drafts and custom post types are never touched.', 'ab-security-shield' ),
 			'auto_drafts'
 		);
 
@@ -184,7 +214,7 @@ class DatabaseCheck {
 		$checks['orphaned_postmeta'] = $this->count_check(
 			__( 'Orphaned post meta', 'ab-security-shield' ),
 			$this->count_orphans( 'postmeta', 'post_id', 'posts', 'ID' ),
-			__( 'Meta rows whose post no longer exists. Usually left behind by deleted content or removed plugins.', 'ab-security-shield' ),
+			__( 'Meta rows whose post no longer exists. Usually left behind by deleted content or removed plugins. WooCommerce order meta (order/billing/shipping/payment keys) is always excluded: under HPOS those rows belong to orders, not posts.', 'ab-security-shield' ),
 			'orphaned_postmeta',
 			true
 		);
@@ -232,7 +262,7 @@ class DatabaseCheck {
 				? __( 'Table sizes could not be read from this database server, so no size is shown rather than a guessed one.', 'ab-security-shield' )
 				: sprintf(
 					/* translators: %s: largest tables list. */
-					__( 'Total size of tables with this site prefix. Largest tables: %s.', 'ab-security-shield' ),
+					__( 'Total size of this site\'s core, WooCommerce and Security Shield tables (other installs sharing the database are excluded). Largest tables: %s.', 'ab-security-shield' ),
 					$size['largest_text']
 				),
 			'cleanup'     => '',
@@ -536,9 +566,12 @@ class DatabaseCheck {
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Prepared statement.
 		$count = $wpdb->get_var(
 			$wpdb->prepare(
-				'SELECT COUNT(*) FROM %i WHERE post_status = %s AND post_date_gmt < %s',
+				'SELECT COUNT(*) FROM %i WHERE post_status = %s AND post_type IN (%s, %s, %s) AND post_date_gmt < %s',
 				$this->table( 'posts' ),
 				'auto-draft',
+				self::AUTO_DRAFT_POST_TYPES[0],
+				self::AUTO_DRAFT_POST_TYPES[1],
+				self::AUTO_DRAFT_POST_TYPES[2],
 				gmdate( 'Y-m-d H:i:s', $this->now() - ( 7 * DAY_IN_SECONDS ) )
 			)
 		);
@@ -579,6 +612,30 @@ class DatabaseCheck {
 	private function count_orphans( $meta_table, $foreign_key, $parent_table, $parent_key ) {
 		global $wpdb;
 
+		if ( 'postmeta' === $meta_table ) {
+			// Protected WooCommerce order meta keys are excluded
+			// inline (one NOT LIKE per protected prefix).
+			// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- Prepared statement; identifiers are internal fixed strings, values passed as one merged array argument.
+			$count = $wpdb->get_var(
+				$wpdb->prepare(
+					'SELECT COUNT(*) FROM %i AS meta LEFT JOIN %i AS parent ON parent.%i = meta.%i WHERE parent.%i IS NULL AND meta.meta_key NOT LIKE %s AND meta.meta_key NOT LIKE %s AND meta.meta_key NOT LIKE %s AND meta.meta_key NOT LIKE %s AND meta.meta_key NOT LIKE %s AND meta.meta_key NOT LIKE %s AND meta.meta_key NOT LIKE %s AND meta.meta_key NOT LIKE %s AND meta.meta_key NOT LIKE %s AND meta.meta_key NOT LIKE %s',
+					array_merge(
+						array(
+							$this->table( $meta_table ),
+							$this->table( $parent_table ),
+							$parent_key,
+							$foreign_key,
+							$parent_key,
+						),
+						$this->protected_postmeta_patterns()
+					)
+				)
+			);
+
+			// phpcs:enable
+			return max( 0, (int) $count );
+		}
+
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Prepared statement; identifiers are internal fixed strings.
 		$count = $wpdb->get_var(
 			$wpdb->prepare(
@@ -592,6 +649,23 @@ class DatabaseCheck {
 		);
 
 		return max( 0, (int) $count );
+	}
+
+	/**
+	 * Escaped LIKE patterns for protected WooCommerce order
+	 * meta key prefixes, in PROTECTED_POSTMETA_PREFIXES order.
+	 *
+	 * @return string[]
+	 */
+	private function protected_postmeta_patterns() {
+		global $wpdb;
+
+		$patterns = array();
+		foreach ( self::PROTECTED_POSTMETA_PREFIXES as $prefix ) {
+			$patterns[] = $wpdb->esc_like( $prefix ) . '%';
+		}
+
+		return $patterns;
 	}
 
 	/**
@@ -640,9 +714,18 @@ class DatabaseCheck {
 			);
 		}
 
+		// Only count tables this site is known to own: core
+		// tables, this plugin's tables and WooCommerce tables.
+		// A prefix LIKE alone also matches other installs
+		// sharing the database (wp_2_posts, wp_shop_...).
+		$known = $this->known_table_names();
+
 		$total = 0;
 		$parts = array();
 		foreach ( $rows as $row ) {
+			if ( ! isset( $known[ $row->name ] ) ) {
+				continue;
+			}
 			$total += (int) $row->size_bytes;
 			if ( count( $parts ) < 5 ) {
 				$parts[] = $row->name . ' (' . self::format_bytes( (int) $row->size_bytes ) . ')';
@@ -663,6 +746,75 @@ class DatabaseCheck {
 			'total_bytes'  => $total,
 			'largest_text' => implode( ', ', $parts ),
 		);
+	}
+
+	/**
+	 * Table names belonging to this site: WordPress core
+	 * tables, this plugin's tables and known WooCommerce
+	 * tables, all with this site's prefix.
+	 *
+	 * @return array<string,bool> Set of table names.
+	 */
+	private function known_table_names() {
+		global $wpdb;
+
+		$suffixes = array(
+			// This plugin.
+			'abss_login_attempts',
+			'abss_activity_log',
+			// WooCommerce (incl. HPOS).
+			'woocommerce_order_items',
+			'woocommerce_order_itemmeta',
+			'woocommerce_tax_rates',
+			'woocommerce_tax_rate_locations',
+			'woocommerce_shipping_zones',
+			'woocommerce_shipping_zone_locations',
+			'woocommerce_shipping_zone_methods',
+			'woocommerce_payment_tokens',
+			'woocommerce_payment_tokenmeta',
+			'woocommerce_log',
+			'woocommerce_api_keys',
+			'woocommerce_attribute_taxonomies',
+			'woocommerce_downloadable_product_permissions',
+			'woocommerce_sessions',
+			'wc_orders',
+			'wc_orders_meta',
+			'wc_order_addresses',
+			'wc_order_operational_data',
+			'wc_order_stats',
+			'wc_product_meta_lookup',
+			'wc_customer_lookup',
+			'wc_tax_rate_classes',
+			'wc_reserved_stock',
+			'wc_rate_limits',
+			'wc_admin_notes',
+			'wc_admin_note_actions',
+		);
+
+		$core_suffixes = array();
+		if ( isset( $wpdb->tables ) && is_array( $wpdb->tables ) ) {
+			foreach ( $wpdb->tables as $suffix ) {
+				if ( is_string( $suffix ) ) {
+					$core_suffixes[] = $suffix;
+				}
+			}
+		}
+
+		if ( ! empty( $core_suffixes ) ) {
+			$suffixes = array_merge( $suffixes, $core_suffixes );
+		} else {
+			$suffixes = array_merge(
+				$suffixes,
+				array( 'posts', 'postmeta', 'comments', 'commentmeta', 'options', 'users', 'usermeta', 'terms', 'termmeta', 'term_taxonomy', 'term_relationships', 'links' )
+			);
+		}
+
+		$known = array();
+		foreach ( $suffixes as $suffix ) {
+			$known[ $wpdb->prefix . $suffix ] = true;
+		}
+
+		return $known;
 	}
 
 	/**
@@ -699,9 +851,12 @@ class DatabaseCheck {
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Prepared statement.
 		$ids = $wpdb->get_col(
 			$wpdb->prepare(
-				'SELECT ID FROM %i WHERE post_status = %s AND post_date_gmt < %s LIMIT %d',
+				'SELECT ID FROM %i WHERE post_status = %s AND post_type IN (%s, %s, %s) AND post_date_gmt < %s LIMIT %d',
 				$this->table( 'posts' ),
 				'auto-draft',
+				self::AUTO_DRAFT_POST_TYPES[0],
+				self::AUTO_DRAFT_POST_TYPES[1],
+				self::AUTO_DRAFT_POST_TYPES[2],
 				gmdate( 'Y-m-d H:i:s', $this->now() - ( 7 * DAY_IN_SECONDS ) ),
 				$limit
 			)
@@ -784,6 +939,31 @@ class DatabaseCheck {
 	 */
 	private function delete_orphans( $meta_table, $primary_key, $foreign_key, $parent_table, $parent_key, $limit ) {
 		global $wpdb;
+
+		if ( 'postmeta' === $meta_table ) {
+			// Protected WooCommerce order meta keys excluded inline.
+			// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- Prepared statement; identifiers are internal fixed strings, values passed as one merged array argument.
+			$ids = $wpdb->get_col(
+				$wpdb->prepare(
+					'SELECT meta.%i FROM %i AS meta LEFT JOIN %i AS parent ON parent.%i = meta.%i WHERE parent.%i IS NULL AND meta.meta_key NOT LIKE %s AND meta.meta_key NOT LIKE %s AND meta.meta_key NOT LIKE %s AND meta.meta_key NOT LIKE %s AND meta.meta_key NOT LIKE %s AND meta.meta_key NOT LIKE %s AND meta.meta_key NOT LIKE %s AND meta.meta_key NOT LIKE %s AND meta.meta_key NOT LIKE %s AND meta.meta_key NOT LIKE %s LIMIT %d',
+					array_merge(
+						array(
+							$primary_key,
+							$this->table( $meta_table ),
+							$this->table( $parent_table ),
+							$parent_key,
+							$foreign_key,
+							$parent_key,
+						),
+						$this->protected_postmeta_patterns(),
+						array( $limit )
+					)
+				)
+			);
+
+			// phpcs:enable
+			return $this->delete_rows_by_id( $meta_table, $primary_key, $ids );
+		}
 
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Prepared statement; identifiers are internal fixed strings.
 		$ids = $wpdb->get_col(

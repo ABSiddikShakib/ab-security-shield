@@ -258,6 +258,61 @@ class ABSS_Fake_WPDB {
 			return $before - count( $this->tables[ $m[1] ] );
 		}
 
+		// Atomic login-attempt increment (single UPDATE with CASE).
+		if ( preg_match( "/UPDATE `([a-z0-9_]+)` SET attempts = CASE WHEN last_attempt_at < '([^']*)' THEN 1 ELSE attempts \+ 1 END, locked_until = CASE WHEN \(CASE WHEN last_attempt_at < '[^']*' THEN 1 ELSE attempts \+ 1 END\) >= (\d+) THEN '([^']*)' ELSE NULL END, last_attempt_at = '([^']*)' WHERE ip_address = '([^']*)' AND username = '([^']*)' AND \(locked_until IS NULL OR locked_until <= '([^']*)'\)/", $query, $m ) ) {
+			foreach ( $this->rows( $m[1] ) as $row ) {
+				if ( $row->ip_address === $m[6] && $row->username === $m[7]
+					&& ( empty( $row->locked_until ) || $row->locked_until <= $m[8] ) ) {
+					$row->attempts        = $row->last_attempt_at < $m[2] ? 1 : (int) $row->attempts + 1;
+					$row->locked_until    = $row->attempts >= (int) $m[3] ? $m[4] : null;
+					$row->last_attempt_at = $m[5];
+					return 1;
+				}
+			}
+			return 0;
+		}
+
+		// Options LIKE delete (uninstall transient cleanup).
+		if ( preg_match( "/DELETE FROM `([a-z0-9_]+)` WHERE option_name LIKE '([^']*)'/", $query, $m ) ) {
+			$before = count( $this->rows( $m[1] ) );
+			$this->tables[ $m[1] ] = array_values(
+				array_filter(
+					$this->rows( $m[1] ),
+					function ( $row ) use ( $m ) {
+						return ! $this->like_match( $m[2], $row->option_name );
+					}
+				)
+			);
+			return $before - count( $this->tables[ $m[1] ] );
+		}
+
+		// Cap eviction: oldest failed-login rows first.
+		if ( preg_match( "/DELETE FROM `[^`]+` WHERE event_type = 'failed_login' ORDER BY created_at ASC, id ASC LIMIT (\d+)/", $query, $m ) ) {
+			$rows = $this->rows( $table );
+			usort(
+				$rows,
+				static function ( $a, $b ) {
+					$by_time = strcmp( $a->created_at, $b->created_at );
+					return 0 !== $by_time ? $by_time : $a->id - $b->id;
+				}
+			);
+			$remove_ids = array();
+			foreach ( $rows as $row ) {
+				if ( 'failed_login' === $row->event_type && count( $remove_ids ) < (int) $m[1] ) {
+					$remove_ids[] = $row->id;
+				}
+			}
+			$this->tables[ $table ] = array_values(
+				array_filter(
+					$this->rows( $table ),
+					static function ( $row ) use ( $remove_ids ) {
+						return ! in_array( $row->id, $remove_ids, true );
+					}
+				)
+			);
+			return count( $remove_ids );
+		}
+
 		if ( 0 === stripos( $query, 'DROP TABLE' ) ) {
 			unset( $this->tables[ $table ] );
 			return true;
@@ -372,11 +427,23 @@ class ABSS_Fake_WPDB {
 			foreach ( $this->rows( $m[2] ) as $parent ) {
 				$parent_ids[] = (int) $parent->{$m[3]};
 			}
+			$excluded_patterns = array();
+			if ( preg_match_all( "/meta\.meta_key NOT LIKE '([^']*)'/", $query, $not_like ) ) {
+				$excluded_patterns = $not_like[1];
+			}
 			return array_values(
 				array_filter(
 					$rows,
-					static function ( $row ) use ( $m, $parent_ids ) {
-						return ! in_array( (int) $row->{$m[4]}, $parent_ids, true );
+					function ( $row ) use ( $m, $parent_ids, $excluded_patterns ) {
+						if ( in_array( (int) $row->{$m[4]}, $parent_ids, true ) ) {
+							return false;
+						}
+						foreach ( $excluded_patterns as $pattern ) {
+							if ( isset( $row->meta_key ) && $this->like_match( $pattern, $row->meta_key ) ) {
+								return false;
+							}
+						}
+						return true;
 					}
 				)
 			);
@@ -409,12 +476,19 @@ class ABSS_Fake_WPDB {
 		}
 
 		// Old auto-drafts.
-		if ( preg_match( "/post_status = 'auto-draft' AND post_date_gmt < '([^']*)'/", $query, $m ) ) {
+		if ( preg_match( "/post_status = 'auto-draft'(?: AND post_type IN \(([^)]*)\))? AND post_date_gmt < '([^']*)'/", $query, $m ) ) {
+			$types = array();
+			if ( ! empty( $m[1] ) ) {
+				preg_match_all( "/'([^']*)'/", $m[1], $type_matches );
+				$types = $type_matches[1];
+			}
 			return array_values(
 				array_filter(
 					$rows,
-					static function ( $row ) use ( $m ) {
-						return 'auto-draft' === $row->post_status && $row->post_date_gmt < $m[1];
+					static function ( $row ) use ( $m, $types ) {
+						return 'auto-draft' === $row->post_status
+							&& ( empty( $types ) || in_array( $row->post_type, $types, true ) )
+							&& $row->post_date_gmt < $m[2];
 					}
 				)
 			);
@@ -479,7 +553,7 @@ class ABSS_Fake_WPDB {
 	}
 
 	private function table_from_query( $query ) {
-		if ( preg_match( '/(?:FROM|TABLE IF EXISTS) `?([a-z0-9_]+)`?/i', $query, $m ) ) {
+		if ( preg_match( '/(?:FROM|TABLE IF EXISTS|UPDATE) `?([a-z0-9_]+)`?/i', $query, $m ) ) {
 			return $m[1];
 		}
 		return '';

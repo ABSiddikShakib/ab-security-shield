@@ -209,5 +209,32 @@ try {
 check( 'unlock handler denies non-admins first', $denied && false === $GLOBALS['abss_test_nonce_verified'] );
 $GLOBALS['abss_test_can'] = true;
 
+
+// --- M3 regression (2.0.1): atomic increment caps at maximum --------------
+$_SERVER['REMOTE_ADDR'] = '203.0.113.200';
+$atomic                 = new LoginProtection();
+for ( $i = 0; $i < 12; $i++ ) {
+	$atomic->record_failure( 'atomic-user', new WP_Error( 'incorrect_password', 'nope' ) );
+}
+check( 'atomic counting locks after maximum', $atomic->is_locked( '203.0.113.200', 'atomic-user' ) );
+$atomic_rows = array_values(
+	array_filter(
+		$GLOBALS['wpdb']->tables['wp_abss_login_attempts'],
+		static function ( $row ) {
+			return 'atomic-user' === $row->username;
+		}
+	)
+);
+$max_attempts = (int) Settings::get( 'login_max_attempts', 5 );
+check(
+	'attempts never exceed maximum under repeated failures',
+	1 === count( $atomic_rows ) && (int) $atomic_rows[0]->attempts === $max_attempts
+);
+$atomic_queries = implode( "\n", $GLOBALS['wpdb']->queries );
+check(
+	'counting uses single atomic UPDATE statement',
+	false !== strpos( $atomic_queries, 'UPDATE `wp_abss_login_attempts` SET attempts = CASE' )
+);
+
 echo $failures ? "\n{$failures} failure(s)\n" : "\nAll login protection tests passed.\n";
 exit( $failures ? 1 : 0 );

@@ -221,5 +221,23 @@ try {
 check( 'log page denies non-admins', $denied );
 $GLOBALS['abss_test_can'] = true;
 
+
+// --- M2 regressions (2.0.1): failed-login sampling + prune gate -----------
+$_SERVER['REMOTE_ADDR'] = '203.0.113.55';
+$before_failed          = $log->count_events( 'failed_login' );
+$log->log_failed_login( 'admin', new WP_Error( 'incorrect_password', 'nope' ) );
+$log->log_failed_login( 'admin', new WP_Error( 'incorrect_password', 'nope' ) );
+$log->log_failed_login( 'other', new WP_Error( 'incorrect_password', 'nope' ) );
+check(
+	'failed logins sampled per IP (flood cannot fill log)',
+	$before_failed + 1 === $log->count_events( 'failed_login' )
+);
+$_SERVER['REMOTE_ADDR'] = '203.0.113.56';
+$log->log_failed_login( 'admin', new WP_Error( 'incorrect_password', 'nope' ) );
+check(
+	'different IP failed login still logged',
+	$before_failed + 2 === $log->count_events( 'failed_login' )
+);
+
 echo $failures ? "\n{$failures} failure(s)\n" : "\nAll activity log tests passed.\n";
 exit( $failures ? 1 : 0 );

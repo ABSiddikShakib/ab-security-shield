@@ -42,6 +42,23 @@ class ActivityLog {
 	const MAX_ROWS = 10000;
 
 	/**
+	 * Minimum gap between stored failed-login entries per IP.
+	 * Failed logins are sampled at this rate so a flood cannot
+	 * evict genuine evidence from the capped log; lockout and
+	 * block events are logged separately and are not sampled.
+	 * Weekly-report failed-login counts therefore count stored
+	 * (sampled) entries, which the report wording reflects.
+	 */
+	const FAILED_LOGIN_LOG_THROTTLE_TTL = 5 * MINUTE_IN_SECONDS;
+
+	/**
+	 * Minimum gap between prune-on-write runs. Pruning also
+	 * runs daily via cron; gating the on-write prune avoids a
+	 * DELETE + COUNT(*) on every single log insert.
+	 */
+	const PRUNE_GATE_TTL = 10 * MINUTE_IN_SECONDS;
+
+	/**
 	 * Clock callback returning a Unix timestamp. Injectable for tests.
 	 *
 	 * @var callable|null
@@ -303,6 +320,20 @@ class ActivityLog {
 			// Lockouts and IP/country blocks log their own
 			// throttled events; per-retry entries would flood.
 			return;
+		}
+
+		// Sample failed-login entries per IP: a flood of failures
+		// must not fill the capped log and evict real evidence.
+		$ip = LoginProtection::current_ip();
+
+		if ( '' !== $ip ) {
+			$throttle_key = 'abss_failed_login_log_' . hash( 'sha256', $ip );
+
+			if ( false !== get_transient( $throttle_key ) ) {
+				return;
+			}
+
+			set_transient( $throttle_key, 1, self::FAILED_LOGIN_LOG_THROTTLE_TTL );
 		}
 
 		$canonical = LoginProtection::canonical_username( (string) $username );
@@ -883,13 +914,23 @@ class ActivityLog {
 	}
 
 	/**
-	 * Bounded prune on write: expired rows plus the hard row cap,
-	 * so an attack flooding failed logins cannot grow the table
-	 * without limit or push storage costs onto the site.
+	 * Bounded, gated prune on write: expired rows plus the hard
+	 * row cap (failed-login rows evicted first), so an attack
+	 * flooding failed logins cannot grow the table without
+	 * limit or evict genuine evidence.
 	 *
 	 * @return void
 	 */
 	private function prune_on_write() {
+		// Gate: at most one prune run per PRUNE_GATE_TTL, so log
+		// inserts do not each pay a DELETE + COUNT(*). The daily
+		// cron prune still enforces retention.
+		if ( false !== get_transient( 'abss_log_prune_gate' ) ) {
+			return;
+		}
+
+		set_transient( 'abss_log_prune_gate', 1, self::PRUNE_GATE_TTL );
+
 		$this->prune_expired();
 
 		global $wpdb;
@@ -899,15 +940,36 @@ class ActivityLog {
 			$wpdb->prepare( 'SELECT COUNT(*) FROM %i', self::table_name() )
 		);
 
-		if ( $total > self::MAX_ROWS ) {
-			$excess = min( 500, $total - self::MAX_ROWS );
+		if ( $total <= self::MAX_ROWS ) {
+			return;
+		}
 
+		$excess = min( 500, $total - self::MAX_ROWS );
+
+		// Cap eviction removes oldest failed-login entries first,
+		// so a failure flood cannot push out admin logins,
+		// settings changes and other genuine evidence. Only if
+		// failed-login rows alone cannot cover the excess are
+		// other oldest rows removed.
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom plugin table; prepared statement.
+		$deleted = $wpdb->query(
+			$wpdb->prepare(
+				'DELETE FROM %i WHERE event_type = %s ORDER BY created_at ASC, id ASC LIMIT %d',
+				self::table_name(),
+				'failed_login',
+				$excess
+			)
+		);
+
+		$remaining = $excess - ( false === $deleted ? 0 : (int) $deleted );
+
+		if ( $remaining > 0 ) {
 			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom plugin table; prepared statement.
 			$wpdb->query(
 				$wpdb->prepare(
 					'DELETE FROM %i ORDER BY created_at ASC, id ASC LIMIT %d',
 					self::table_name(),
-					$excess
+					$remaining
 				)
 			);
 		}

@@ -175,7 +175,7 @@ Settings::update( array( 'vulnerability_check_enabled' => false ) );
 
 $body = $report->build_body();
 check( 'report names site and period', false !== strpos( $body, 'Test Site' ) && false !== strpos( $body, 'Period covered:' ) );
-check( 'failed login count in report', false !== strpos( $body, 'Failed logins: 2.' ) );
+check( 'failed login count in report', false !== strpos( $body, 'Failed logins: 2 (sampled:' ) );
 check( 'lockout and blocked counts in report', false !== strpos( $body, 'Lockouts created: 1.' ) && false !== strpos( $body, 'blocked by IP/country rules: 1.' ) );
 check( 'current lockouts in report', false !== strpos( $body, 'Currently locked out: 1' ) );
 check( 'integrity clean wording', false !== strpos( $body, 'no issues in 3538 core files' ) );

@@ -183,44 +183,73 @@ class LoginProtection {
 
 		$canonical = self::canonical_username( $username );
 		$now       = $this->now();
-		$record    = $this->get_record( $ip, $canonical );
 		$settings  = Settings::all();
+		$max       = max( 1, (int) $settings['login_max_attempts'] );
+		$window    = max( 60, (int) $settings['login_lockout_minutes'] * 60 );
+		$now_str   = gmdate( 'Y-m-d H:i:s', $now );
+		$stale_str = gmdate( 'Y-m-d H:i:s', $now - $window );
+		$lock_str  = gmdate( 'Y-m-d H:i:s', $now + ( (int) $settings['login_lockout_minutes'] * 60 ) );
 
-		if ( $record && $this->record_is_locked( $record, $now ) ) {
-			return false;
-		}
+		// Atomic increment: one UPDATE statement computes the new
+		// count in the database, so parallel failures cannot read
+		// the same count and overwrite each other (the previous
+		// read-modify-write let a concurrent burst exceed the
+		// configured maximum). The WHERE clause excludes rows
+		// under an active lockout, so attempts during a lockout
+		// are not counted and cannot extend it. Failures spaced
+		// further apart than the lockout window start a fresh
+		// count. This UPDATE shape is portable across MySQL and
+		// SQLite; no vendor upsert syntax is used.
+		$updated = $this->atomic_increment( $ip, $canonical, $max, $now_str, $stale_str, $lock_str );
 
-		$attempts = 1;
+		if ( 0 === $updated ) {
+			$record = $this->get_record( $ip, $canonical );
 
-		if ( $record ) {
-			$last_attempt = strtotime( $record->last_attempt_at . ' UTC' );
-			$window       = max( 60, (int) $settings['login_lockout_minutes'] * 60 );
+			if ( $record && $this->record_is_locked( $record, $now ) ) {
+				return false;
+			}
 
-			// Failures spaced further apart than the lockout window
-			// start a fresh count instead of accumulating forever.
-			if ( false !== $last_attempt && ( $now - $last_attempt ) <= $window ) {
-				$attempts = (int) $record->attempts + 1;
+			if ( ! $record ) {
+				// First failure for this pair. A concurrent first
+				// failure may win the insert; the unique key then
+				// rejects ours and we retry the atomic update once.
+				if ( ! $this->insert_record( $ip, $canonical, $max, $now_str, $lock_str ) ) {
+					$updated = $this->atomic_increment( $ip, $canonical, $max, $now_str, $stale_str, $lock_str );
+
+					if ( 0 === $updated ) {
+						$record = $this->get_record( $ip, $canonical );
+						return $record && $this->record_is_locked( $record, $now ) ? false : true;
+					}
+				}
 			}
 		}
 
-		$locked_until = null;
-
-		if ( $attempts >= (int) $settings['login_max_attempts'] ) {
-			$locked_until = gmdate( 'Y-m-d H:i:s', $now + ( (int) $settings['login_lockout_minutes'] * 60 ) );
-		}
-
-		$this->save_record( $ip, $canonical, $attempts, $locked_until, $now, null === $record );
 		$this->prune( $now );
 
-		if ( null !== $locked_until ) {
-			/**
-			 * Fires when a new login lockout is created.
-			 *
-			 * @param string $ip        Locked IP address.
-			 * @param string $canonical Locked username.
-			 * @param int    $attempts  Failure count that triggered it.
-			 */
-			do_action( 'abss_lockout_created', $ip, $canonical, $attempts );
+		$record = $this->get_record( $ip, $canonical );
+
+		if ( $record && $this->record_is_locked( $record, $now )
+			&& (int) $record->attempts >= $max ) {
+			// Fire once, on the transition into lockout: the atomic
+			// update caps attempts at the maximum (later attempts
+			// are excluded by the lockout WHERE clause), so only
+			// the request that reached the maximum sees this state
+			// with a fresh locked_until. Guard with a short
+			// transient so a same-second duplicate cannot re-fire.
+			$fire_key = 'abss_lockout_fired_' . hash( 'sha256', $ip . '|' . $canonical . '|' . $record->locked_until );
+
+			if ( false === get_transient( $fire_key ) ) {
+				set_transient( $fire_key, 1, HOUR_IN_SECONDS );
+
+				/**
+				 * Fires when a new login lockout is created.
+				 *
+				 * @param string $ip        Locked IP address.
+				 * @param string $canonical Locked username.
+				 * @param int    $attempts  Failure count that triggered it.
+				 */
+				do_action( 'abss_lockout_created', $ip, $canonical, (int) $record->attempts );
+			}
 		}
 
 		return true;
@@ -466,50 +495,71 @@ class LoginProtection {
 	}
 
 	/**
-	 * Insert or update a record.
+	 * Atomically increment the failure count for an existing,
+	 * unlocked row. Returns rows updated (0 or 1).
 	 *
-	 * @param string      $ip           IP address.
-	 * @param string      $canonical    Canonical username.
-	 * @param int         $attempts     Failure count.
-	 * @param string|null $locked_until UTC datetime or null.
-	 * @param int         $now          Current Unix timestamp.
-	 * @param bool        $is_new       Whether to insert a new row.
-	 * @return void
+	 * @param string $ip        IP address.
+	 * @param string $canonical Canonical username.
+	 * @param int    $max       Maximum attempts before lockout.
+	 * @param string $now_str   Current UTC datetime.
+	 * @param string $stale_str Failures before this start a fresh count.
+	 * @param string $lock_str  Lockout expiry UTC datetime.
+	 * @return int
 	 */
-	private function save_record( $ip, $canonical, $attempts, $locked_until, $now, $is_new ) {
+	private function atomic_increment( $ip, $canonical, $max, $now_str, $stale_str, $lock_str ) {
 		global $wpdb;
 
-		$data = array(
-			'attempts'        => $attempts,
-			'locked_until'    => $locked_until,
-			'last_attempt_at' => gmdate( 'Y-m-d H:i:s', $now ),
-		);
-
-		if ( $is_new ) {
-			$data['ip_address'] = $ip;
-			$data['username']   = $canonical;
-			$data['created_at'] = gmdate( 'Y-m-d H:i:s', $now );
-
-			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- Custom plugin table; values bound by $wpdb->insert().
-			$wpdb->insert(
+		// The new-count expression is repeated rather than
+		// referencing the attempts column, because MySQL and
+		// SQLite differ on whether later assignments see updated
+		// column values. CASE/UPDATE syntax is portable.
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom plugin table; prepared statement.
+		$updated = $wpdb->query(
+			$wpdb->prepare(
+				'UPDATE %i SET attempts = CASE WHEN last_attempt_at < %s THEN 1 ELSE attempts + 1 END, locked_until = CASE WHEN (CASE WHEN last_attempt_at < %s THEN 1 ELSE attempts + 1 END) >= %d THEN %s ELSE NULL END, last_attempt_at = %s WHERE ip_address = %s AND username = %s AND (locked_until IS NULL OR locked_until <= %s)',
 				self::table_name(),
-				$data,
-				array( '%d', '%s', '%s', '%s', '%s', '%s' )
-			);
-			return;
-		}
-
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom plugin table; values bound by $wpdb->update().
-		$wpdb->update(
-			self::table_name(),
-			$data,
-			array(
-				'ip_address' => $ip,
-				'username'   => $canonical,
-			),
-			array( '%d', '%s', '%s' ),
-			array( '%s', '%s' )
+				$stale_str,
+				$stale_str,
+				$max,
+				$lock_str,
+				$now_str,
+				$ip,
+				$canonical,
+				$now_str
+			)
 		);
+
+		return false === $updated ? 0 : (int) $updated;
+	}
+
+	/**
+	 * Insert the first failure row for an IP + username pair.
+	 *
+	 * @param string $ip        IP address.
+	 * @param string $canonical Canonical username.
+	 * @param int    $max       Maximum attempts before lockout.
+	 * @param string $now_str   Current UTC datetime.
+	 * @param string $lock_str  Lockout expiry UTC datetime.
+	 * @return bool Whether the row was inserted.
+	 */
+	private function insert_record( $ip, $canonical, $max, $now_str, $lock_str ) {
+		global $wpdb;
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- Custom plugin table; values bound by $wpdb->insert().
+		$inserted = $wpdb->insert(
+			self::table_name(),
+			array(
+				'ip_address'      => $ip,
+				'username'        => $canonical,
+				'attempts'        => 1,
+				'locked_until'    => $max <= 1 ? $lock_str : null,
+				'last_attempt_at' => $now_str,
+				'created_at'      => $now_str,
+			),
+			array( '%s', '%s', '%d', '%s', '%s', '%s' )
+		);
+
+		return false !== $inserted;
 	}
 
 	/**

@@ -231,5 +231,51 @@ $wpdb->prefix = 'site_';
 $checks       = $db->run_checks();
 check( 'custom prefix ok and used in queries', 'ok' === $checks['prefix']['status'] && false !== strpos( implode( "\n", $wpdb->queries ), '`site_postmeta`' ) );
 
+
+// --- M5 regressions (2.0.1) -------------------------------------------------
+// HPOS order meta in postmeta is never counted/deleted as orphaned,
+// sibling installs are excluded from DB size, custom-type
+// auto-drafts are excluded. (Prefix is site_ at this point.)
+$wpdb->tables['site_postmeta'][] = (object) array( 'meta_id' => 900, 'post_id' => 777, 'meta_key' => '_billing_email' );
+$wpdb->tables['site_postmeta'][] = (object) array( 'meta_id' => 901, 'post_id' => 777, 'meta_key' => '_order_total' );
+$wpdb->tables['site_postmeta'][] = (object) array( 'meta_id' => 902, 'post_id' => 777, 'meta_key' => 'genuine_orphan' );
+$checks = $db->run_checks();
+check(
+	'HPOS order meta excluded from orphan count',
+	1 === $checks['orphaned_postmeta']['count']
+);
+$result     = $db->cleanup( 'orphaned_postmeta' );
+$meta_keys  = array_map(
+	static function ( $row ) {
+		return $row->meta_key;
+	},
+	$wpdb->tables['site_postmeta']
+);
+check(
+	'orphan cleanup keeps HPOS order meta',
+	1 === $result['deleted']
+		&& in_array( '_billing_email', $meta_keys, true )
+		&& in_array( '_order_total', $meta_keys, true )
+		&& ! in_array( 'genuine_orphan', $meta_keys, true )
+);
+$wpdb->tables['site_posts'][] = (object) array( 'ID' => 950, 'post_type' => 'custom_thing', 'post_status' => 'auto-draft', 'post_date_gmt' => gmdate( 'Y-m-d H:i:s', time() - ( 30 * DAY_IN_SECONDS ) ) );
+$checks = $db->run_checks();
+check(
+	'custom post type auto-drafts excluded',
+	0 === $checks['auto_drafts']['count']
+);
+$wpdb->info_schema_rows = array(
+	(object) array( 'name' => 'site_posts', 'size_bytes' => 1000 ),
+	(object) array( 'name' => 'site_2_posts', 'size_bytes' => 999999 ),
+	(object) array( 'name' => 'site_shop_orders', 'size_bytes' => 888888 ),
+	(object) array( 'name' => 'site_wc_orders', 'size_bytes' => 500 ),
+);
+$checks = $db->run_checks();
+check(
+	'db size excludes sibling installs, includes WooCommerce',
+	1500 === $checks['db_size']['count']
+);
+$wpdb->info_schema_rows = null;
+
 echo $failures ? "\n{$failures} failure(s)\n" : "\nAll database check tests passed.\n";
 exit( $failures ? 1 : 0 );

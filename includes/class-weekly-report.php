@@ -355,7 +355,7 @@ class WeeklyReport {
 		} else {
 			$lines[] = sprintf(
 				/* translators: 1: failed login count, 2: lockout count, 3: blocked attempt count. */
-				__( 'Failed logins: %1$d. Lockouts created: %2$d. Login attempts blocked by IP/country rules: %3$d.', 'ab-security-shield' ),
+				__( 'Failed logins: %1$d (sampled: at most one log entry per IP per 5 minutes, so floods are undercounted). Lockouts created: %2$d. Login attempts blocked by IP/country rules: %3$d.', 'ab-security-shield' ),
 				$counts['failed_login'],
 				$counts['lockout_created'],
 				$counts['ip_blocked']

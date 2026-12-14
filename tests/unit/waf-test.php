@@ -285,5 +285,54 @@ $body = ( new WeeklyReport() )->build_body();
 check( 'weekly report has WAF section', false !== strpos( $body, 'Web application firewall (last 7 days)' ) );
 check( 'weekly report WAF counts honest', false !== strpos( $body, '6 monitored (allowed), 1 blocked' ) );
 
+
+// --- N1/N3 regressions (2.0.1) ---------------------------------------------
+check(
+	'wc-ajax append does not bypass URI inspection',
+	null !== $waf->evaluate( waf_request( array(
+		'uri' => '/?wc-ajax=x&id=1%20UNION%20SELECT%20password',
+		'get' => array( 'wc-ajax' => 'x', 'id' => '1 UNION SELECT password' ),
+	) ) )
+);
+check(
+	'unknown wc-ajax action body inspected',
+	null !== $waf->evaluate( waf_request( array(
+		'uri'    => '/?wc-ajax=evil_action',
+		'method' => 'POST',
+		'get'    => array( 'wc-ajax' => 'evil_action' ),
+		'post'   => array( 'q' => '<script>x</script>' ),
+	) ) )
+);
+check(
+	'genuine wc-ajax query string still inspected',
+	null !== $waf->evaluate( waf_request( array(
+		'uri'    => '/?wc-ajax=checkout&id=1%20UNION%20SELECT%201',
+		'method' => 'POST',
+		'get'    => array( 'wc-ajax' => 'checkout', 'id' => '1 UNION SELECT 1' ),
+		'post'   => array( 'order_comments' => 'gift wrap' ),
+	) ) )
+);
+check(
+	'search phrase union select not blocked (s param SQLi exempt)',
+	null === $waf->evaluate( waf_request( array(
+		'uri' => '/?s=union+select+tutorial',
+		'get' => array( 's' => 'union select tutorial' ),
+	) ) )
+);
+check(
+	'search param still XSS inspected',
+	null !== $waf->evaluate( waf_request( array(
+		'uri' => '/?s=%3Cscript%3E',
+		'get' => array( 's' => '<script>alert(1)</script>' ),
+	) ) )
+);
+check(
+	'non-search union select still hits',
+	null !== $waf->evaluate( waf_request( array(
+		'uri' => '/?q=union+select+tutorial',
+		'get' => array( 'q' => 'union select tutorial' ),
+	) ) )
+);
+
 echo $failures ? "\n{$failures} failure(s)\n" : "\nAll WAF tests passed.\n";
 exit( $failures ? 1 : 0 );
