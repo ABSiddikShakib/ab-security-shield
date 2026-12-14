@@ -2,7 +2,7 @@
 
 Lightweight WordPress security plugin for small business and WooCommerce sites, by [AB Siddik Shakib](https://absiddikshakib.com/).
 
-> **Status: 2.3.4.** Tested on a local WordPress 7.2 install (including WooCommerce 11.3.2 and Elementor 4.4.3) and with the official Plugin Check tool. As with any security plugin, test on staging first and keep a current backup.
+> **Status: 2.3.5.** Tested on a local WordPress 7.2 install (including WooCommerce 11.3.2 and Elementor 4.4.3) and with the official Plugin Check tool. As with any security plugin, test on staging first and keep a current backup.
 
 ## Features
 
@@ -32,9 +32,9 @@ Lightweight WordPress security plugin for small business and WooCommerce sites, 
 - PHP 8.1+
 - Multisite: per-site settings/state, no network-admin UI; configure each site separately
 
-## Upgrade / rollback (2.3.4)
+## Upgrade / rollback (2.3.5)
 
-Back up files and database first. Updating preserves settings; scheduled backups default to off, and the pre-auto-update safety backup defaults on (auto-updates now back up first and skip if that fails). Rollback: restore the 2.3.3 plugin files - backup settings/state/cron are ignored/cleared, stored backups under `wp-content/abss-backups/` are kept. Rolling back this plugin does not roll back plugin/theme updates it already installed; restore those from backup.
+Bug-fix release; updating preserves settings and needs no migration. Rollback: restore the 2.3.4 plugin files (the three bugs return; no data changes to undo).
 
 ## Installation
 

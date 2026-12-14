@@ -413,6 +413,27 @@ check( 'v3 threshold clamped', 100 === $clean['bot_recaptcha_v3_threshold'] );
 check( 'invalid site key rejected', '' === $clean['bot_captcha_site_key'] );
 check( 'short secret rejected', '' === $clean['bot_captcha_secret_key'] );
 
+// --- 2.3.5 regression: REST/XML-RPC comments not bot-scored ----------------
+// API submissions never render the comment form, so they lack
+// timing/JS fields; check_comment() must leave them untouched.
+// Constants cannot be undefined here, so run a subprocess
+// fixture per request type (honeypot filled in all three).
+foreach ( array( 'REST_REQUEST', 'XMLRPC_REQUEST', 'NONE' ) as $api_constant ) {
+	$api_out = array();
+	exec(
+		escapeshellarg( PHP_BINARY ) . ' ' . escapeshellarg( __DIR__ . '/bot-comment-api-fixture.php' )
+			. ' ' . escapeshellarg( $api_constant ) . ' 2>/dev/null',
+		$api_out
+	);
+	$api_result = isset( $api_out[0] ) ? trim( $api_out[0] ) : '';
+	if ( 'NONE' === $api_constant ) {
+		check( 'form comment honeypot still blocked', 'abss_bot_blocked' === $api_result );
+	} else {
+		check( $api_constant . ' comment passes bot check untouched', '1' === $api_result );
+	}
+}
+
+
 // Restore defaults for any later suites sharing state (none, but tidy).
 Settings::reset_defaults();
 $_POST = array();

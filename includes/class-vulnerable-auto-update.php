@@ -98,6 +98,7 @@ class VulnerableAutoUpdate {
 	 */
 	public function register() {
 		add_action( self::CRON_HOOK, array( $this, 'run_scheduled' ) );
+		add_action( 'update_option_' . Settings::OPTION_NAME, array( $this, 'sync_schedule' ) );
 		$this->sync_schedule();
 	}
 
@@ -143,20 +144,117 @@ class VulnerableAutoUpdate {
 	 *
 	 * @return void
 	 */
-	private function sync_schedule() {
-		if ( ! $this->is_enabled() ) {
-			if ( function_exists( 'wp_next_scheduled' ) && wp_next_scheduled( self::CRON_HOOK ) ) {
-				wp_clear_scheduled_hook( self::CRON_HOOK );
-			}
+	public function sync_schedule() {
+		static $syncing = false;
+		if ( $syncing ) {
 			return;
 		}
+		$syncing = true;
+		try {
+			if ( ! $this->is_enabled() ) {
+				if ( function_exists( 'wp_next_scheduled' ) && wp_next_scheduled( self::CRON_HOOK ) ) {
+					wp_clear_scheduled_hook( self::CRON_HOOK );
+				}
+				return;
+			}
 
-		if ( 'daily' !== wp_get_schedule( self::CRON_HOOK ) ) {
+			// Inspect every event for the hook when possible: a
+			// near-term single evaluation (after a vulnerability
+			// check) can coexist with the daily event, and only
+			// the daily event should move when the hour changes.
+			$daily = $this->scheduled_daily_timestamps();
+			if ( null !== $daily ) {
+				foreach ( $daily as $timestamp ) {
+					if ( $this->matches_schedule( $timestamp ) ) {
+						return;
+					}
+				}
+				foreach ( $daily as $timestamp ) {
+					if ( function_exists( 'wp_unschedule_event' ) ) {
+						wp_unschedule_event( $timestamp, self::CRON_HOOK );
+					} else {
+						wp_clear_scheduled_hook( self::CRON_HOOK );
+						break;
+					}
+				}
+				wp_schedule_event( $this->next_run_timestamp(), 'daily', self::CRON_HOOK );
+				return;
+			}
+
+			$existing = function_exists( 'wp_next_scheduled' ) ? wp_next_scheduled( self::CRON_HOOK ) : false;
+			if ( 'daily' === wp_get_schedule( self::CRON_HOOK )
+				&& false !== $existing && $this->matches_schedule( (int) $existing ) ) {
+				return;
+			}
+
 			if ( false !== wp_get_schedule( self::CRON_HOOK ) ) {
 				wp_clear_scheduled_hook( self::CRON_HOOK );
 			}
 			wp_schedule_event( $this->next_run_timestamp(), 'daily', self::CRON_HOOK );
+		} finally {
+			$syncing = false;
 		}
+	}
+
+	/**
+	 * Timestamps of daily events for the cron hook, from the
+	 * cron array. Null when the cron array is unavailable or
+	 * contradicts wp_next_scheduled() (caller falls back).
+	 *
+	 * @return array<int,int>|null
+	 */
+	private function scheduled_daily_timestamps() {
+		if ( ! function_exists( '_get_cron_array' ) ) {
+			return null;
+		}
+		$cron = _get_cron_array();
+		if ( ! is_array( $cron ) ) {
+			return null;
+		}
+		$daily = array();
+		$found = false;
+		foreach ( $cron as $timestamp => $hooks ) {
+			if ( ! is_array( $hooks ) || ! isset( $hooks[ self::CRON_HOOK ] )
+				|| ! is_array( $hooks[ self::CRON_HOOK ] ) ) {
+				continue;
+			}
+			foreach ( $hooks[ self::CRON_HOOK ] as $event ) {
+				$found = true;
+				if ( is_array( $event ) && isset( $event['schedule'] )
+					&& 'daily' === $event['schedule'] ) {
+					$daily[] = (int) $timestamp;
+				}
+			}
+		}
+		if ( ! $found && function_exists( 'wp_next_scheduled' )
+			&& wp_next_scheduled( self::CRON_HOOK ) ) {
+			return null;
+		}
+
+		return $daily;
+	}
+
+	/**
+	 * Whether an existing daily event already lands in the
+	 * configured maintenance hour (site time). With no
+	 * maintenance hour configured, any daily event matches,
+	 * preserving the original schedule. Without this check,
+	 * enabling first and choosing an hour later left the
+	 * event at the original hour, permanently outside the
+	 * maintenance window.
+	 *
+	 * @param int $timestamp Next scheduled timestamp.
+	 * @return bool
+	 */
+	private function matches_schedule( $timestamp ) {
+		$hour = (int) Settings::get( 'vuln_auto_update_maintenance_hour', -1 );
+		if ( $hour < 0 || $hour > 23 ) {
+			return true;
+		}
+		$timezone = function_exists( 'wp_timezone' ) ? wp_timezone() : new \DateTimeZone( 'UTC' );
+		$when     = ( new \DateTimeImmutable( '@' . (int) $timestamp ) )->setTimezone( $timezone );
+
+		return $hour === (int) $when->format( 'G' );
 	}
 
 	/**
@@ -902,8 +1000,15 @@ class VulnerableAutoUpdate {
 		if ( 'plugin' === $candidate['type'] ) {
 			require_once ABSPATH . 'wp-admin/includes/plugin.php';
 			require_once ABSPATH . 'wp-admin/includes/class-plugin-upgrader.php';
-			$upgrader = new \Plugin_Upgrader( $skin );
-			$outcome  = $upgrader->upgrade( $candidate['basename'] );
+			// Record network activation before upgrading: the
+			// upgrader deactivates the plugin, after which this
+			// can no longer be detected, and reactivating a
+			// network-activated plugin on one site only would
+			// silently drop it from every other site.
+			$network_wide = function_exists( 'is_plugin_active_for_network' )
+				&& is_plugin_active_for_network( $candidate['basename'] );
+			$upgrader     = new \Plugin_Upgrader( $skin );
+			$outcome      = $upgrader->upgrade( $candidate['basename'] );
 			if ( true !== $outcome ) {
 				return array(
 					'ok'    => false,
@@ -919,7 +1024,7 @@ class VulnerableAutoUpdate {
 			// reports plugin_inactive_after honestly.
 			if ( $candidate['active'] && ! is_plugin_active( $candidate['basename'] )
 				&& function_exists( 'activate_plugin' ) ) {
-				activate_plugin( $candidate['basename'], '', false, true );
+				activate_plugin( $candidate['basename'], '', $network_wide, true );
 			}
 			$plugins = get_plugins();
 			$version = isset( $plugins[ $candidate['basename'] ]['Version'] )

@@ -425,6 +425,23 @@ function wp_schedule_single_event( $timestamp, $hook ) {
 	return true;
 }
 
+function wp_unschedule_event( $timestamp, $hook ) {
+	$GLOBALS['abss_test_unscheduled'][] = array( $timestamp, $hook );
+	if ( isset( $GLOBALS['abss_test_cron'][ $hook ] )
+		&& $GLOBALS['abss_test_cron'][ $hook ] === $timestamp ) {
+		unset( $GLOBALS['abss_test_cron'][ $hook ], $GLOBALS['abss_test_schedules'][ $hook ] );
+	}
+	$cron = get_option( 'cron', array() );
+	if ( is_array( $cron ) && isset( $cron[ $timestamp ][ $hook ] ) ) {
+		unset( $cron[ $timestamp ][ $hook ] );
+		if ( empty( $cron[ $timestamp ] ) ) {
+			unset( $cron[ $timestamp ] );
+		}
+		update_option( 'cron', $cron );
+	}
+	return true;
+}
+
 function is_wp_error( $thing ) {
 	return $thing instanceof WP_Error;
 }
@@ -437,7 +454,32 @@ function get_plugins() {
 }
 
 function is_plugin_active( $basename ) {
-	return ! empty( $GLOBALS['abss_test_plugins'][ $basename ]['__active'] );
+	return ! empty( $GLOBALS['abss_test_plugins'][ $basename ]['__active'] )
+		|| is_plugin_active_for_network( $basename );
+}
+
+$GLOBALS['abss_test_network_plugins'] = array();
+$GLOBALS['abss_test_activations']     = array();
+
+function is_plugin_active_for_network( $basename ) {
+	return in_array( $basename, $GLOBALS['abss_test_network_plugins'], true );
+}
+
+function activate_plugin( $basename, $redirect = '', $network_wide = false, $silent = false ) {
+	$GLOBALS['abss_test_activations'][] = array( $basename, $redirect, $network_wide, $silent );
+	$GLOBALS['abss_test_plugins'][ $basename ]['__active'] = true;
+	if ( $network_wide && ! is_plugin_active_for_network( $basename ) ) {
+		$GLOBALS['abss_test_network_plugins'][] = $basename;
+	}
+	return true;
+}
+
+function wp_clean_plugins_cache( $clear_update_cache = true ) {
+	return true;
+}
+
+function wp_clean_themes_cache( $clear_update_cache = true ) {
+	return true;
 }
 
 function wp_get_themes() {

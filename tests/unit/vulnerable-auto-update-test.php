@@ -425,5 +425,91 @@ try {
 check( 'update-now handler denies non-admins', $denied );
 $GLOBALS['abss_test_can'] = true;
 
+// --- 2.3.5 regression: maintenance hour reschedules cron -------------------
+// Enable first (no hour: scheduled now + 1h = 04:00 UTC), then
+// choose 03:00. The daily event must move to 03:05; before the
+// fix it stayed at 04:00 and every run hit maintenance_window.
+fx_reset();
+unset( $GLOBALS['abss_test_cron'][ VulnerableAutoUpdate::CRON_HOOK ], $GLOBALS['abss_test_schedules'][ VulnerableAutoUpdate::CRON_HOOK ] );
+delete_option( 'cron' );
+$GLOBALS['abss_test_cleared']     = array();
+$GLOBALS['abss_test_unscheduled'] = array();
+Settings::update( array( 'vuln_auto_update_enabled' => true, 'vuln_auto_update_maintenance_hour' => -1 ) );
+$module = fx_module( $clock );
+$module->sync_schedule();
+$first = $GLOBALS['abss_test_cron'][ VulnerableAutoUpdate::CRON_HOOK ] ?? 0;
+check( 'enable without hour schedules now+1h', $now + 3600 === $first );
+update_option( 'cron', array( $first => array( VulnerableAutoUpdate::CRON_HOOK => array( 'k' => array( 'schedule' => 'daily', 'args' => array() ) ) ) ) );
+Settings::update( array( 'vuln_auto_update_maintenance_hour' => 3 ) );
+$module->sync_schedule();
+$moved = $GLOBALS['abss_test_cron'][ VulnerableAutoUpdate::CRON_HOOK ] ?? 0;
+check( 'changing maintenance hour moves cron', strtotime( '2026-12-14 03:05:00 UTC' ) === $moved );
+check( 'old daily event unscheduled', in_array( array( $first, VulnerableAutoUpdate::CRON_HOOK ), $GLOBALS['abss_test_unscheduled'], true ) );
+// Same hour again: untouched (no clear, no unschedule, same time).
+update_option( 'cron', array( $moved => array( VulnerableAutoUpdate::CRON_HOOK => array( 'k' => array( 'schedule' => 'daily', 'args' => array() ) ) ) ) );
+$GLOBALS['abss_test_cleared']     = array();
+$GLOBALS['abss_test_unscheduled'] = array();
+$module->sync_schedule();
+check( 'same maintenance hour leaves cron untouched', $moved === ( $GLOBALS['abss_test_cron'][ VulnerableAutoUpdate::CRON_HOOK ] ?? 0 )
+	&& array() === $GLOBALS['abss_test_unscheduled'] && array() === $GLOBALS['abss_test_cleared'] );
+// Clearing the hour keeps the existing daily event (old behaviour).
+Settings::update( array( 'vuln_auto_update_maintenance_hour' => -1 ) );
+$module->sync_schedule();
+check( 'no maintenance hour keeps existing cron', $moved === ( $GLOBALS['abss_test_cron'][ VulnerableAutoUpdate::CRON_HOOK ] ?? 0 )
+	&& array() === $GLOBALS['abss_test_unscheduled'] );
+// Settings-save hook is registered and reschedules on save.
+check( 'sync hooked on settings update', isset( $GLOBALS['abss_test_hooks']['update_option_abss_settings'] ) );
+Settings::update( array( 'vuln_auto_update_maintenance_hour' => 5 ) );
+do_action( 'update_option_abss_settings', array(), Settings::all(), 'abss_settings' );
+$hooked = $GLOBALS['abss_test_cron'][ VulnerableAutoUpdate::CRON_HOOK ] ?? 0;
+check( 'settings save reschedules to new hour', 5 === (int) gmdate( 'G', $hooked ) );
+Settings::update( array( 'vuln_auto_update_enabled' => false, 'vuln_auto_update_maintenance_hour' => -1 ) );
+delete_option( 'cron' );
+
+// --- 2.3.5 regression: network activation preserved on upgrade -------------
+// Fake wp-admin includes under ABSPATH (/tmp) with a stub
+// upgrader that deactivates like core does outside cron.
+$fx_admin = ABSPATH . 'wp-admin/includes';
+if ( ! is_dir( $fx_admin ) ) {
+	mkdir( $fx_admin, 0777, true );
+}
+foreach ( array( 'file.php', 'misc.php', 'plugin.php' ) as $fx_file ) {
+	file_put_contents( $fx_admin . '/' . $fx_file, "<?php\n" );
+}
+file_put_contents( $fx_admin . '/class-wp-upgrader.php', "<?php\nclass WP_Upgrader {}\n" );
+file_put_contents( $fx_admin . '/class-automatic-upgrader-skin.php', "<?php\nclass Automatic_Upgrader_Skin {}\n" );
+file_put_contents(
+	$fx_admin . '/class-plugin-upgrader.php',
+	"<?php\nclass Plugin_Upgrader {\n\tpublic function __construct( \$skin = null ) {}\n\tpublic function upgrade( \$basename ) {\n\t\t\$GLOBALS['abss_test_plugins'][ \$basename ]['__active'] = false;\n\t\t\$GLOBALS['abss_test_network_plugins'] = array_values( array_diff( \$GLOBALS['abss_test_network_plugins'], array( \$basename ) ) );\n\t\t\$GLOBALS['abss_test_plugins'][ \$basename ]['Version'] = '5.9.8';\n\t\treturn true;\n\t}\n}\n"
+);
+$fx_candidate = array(
+	'type' => 'plugin', 'basename' => 'contact-form-7/wp-contact-form-7.php',
+	'active' => true, 'installed_version' => '5.9', 'new_version' => '5.9.8',
+);
+$fx_do_upgrade = new ReflectionMethod( VulnerableAutoUpdate::class, 'do_upgrade' );
+$fx_do_upgrade->setAccessible( true );
+$fx_bare = new VulnerableAutoUpdate( $clock );
+// Network-activated: reactivation must be network-wide.
+$GLOBALS['abss_test_plugins']         = array( 'contact-form-7/wp-contact-form-7.php' => array( 'Name' => 'CF7', 'Version' => '5.9', '__active' => true ) );
+$GLOBALS['abss_test_network_plugins'] = array( 'contact-form-7/wp-contact-form-7.php' );
+$GLOBALS['abss_test_activations']     = array();
+$outcome = $fx_do_upgrade->invoke( $fx_bare, $fx_candidate );
+check( 'network upgrade ok + active after', true === $outcome['ok'] && true === $outcome['active_after'] );
+check( 'network activation restored network-wide', 1 === count( $GLOBALS['abss_test_activations'] )
+	&& true === $GLOBALS['abss_test_activations'][0][2]
+	&& is_plugin_active_for_network( 'contact-form-7/wp-contact-form-7.php' ) );
+// Site-activated only: reactivation stays site-only.
+$GLOBALS['abss_test_plugins']         = array( 'contact-form-7/wp-contact-form-7.php' => array( 'Name' => 'CF7', 'Version' => '5.9', '__active' => true ) );
+$GLOBALS['abss_test_network_plugins'] = array();
+$GLOBALS['abss_test_activations']     = array();
+$outcome = $fx_do_upgrade->invoke( $fx_bare, $fx_candidate );
+check( 'site activation restored site-only', 1 === count( $GLOBALS['abss_test_activations'] )
+	&& false === $GLOBALS['abss_test_activations'][0][2]
+	&& ! is_plugin_active_for_network( 'contact-form-7/wp-contact-form-7.php' ) );
+foreach ( array( 'file.php', 'misc.php', 'plugin.php', 'class-wp-upgrader.php', 'class-automatic-upgrader-skin.php', 'class-plugin-upgrader.php' ) as $fx_file ) {
+	unlink( $fx_admin . '/' . $fx_file );
+}
+
+
 echo $failures ? "\n{$failures} failure(s)\n" : "\nAll vulnerable auto-update tests passed.\n";
 exit( $failures ? 1 : 0 );

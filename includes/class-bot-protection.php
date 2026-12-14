@@ -1285,6 +1285,16 @@ class BotProtection {
 	 * @return mixed
 	 */
 	public function check_comment( $approved, $commentdata ) { // phpcs:ignore Generic.CodeAnalysis.UnusedFunctionParameter.FoundAfterLastUsed -- Filter signature; comment content is never inspected here.
+		// REST (/wp/v2/comments) and XML-RPC (wp.newComment)
+		// submissions never render the comment form, so they
+		// cannot carry the honeypot/timing/JS fields and must
+		// not be scored as bots for lacking them. Those routes
+		// keep their own authentication, capability and WAF
+		// checks; only form submissions are challenged here.
+		if ( ( defined( 'REST_REQUEST' ) && REST_REQUEST )
+			|| ( defined( 'XMLRPC_REQUEST' ) && XMLRPC_REQUEST ) ) {
+			return $approved;
+		}
 		if ( is_wp_error( $approved ) || 'spam' === $approved || 'trash' === $approved ) {
 			return $approved;
 		}
