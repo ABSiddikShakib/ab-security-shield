@@ -152,6 +152,11 @@ check( 'risky toggles carry confirm data', false !== strpos( $settings_html, 'ab
 check( 'current IP hint shown', false !== strpos( $settings_html, '203.0.113.99' ) );
 check( 'reset form with nonce shown', false !== strpos( $settings_html, 'nonce-for-abss_reset_settings' ) );
 check( 'section anchors present', false !== strpos( $settings_html, 'id="abss-section-hardening"' ) );
+check( 'require-admins warning text renders', false !== strpos( $settings_html, 'Only enable after at least one administrator has enrolled' ) );
+check( 'no boolean warning renders as Careful 1', false === strpos( $settings_html, 'Careful:</strong> 1' ) && false === strpos( $settings_html, 'data-confirm="1"' ) );
+check( 'section nav markup present', false !== strpos( $settings_html, 'class="abss-section-nav"' ) && false !== strpos( $settings_html, 'href="#abss-section-two_factor"' ) );
+$admin_css = file_get_contents( dirname( __DIR__, 2 ) . '/assets/css/admin.css' );
+check( 'section nav links have margin spacing fallback', false !== strpos( $admin_css, '.abss-wrap .abss-section-nav a' ) && false !== strpos( $admin_css, 'margin: 0 16px 4px 0' ) );
 
 // --- Asset loading scope --------------------------------------------------
 $menu = new AdminMenu();

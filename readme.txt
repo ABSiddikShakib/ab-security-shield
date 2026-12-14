@@ -4,7 +4,7 @@ Tags: security, login protection, hardening, file integrity, activity log
 Requires at least: 6.5
 Tested up to: 7.2
 Requires PHP: 8.1
-Stable tag: 1.1.0
+Stable tag: 1.1.1
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -104,6 +104,9 @@ Country blocking contacts the ipapi.co API (https://ipapi.co/) only when country
 
 == Upgrade Notice ==
 
+= 1.1.1 =
+Bug-fix release: corrects the "Require for administrators" warning text on the settings page (it showed "Careful: 1") and settings section nav spacing. No settings or behaviour changes.
+
 = 1.1.0 =
 Adds a weekly email security report, ON by default (Mondays 09:00 site time, to the alert recipient). It summarises data already stored on your site and contacts no external service. Turn it off or change the day under Security Shield > Settings > Email alerts.
 
@@ -129,6 +132,9 @@ Adds optional TOTP two-factor authentication (off by default). Test enrolment an
 QA build. Tested on local WordPress 7.2 and with Plugin Check.
 
 == Changelog ==
+
+= 1.1.1 =
+* Fixed settings page: the "Require for administrators" two-factor warning rendered as "Careful: 1" (a boolean was stored where warning text was expected, which also made the confirmation dialog show "1"); it now shows the real warning, and warning rendering ignores non-text values. Fixed settings section navigation links running together with no spacing in browsers/engines without flex-gap support (margin spacing added).
 
 = 1.1.0 =
 * New weekly email security report (a new feature, so 1.1.0 rather than 1.1.1): plain-text summary of the last 7 days sent via WP-Cron at 09:00 site time on a chosen day (Monday default) to the existing alert recipient, using the core weekly recurrence. On by default like email alerts; disable or change the day under Settings > Email alerts, or send one now from the dashboard (capability + nonce). Content comes only from stored state — activity-log counts (one bounded prepared GROUP BY query; unavailable rather than zero when the log is off), current lockouts, last file-integrity result, vulnerability status respecting the 24-hour details expiry (expired = re-check needed, never safe), last database-check summary, and administrator two-factor counts (no usernames). Action items appear only for real stored issues; no score or grade. No scans are triggered and no external service is contacted. Send success/failure is recorded in the activity log; last-sent time is shown on the dashboard card and settings. Note WP-Cron depends on site visits, so low-traffic sites may receive it late.

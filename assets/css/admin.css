@@ -65,6 +65,12 @@
 	margin: 12px 0 4px;
 }
 
+/* Margin fallback: older engines ignore flex gap, which left the
+   nav links concatenated with no spacing. */
+.abss-wrap .abss-section-nav a {
+	margin: 0 16px 4px 0;
+}
+
 .abss-wrap .abss-section-anchor {
 	scroll-margin-top: 48px;
 }

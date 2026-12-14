@@ -205,7 +205,7 @@ class SettingsPage {
 						name="<?php echo esc_attr( $name ); ?>"
 						value="1"
 						<?php checked( (bool) $value ); ?>
-						<?php if ( ! empty( $field['warning'] ) ) : ?>
+						<?php if ( ! empty( $field['warning'] ) && is_string( $field['warning'] ) ) : ?>
 							class="abss-risky-toggle"
 							data-confirm="<?php echo esc_attr( $field['warning'] ); ?>"
 						<?php endif; ?>
@@ -310,7 +310,7 @@ class SettingsPage {
 			echo '<p class="description">' . esc_html( $field['description'] ) . '</p>';
 		}
 
-		if ( ! empty( $field['warning'] ) ) {
+		if ( ! empty( $field['warning'] ) && is_string( $field['warning'] ) ) {
 			echo '<p class="description abss-warning"><strong>' . esc_html__( 'Careful:', 'ab-security-shield' ) . '</strong> ' . esc_html( $field['warning'] ) . '</p>';
 		}
 	}
@@ -668,8 +668,8 @@ class SettingsPage {
 				'type'           => 'checkbox',
 				'label'          => __( 'Require for administrators', 'ab-security-shield' ),
 				'checkbox_label' => __( 'Administrators must enrol before using wp-admin', 'ab-security-shield' ),
-				'description'    => __( 'Warning: only enable after at least one administrator has enrolled and saved recovery codes, or you may lock admins out of wp-admin (profile and logout stay reachable).', 'ab-security-shield' ),
-				'warning'        => true,
+				'description'    => __( 'Unenrolled administrators are redirected to their profile to enrol (profile and logout stay reachable).', 'ab-security-shield' ),
+				'warning'        => __( 'Only enable after at least one administrator has enrolled and saved recovery codes, or you may lock admins out of wp-admin.', 'ab-security-shield' ),
 			),
 
 			// Log.
