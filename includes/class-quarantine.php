@@ -159,6 +159,83 @@ class Quarantine {
 	}
 
 	/**
+	 * Nginx server snippet denying web access to quarantine.
+	 * Apache/IIS deny files do not apply on nginx, so this
+	 * must be added to the server block by the site owner;
+	 * the plugin never edits server configuration. Adjust
+	 * the path when wp-content is relocated or WordPress is
+	 * installed in a subdirectory.
+	 *
+	 * @return string
+	 */
+	public static function nginx_snippet() {
+		return "# AB Security Shield quarantine: never serve quarantined files.\n"
+			. '# Adjust the path if wp-content is relocated or WordPress is in a subdirectory.' . "\n"
+			. 'location ^~ /wp-content/' . self::DIR_NAME . "/ {\n"
+			. "    deny all;\n"
+			. "    return 403;\n"
+			. "}\n";
+	}
+
+	/**
+	 * Read-only quarantine-directory protection status for
+	 * the admin screen. Viewing status never creates or
+	 * repairs anything; repair happens only during an
+	 * explicit quarantine action.
+	 *
+	 * @return array<string,mixed>
+	 */
+	public function protection_status() {
+		$dir    = $this->quarantine_dir;
+		$exists = is_dir( $dir );
+		$status = array(
+			'dir'                => $dir,
+			'exists'             => $exists,
+			'is_symlink'         => is_link( rtrim( $dir, '/' ) ),
+			'permissions'        => null,
+			'index_present'      => false,
+			'index_correct'      => false,
+			'htaccess_present'   => false,
+			'htaccess_correct'   => false,
+			'web_config_present' => false,
+			'web_config_correct' => false,
+			'stored_name'        => self::STORED_NAME,
+			'stored_extension'   => pathinfo( self::STORED_NAME, PATHINFO_EXTENSION ),
+			'non_executable'     => 'quarantined' === pathinfo( self::STORED_NAME, PATHINFO_EXTENSION ),
+			'protected'          => false,
+		);
+
+		if ( $exists ) {
+			$perms = fileperms( $dir );
+			if ( false !== $perms ) {
+				$status['permissions'] = $perms & 0777;
+			}
+			$keys = array(
+				'index.php'  => 'index',
+				'.htaccess'  => 'htaccess',
+				'web.config' => 'web_config',
+			);
+			foreach ( self::protection_files() as $name => $contents ) {
+				$path                        = $dir . $name;
+				$key                         = $keys[ $name ];
+				$status[ $key . '_present' ] = is_file( $path ) && ! is_link( $path );
+				// phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Read-only verification of a small protection file this class owns.
+				$actual                      = $status[ $key . '_present' ] ? file_get_contents( $path ) : false;
+				$status[ $key . '_correct' ] = is_string( $actual ) && hash_equals( $contents, $actual );
+			}
+		}
+
+		$status['protected'] = $exists
+			&& ! $status['is_symlink']
+			&& $status['index_correct']
+			&& $status['htaccess_correct']
+			&& $status['web_config_correct']
+			&& $status['non_executable'];
+
+		return $status;
+	}
+
+	/**
 	 * All quarantine items, newest first. Includes restored
 	 * and deleted tombstones (history), each with a status.
 	 *
@@ -229,19 +306,34 @@ class Quarantine {
 			return $this->failure( __( 'The file could not be read, so it was not quarantined.', 'ab-security-shield' ) );
 		}
 
-		try {
-			$id = bin2hex( random_bytes( 16 ) );
-		} catch ( Throwable $e ) {
-			// No secure random source: fail honestly rather
-			// than fall back to a predictable directory name.
-			return $this->failure( __( 'No secure random source is available, so quarantine cannot create an unpredictable storage directory. The file was not moved.', 'ab-security-shield' ) );
-		}
-
 		if ( ! $this->ensure_protected_dir( $this->quarantine_dir ) ) {
 			return $this->failure( __( 'The quarantine directory could not be created or protected. The file was not moved.', 'ab-security-shield' ) );
 		}
-		$item_dir = $this->quarantine_dir . $id . '/';
-		if ( ! $this->ensure_protected_dir( $item_dir ) ) {
+
+		// Random 128-bit item directory; regenerate on the
+		// vanishingly unlikely collision with an existing
+		// directory or metadata ID instead of reusing it.
+		$id       = '';
+		$item_dir = '';
+		$existing = $this->load_items();
+		for ( $attempt = 0; $attempt < 3; $attempt++ ) {
+			try {
+				$candidate = bin2hex( random_bytes( 16 ) );
+			} catch ( Throwable $e ) {
+				// No secure random source: fail honestly rather
+				// than fall back to a predictable directory name.
+				return $this->failure( __( 'No secure random source is available, so quarantine cannot create an unpredictable storage directory. The file was not moved.', 'ab-security-shield' ) );
+			}
+			$candidate_dir = $this->quarantine_dir . $candidate . '/';
+			if ( ! isset( $existing[ $candidate ] )
+				&& ! file_exists( $candidate_dir )
+				&& ! is_link( rtrim( $candidate_dir, '/' ) ) ) {
+				$id       = $candidate;
+				$item_dir = $candidate_dir;
+				break;
+			}
+		}
+		if ( '' === $id || ! $this->ensure_protected_dir( $item_dir, true ) ) {
 			return $this->failure( __( 'The quarantine item directory could not be created. The file was not moved.', 'ab-security-shield' ) );
 		}
 
@@ -847,33 +939,64 @@ class Quarantine {
 	}
 
 	/**
-	 * Create a directory (0700) with deny-all protection
-	 * files. Existing protection files are left alone.
+	 * Exact contents of the deny-all protection files.
 	 *
-	 * @param string $dir Directory path with trailing slash.
+	 * @return array<string,string>
+	 */
+	private static function protection_files() {
+		return array(
+			'index.php'  => "<?php\n// Silence is golden.\n",
+			'.htaccess'  => "Require all denied\n<IfModule !mod_authz_core.c>\nOrder deny,allow\nDeny from all\n</IfModule>\n",
+			'web.config' => "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<configuration>\n  <system.webServer>\n    <authorization>\n      <deny users=\"*\" />\n    </authorization>\n  </system.webServer>\n</configuration>\n",
+		);
+	}
+
+	/**
+	 * Create a directory (0700) with deny-all protection
+	 * files, repairing protection files whose contents
+	 * were emptied or tampered with. A symlinked directory
+	 * or protection file is refused outright: following it
+	 * could write outside quarantine.
+	 *
+	 * @param string $dir         Directory path with trailing slash.
+	 * @param bool   $must_create Fail when the directory already exists
+	 *                            (random item directories).
 	 * @return bool
 	 */
-	private function ensure_protected_dir( $dir ) {
+	private function ensure_protected_dir( $dir, $must_create = false ) {
+		$trimmed = rtrim( $dir, '/' );
+		if ( is_link( $trimmed ) || ( file_exists( $trimmed ) && ! is_dir( $trimmed ) ) ) {
+			return false;
+		}
+		if ( $must_create && is_dir( $dir ) ) {
+			return false;
+		}
 		if ( ! is_dir( $dir ) ) {
 			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_mkdir, WordPress.PHP.NoSilencedErrors.Discouraged -- Creating the protected quarantine directory.
-			if ( ! @mkdir( $dir, 0700, true ) && ! is_dir( $dir ) ) {
+			if ( ! @mkdir( $dir, 0700, ! $must_create ) && ! is_dir( $dir ) ) {
+				return false;
+			}
+			if ( is_link( $trimmed ) ) {
 				return false;
 			}
 		}
 		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_chmod, WordPress.PHP.NoSilencedErrors.Discouraged -- Quarantine holds possibly malicious files; owner-only.
 		@chmod( $dir, 0700 );
-		$protection = array(
-			'index.php'  => "<?php\n// Silence is golden.\n",
-			'.htaccess'  => "Require all denied\n<IfModule !mod_authz_core.c>\nOrder deny,allow\nDeny from all\n</IfModule>\n",
-			'web.config' => "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<configuration>\n  <system.webServer>\n    <authorization>\n      <deny users=\"*\" />\n    </authorization>\n  </system.webServer>\n</configuration>\n",
-		);
-		foreach ( $protection as $name => $contents ) {
-			if ( ! is_file( $dir . $name ) ) {
-				// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents, WordPress.PHP.NoSilencedErrors.Discouraged -- Writing deny-all protection files into quarantine.
-				if ( false === @file_put_contents( $dir . $name, $contents ) ) {
+		foreach ( self::protection_files() as $name => $contents ) {
+			$path = $dir . $name;
+			if ( is_link( $path ) || ( file_exists( $path ) && ! is_file( $path ) ) ) {
+				return false;
+			}
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Verifying a small protection file this class owns before trusting it.
+			$actual = is_file( $path ) ? file_get_contents( $path ) : false;
+			if ( ! is_string( $actual ) || ! hash_equals( $contents, $actual ) ) {
+				// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents, WordPress.PHP.NoSilencedErrors.Discouraged -- Writing/repairing deny-all protection files into quarantine.
+				if ( false === @file_put_contents( $path, $contents ) ) {
 					return false;
 				}
 			}
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_chmod, WordPress.PHP.NoSilencedErrors.Discouraged -- Protection files must stay readable by the web server to deny access.
+			@chmod( $path, 0644 );
 		}
 		return true;
 	}
@@ -886,6 +1009,19 @@ class Quarantine {
 	 * @return void
 	 */
 	private function remove_item_dir( $dir ) {
+		// Only a direct random-hex child of the quarantine
+		// directory may ever be removed. Tampered metadata
+		// or a supplied ID containing traversal, an absolute
+		// path or a symlink must not turn cleanup into a
+		// delete primitive elsewhere.
+		$trimmed = rtrim( str_replace( '\\', '/', (string) $dir ), '/' );
+		$parent  = rtrim( str_replace( '\\', '/', $this->quarantine_dir ), '/' );
+		if ( dirname( $trimmed ) !== $parent
+			|| 1 !== preg_match( '/^[a-f0-9]{32}$/', basename( $trimmed ) )
+			|| is_link( $trimmed ) ) {
+			return;
+		}
+		$dir = $trimmed . '/';
 		foreach ( array( self::STORED_NAME, 'index.php', '.htaccess', 'web.config' ) as $name ) {
 			if ( is_file( $dir . $name ) ) {
 				// phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink, WordPress.PHP.NoSilencedErrors.Discouraged -- Cleaning up a quarantine item directory this class created.

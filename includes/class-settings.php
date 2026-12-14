@@ -135,6 +135,10 @@ class Settings {
 			// never blocks anything.
 			'activity_correlation_enabled'        => true,
 			'activity_log_max_rows'               => 10000,
+			// Daily scheduled hash-chain verification with
+			// a tamper alert on break (transition only, so
+			// a known break does not alert every day).
+			'activity_log_chain_verify_enabled'   => true,
 
 			// Email alerts (Phase 7).
 			'alerts_enabled'                      => true,
@@ -159,6 +163,11 @@ class Settings {
 			// enabling adds a code field to the login form.
 			'two_factor_enabled'                  => false,
 			'two_factor_require_admins'           => false,
+			// Passkeys (WebAuthn) as a second factor after the
+			// password. Off by default; needs HTTPS (or
+			// localhost). Turning it off stops passkey
+			// challenges but does not delete credentials.
+			'passkeys_enabled'                    => false,
 
 			// Web application firewall (Phase 16). On by default
 			// in MONITOR mode: matches are counted and logged,
@@ -176,11 +185,55 @@ class Settings {
 			// code-like content). Turning this on inspects
 			// administrators too; expect false positives.
 			'waf_inspect_admins'                  => false,
+			// Sensitive admin endpoints (options, plugin/
+			// theme editors, updates, user management,
+			// import/export, sensitive admin-ajax actions
+			// and REST settings/users/plugins routes):
+			// 'exempt' keeps the historical administrator
+			// exemption there too; 'monitor' inspects
+			// administrators on those endpoints but never
+			// blocks them for it; 'inspect' applies the
+			// normal WAF mode. waf_inspect_admins still
+			// inspects administrators everywhere.
+			'waf_admin_sensitive_policy'          => 'exempt',
 			'waf_max_body_kb'                     => 64,
+			// Oversized-body action: 'block_sensitive'
+			// (default, historical behaviour) blocks an
+			// oversized body in block mode only on
+			// sensitive endpoints (login, XML-RPC, REST
+			// auth, sensitive admin); 'monitor' never
+			// blocks for size alone; 'block_all' blocks
+			// any oversized body in block mode, including
+			// large legitimate editor/import payloads.
+			'waf_oversized_action'                => 'block_sensitive',
+			// Duplicate-parameter (parameter pollution)
+			// detection. Array parameters are exempt;
+			// see Waf::param_pollution_hit().
+			'waf_param_pollution_enabled'         => true,
+			// Dangerous SVG uploads: 'block' rejects them
+			// in block mode (logs in monitor mode);
+			// 'sanitize' rewrites the uploaded file with
+			// script/event/external-reference constructs
+			// removed and rejects it if it cannot be
+			// verified clean afterwards.
+			'waf_svg_action'                      => 'block',
+			// Daily inspected/partial/skipped/oversized
+			// coverage counters (one atomic database
+			// increment per inspected request).
+			'waf_coverage_stats_enabled'          => true,
 			'waf_custom_rules'                    => array(),
 			'waf_exclusions'                      => array(),
 			'waf_rate_limit_enabled'              => true,
 			'waf_rate_limit_per_minute'           => 0,
+			// Signed rule-update feed. Off by default and
+			// there is NO built-in feed URL: the owner
+			// supplies an HTTPS feed and the HMAC secret
+			// shared with that feed. The secret is masked
+			// in the UI and never exported/imported.
+			'waf_rule_feed_enabled'               => false,
+			'waf_rule_feed_url'                   => '',
+			'waf_rule_feed_secret'                => '',
+			'waf_rule_feed_cron_enabled'          => false,
 
 			// Malware scan (Phase 19). Report-only; weekly by
 			// default. Plugin checksums contact WordPress.org
@@ -190,6 +243,31 @@ class Settings {
 			'malware_signatures_enabled'          => true,
 			'malware_max_file_mb'                 => 1,
 			'malware_db_scan_enabled'             => true,
+			'malware_cron_check_enabled'          => true,
+			// Near-real-time integrity watchdog: off by
+			// default (a 5-minute cron that stats critical
+			// files; see IntegrityWatchdog).
+			'integrity_watchdog_enabled'          => false,
+			// Signed threat-intel feeds + privacy reporting.
+			// All off by default with NO built-in endpoint:
+			// the owner supplies an HTTPS URL and the HMAC
+			// secret shared with that endpoint. Secrets are
+			// masked in the UI and never exported/imported.
+			'threat_signature_feed_enabled'       => false,
+			'threat_signature_feed_url'           => '',
+			'threat_signature_feed_secret'        => '',
+			'threat_signature_feed_cron_enabled'  => false,
+			'threat_hash_feed_enabled'            => false,
+			'threat_hash_feed_url'                => '',
+			'threat_hash_feed_secret'             => '',
+			'threat_hash_feed_cron_enabled'       => false,
+			'threat_ip_feed_enabled'              => false,
+			'threat_ip_feed_url'                  => '',
+			'threat_ip_feed_secret'               => '',
+			'threat_ip_feed_cron_enabled'         => false,
+			'threat_report_enabled'               => false,
+			'threat_report_url'                   => '',
+			'threat_report_secret'                => '',
 		);
 	}
 
@@ -205,7 +283,23 @@ class Settings {
 			$stored = array();
 		}
 
-		return self::sanitize( array_merge( self::defaults(), self::migrate_legacy( $stored ) ) );
+		// Per-request cache keyed by the exact stored value:
+		// Settings::get() is called many times per request and
+		// sanitising ~97 keys (incl. regex validation of custom
+		// rules) each time is wasted CPU. Any settings write
+		// changes the stored value, so the key changes with it
+		// and stale values can never be served.
+		static $cache_key = null;
+		static $cache     = null;
+		$key              = md5( (string) json_encode( $stored ) ); // phpcs:ignore WordPress.WP.AlternativeFunctions.json_encode_json_encode -- Cache key only, never output; must not depend on wp_json_encode being loaded.
+		if ( $key === $cache_key && is_array( $cache ) ) {
+			return $cache;
+		}
+
+		$cache_key = $key;
+		$cache     = self::sanitize( array_merge( self::defaults(), self::migrate_legacy( $stored ) ) );
+
+		return $cache;
 	}
 
 	/**
@@ -244,6 +338,9 @@ class Settings {
 			'hardening_csp_mode'           => array( 'off', 'report-only', 'enforce' ),
 			'weekly_report_day'            => array( 'mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun' ),
 			'waf_mode'                     => array( 'monitor', 'learning', 'block' ),
+			'waf_admin_sensitive_policy'   => array( 'exempt', 'monitor', 'inspect' ),
+			'waf_oversized_action'         => array( 'monitor', 'block_sensitive', 'block_all' ),
+			'waf_svg_action'               => array( 'block', 'sanitize' ),
 			'xmlrpc_mode'                  => array( 'default', 'disable_pingback', 'disable_all' ),
 			'malware_scan_schedule'        => array( 'off', 'daily', 'weekly' ),
 			'file_integrity_schedule'      => array( 'twicedaily', 'daily', 'weekly' ),
@@ -351,6 +448,7 @@ class Settings {
 			'weekly_report_enabled',
 			'two_factor_enabled',
 			'two_factor_require_admins',
+			'passkeys_enabled',
 			'country_block_enabled',
 			'waf_enabled',
 			'waf_rule_sqli',
@@ -369,6 +467,20 @@ class Settings {
 			'hsts_preload',
 			'waf_rate_limit_enabled',
 			'malware_db_scan_enabled',
+			'activity_log_chain_verify_enabled',
+			'waf_param_pollution_enabled',
+			'waf_coverage_stats_enabled',
+			'waf_rule_feed_enabled',
+			'waf_rule_feed_cron_enabled',
+			'malware_cron_check_enabled',
+			'integrity_watchdog_enabled',
+			'threat_signature_feed_enabled',
+			'threat_signature_feed_cron_enabled',
+			'threat_hash_feed_enabled',
+			'threat_hash_feed_cron_enabled',
+			'threat_ip_feed_enabled',
+			'threat_ip_feed_cron_enabled',
+			'threat_report_enabled',
 		);
 
 		foreach ( $booleans as $key ) {
@@ -453,6 +565,24 @@ class Settings {
 		$output['vulnerability_api_key'] = isset( $input['vulnerability_api_key'] ) && is_string( $input['vulnerability_api_key'] )
 			? sanitize_text_field( $input['vulnerability_api_key'] )
 			: '';
+
+		// Rule-feed URL: syntax-level validation only here
+		// (HTTPS, public host shape, no credentials, port
+		// 443 only). DNS/SSRF resolution checks run at
+		// fetch time in WafRuleFeed, never on settings
+		// save, so saving settings makes no network call.
+		// An invalid URL stores as empty (feed inert)
+		// rather than storing a dangerous endpoint.
+		foreach ( array( 'waf_rule_feed', 'threat_signature_feed', 'threat_hash_feed', 'threat_ip_feed', 'threat_report' ) as $feed_prefix ) {
+			$feed_url                           = isset( $input[ $feed_prefix . '_url' ] ) && is_string( $input[ $feed_prefix . '_url' ] )
+				? trim( $input[ $feed_prefix . '_url' ] ) : '';
+			$output[ $feed_prefix . '_url' ]    = '' !== $feed_url && null === WafRuleFeed::validate_url_syntax( $feed_url )
+				? $feed_url : '';
+			$feed_secret                        = isset( $input[ $feed_prefix . '_secret' ] ) && is_string( $input[ $feed_prefix . '_secret' ] )
+				? trim( $input[ $feed_prefix . '_secret' ] ) : '';
+			$output[ $feed_prefix . '_secret' ] = 1 === preg_match( '/^[A-Za-z0-9+\/=_.\-]{16,256}$/', $feed_secret )
+				? $feed_secret : '';
+		}
 
 		// Return in defaults order so stored values compare cleanly.
 		return array_merge( $defaults, $output );

@@ -66,7 +66,12 @@ class Plugin {
 		( new EmailAlerts() )->register();
 		( new WeeklyReport() )->register();
 		( new TwoFactor() )->register();
+		( new WebAuthn() )->register();
 		( new SessionManager() )->register();
+		( new WafRateLimit() )->register();
+		( new WafRuleFeed() )->register();
+		( new ThreatIntelFeed() )->register();
+		( new IntegrityWatchdog() )->register();
 		ClientIp::register();
 		// Cloudflare-range refresh only while cloudflare mode
 		// is selected; clear it when the mode changes away.

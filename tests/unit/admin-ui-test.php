@@ -82,7 +82,7 @@ foreach ( $GLOBALS['abss_test_hooks']['admin_init'] as $callback ) {
 check( 'setting registered for abss_settings', 'abss_settings' === $GLOBALS['abss_test_registered']['option'] );
 check( 'setting not exposed in REST', false === $GLOBALS['abss_test_registered']['args']['show_in_rest'] );
 check( 'eight sections registered', 8 === count( $GLOBALS['abss_test_sections'] ) );
-check( 'all 66 fields registered', 66 === count( $GLOBALS['abss_test_fields'] ) );
+check( 'all 94 fields registered', 94 === count( $GLOBALS['abss_test_fields'] ) );
 
 // --- Form sanitisation ----------------------------------------------------
 $page = new SettingsPage();

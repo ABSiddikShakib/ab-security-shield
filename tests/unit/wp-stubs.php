@@ -179,6 +179,9 @@ if ( ! class_exists( 'WP_User' ) ) {
 	class WP_User {
 		public $ID;
 		public $user_login;
+		public $user_email = '';
+		public $user_pass = '';
+		public $display_name = '';
 		public $roles = array();
 		public function __construct( $id = 0, $login = '' ) {
 			$this->ID         = $id;

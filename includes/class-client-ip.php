@@ -188,7 +188,15 @@ class ClientIp {
 	 * @return void
 	 */
 	public static function register() {
-		add_action( self::CF_CRON_HOOK, array( __CLASS__, 'cron_update_cloudflare_ranges' ) );
+		// Called from the WAF, the main bootstrap and the
+		// settings-change sync; register the cron callback
+		// once, but still run the schedule check below on
+		// every call so a mode change takes effect at once.
+		static $registered = false;
+		if ( ! $registered ) {
+			$registered = true;
+			add_action( self::CF_CRON_HOOK, array( __CLASS__, 'cron_update_cloudflare_ranges' ) );
+		}
 
 		if ( 'cloudflare' === Settings::get( 'trusted_proxy_mode', 'off' )
 			&& function_exists( 'wp_next_scheduled' )

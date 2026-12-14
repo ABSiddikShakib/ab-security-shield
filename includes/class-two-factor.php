@@ -41,19 +41,28 @@ defined( 'ABSPATH' ) || exit;
  * one row remains. A second row must never resurrect an old
  * secret or spent recovery codes.
  *
- * WebAuthn/passkeys: NOT implemented, and no UI claims
- * otherwise. Architecture for a future phase: a provider
- * interface with register_options()/verify_attestation()
- * and assert_options()/verify_assertion() returning a
- * verified credential ID, credentials stored per user as
- * (credential_id, public_key, sign_count, transports) in
- * dedicated meta, challenges as short-lived signed
- * transients bound to the user, RP ID/origin validated
- * server-side, sign-count regression treated as cloning.
- * It needs a vetted CBOR/COSE implementation and real
- * browser/authenticator testing; hand-rolling attestation
- * parsing in this plugin would be worse than not offering
- * it. TOTP + recovery codes remain the only factors.
+ * WebAuthn/passkeys live in WebAuthn (class-web-authn.php):
+ * a passkey satisfies this same second-factor check after
+ * the password via a single-use verified token consumed
+ * here. A user counts as enrolled with a TOTP secret, a
+ * passkey, or both; recovery codes work in all cases.
+ *
+ * Replay protection storage: the last accepted step lives
+ * in the dedicated wp_abss_totp_replay table (user_id
+ * primary key), claimed by one guarded UPDATE
+ * (last_step < step) with an insert-retry for the first
+ * claim, so concurrent reuse of one code cannot both win
+ * on MySQL or SQLite. Existing usermeta last-step values
+ * are migrated in a bounded batch when the table is
+ * created and lazily per user after that (the usermeta
+ * value seeds the table row and a code at or below it is
+ * refused); the table is authoritative once a row exists.
+ * Each successful claim also mirrors the step back to
+ * usermeta, purely so a plugin downgrade does not reopen
+ * a replay window; if the table itself is unavailable
+ * (database error), the previous atomic usermeta claim is
+ * the fallback rather than locking every enrolled user
+ * out.
  *
  */
 
@@ -73,6 +82,22 @@ class TwoFactor {
 	const META_LAST_STEP     = 'abss_2fa_last_step';
 	const META_PENDING       = 'abss_2fa_pending_secret';
 	const META_PENDING_UNTIL = 'abss_2fa_pending_until';
+
+	/**
+	 * Schema version option for the TOTP replay table.
+	 */
+	const REPLAY_DB_VERSION_OPTION = 'abss_totp_replay_db_version';
+
+	/**
+	 * Current replay-table schema version.
+	 */
+	const REPLAY_DB_VERSION = 1;
+
+	/**
+	 * Legacy usermeta rows migrated per table creation;
+	 * the rest migrate lazily per user (see claim_last_step()).
+	 */
+	const REPLAY_MIGRATION_BATCH = 500;
 
 	/**
 	 * Pending enrolments expire after 15 minutes.
@@ -143,15 +168,18 @@ class TwoFactor {
 	 * @return void
 	 */
 	public function register() {
+		self::ensure_replay_table_if_needed();
 		add_filter( 'authenticate', array( $this, 'verify_login' ), 50, 3 );
+		add_action( 'deleted_user', array( $this, 'cleanup_deleted_user' ) );
 		add_action( 'application_password_did_authenticate', array( $this, 'note_app_password_auth' ) );
 		add_action( 'login_form', array( $this, 'render_login_field' ) );
 		add_action( 'woocommerce_login_form', array( $this, 'render_woocommerce_login_field' ) );
 		add_action( 'admin_init', array( $this, 'enforce_admin_enrolment' ) );
+		add_filter( 'rest_pre_dispatch', array( $this, 'enforce_admin_enrolment_rest' ), 10, 3 );
 	}
 
 	/**
-	 * Whether two-factor is switched on site-wide.
+	 * Whether authenticator-app two-factor is switched on.
 	 *
 	 * @return bool
 	 */
@@ -160,7 +188,25 @@ class TwoFactor {
 	}
 
 	/**
-	 * Whether this user has completed enrolment.
+	 * Whether passkeys are switched on.
+	 *
+	 * @return bool
+	 */
+	public function passkeys_enabled() {
+		return (bool) Settings::get( 'passkeys_enabled', false );
+	}
+
+	/**
+	 * Whether any second factor is switched on site-wide.
+	 *
+	 * @return bool
+	 */
+	public function any_factor_enabled() {
+		return $this->is_enabled() || $this->passkeys_enabled();
+	}
+
+	/**
+	 * Whether this user has completed TOTP enrolment.
 	 *
 	 * @param int $user_id User ID.
 	 * @return bool
@@ -168,6 +214,32 @@ class TwoFactor {
 	public function user_enrolled( $user_id ) {
 		return (bool) $this->meta_first( $user_id, self::META_ENABLED )
 			&& '' !== (string) $this->meta_first( $user_id, self::META_SECRET );
+	}
+
+	/**
+	 * Whether this user has any usable second factor: a
+	 * TOTP secret (when TOTP is on) or a passkey (when
+	 * passkeys are on). This is the enrolment test for the
+	 * login challenge and require-admins enforcement, so a
+	 * passkey-only administrator counts as enrolled.
+	 *
+	 * @param int $user_id User ID.
+	 * @return bool
+	 */
+	public function has_second_factor( $user_id ) {
+		if ( $this->is_enabled() && $this->user_enrolled( $user_id ) ) {
+			return true;
+		}
+
+		if ( $this->passkeys_enabled() ) {
+			try {
+				return ( new WebAuthn( $this->clock ) )->credential_count( (int) $user_id ) > 0;
+			} catch ( Throwable $e ) {
+				return false;
+			}
+		}
+
+		return false;
 	}
 
 	/**
@@ -179,11 +251,11 @@ class TwoFactor {
 	 * @return WP_User|WP_Error|null
 	 */
 	public function verify_login( $user, $username, $password ) { // phpcs:ignore Generic.CodeAnalysis.UnusedFunctionParameter.FoundAfterLastUsed -- Filter signature; credentials already verified by core.
-		if ( ! $user instanceof WP_User || ! $this->is_enabled() ) {
+		if ( ! $user instanceof WP_User || ! $this->any_factor_enabled() ) {
 			return $user;
 		}
 
-		if ( ! $this->user_enrolled( $user->ID ) || $this->app_password_user_id === (int) $user->ID ) {
+		if ( ! $this->has_second_factor( $user->ID ) || $this->app_password_user_id === (int) $user->ID ) {
 			return $user;
 		}
 
@@ -194,9 +266,27 @@ class TwoFactor {
 			return $user;
 		}
 
+		// Passkey path: the assertion ceremony already ran
+		// (WebAuthn::verify_assertion) and left a single-use
+		// token bound to this account. It is consumed only
+		// here, after core verified the password, so a wrong
+		// password does not burn it and a token alone (no
+		// password) never authenticates anyone.
+		if ( $this->passkeys_enabled() ) {
+			// phpcs:ignore WordPress.Security.NonceVerification.Missing -- Login form is core's; the token itself is the credential being consumed.
+			$token = isset( $_POST['abss_passkey_token'] ) ? sanitize_text_field( wp_unslash( $_POST['abss_passkey_token'] ) ) : '';
+
+			if ( '' !== $token
+				&& ( new WebAuthn( $this->clock ) )->consume_verified_token( $token, (int) $user->ID ) ) {
+				return $user;
+			}
+		}
+
 		return new WP_Error(
 			'abss_two_factor_failed',
-			__( '<strong>Error:</strong> Enter the two-factor code from your authenticator app, or a recovery code.', 'ab-security-shield' )
+			$this->passkeys_enabled()
+				? __( '<strong>Error:</strong> Enter the two-factor code from your authenticator app or a recovery code, or use your passkey.', 'ab-security-shield' )
+				: __( '<strong>Error:</strong> Enter the two-factor code from your authenticator app, or a recovery code.', 'ab-security-shield' )
 		);
 	}
 
@@ -221,7 +311,7 @@ class TwoFactor {
 	 * @return void
 	 */
 	public function render_login_field() {
-		if ( ! $this->is_enabled() ) {
+		if ( ! $this->any_factor_enabled() ) {
 			return;
 		}
 		?>
@@ -240,7 +330,7 @@ class TwoFactor {
 	 * @return void
 	 */
 	public function render_woocommerce_login_field() {
-		if ( ! $this->is_enabled() ) {
+		if ( ! $this->any_factor_enabled() ) {
 			return;
 		}
 		?>
@@ -252,32 +342,111 @@ class TwoFactor {
 	}
 
 	/**
-	 * When required, administrators without enrolment are sent to
-	 * their profile until they enrol. Profile, logout and AJAX
-	 * stay reachable so nobody is trapped.
+	 * Whether require-admins enforcement currently applies
+	 * to the signed-in user: feature on, requirement on,
+	 * administrator, no second factor yet. A passkey counts
+	 * as enrolled exactly like a TOTP secret.
+	 *
+	 * Application-password authentication is exempt, as at
+	 * login: those are separate revocable credentials, and
+	 * the exemption is recognised only when core actually
+	 * authenticated with one during this request.
+	 *
+	 * @return bool
+	 */
+	private function admin_enrolment_required() {
+		if ( ! $this->any_factor_enabled()
+			|| ! Settings::get( 'two_factor_require_admins', false ) ) {
+			return false;
+		}
+
+		if ( ! is_user_logged_in() || ! current_user_can( 'manage_options' ) ) {
+			return false;
+		}
+
+		if ( (int) get_current_user_id() === $this->app_password_user_id ) {
+			return false;
+		}
+
+		return ! $this->has_second_factor( get_current_user_id() );
+	}
+
+	/**
+	 * When required, administrators without a second factor
+	 * are sent to their profile until they enrol. Only the
+	 * profile screen and the enrolment actions themselves
+	 * stay reachable: a blanket admin-ajax/admin-post
+	 * exemption would let an unenrolled administrator use
+	 * every AJAX and admin-post handler on the site (plugin
+	 * installs, settings changes) without ever enrolling,
+	 * which is exactly what the requirement exists to stop.
+	 * Heartbeat stays allowed so the profile screen does
+	 * not report a spurious session expiry.
 	 *
 	 * @return void
 	 */
 	public function enforce_admin_enrolment() {
-		if ( ! $this->is_enabled() || ! Settings::get( 'two_factor_require_admins', false ) ) {
+		if ( ! $this->admin_enrolment_required() ) {
 			return;
 		}
 
-		if ( wp_doing_ajax() || ! is_user_logged_in() || ! current_user_can( 'manage_options' ) ) {
-			return;
-		}
+		if ( wp_doing_ajax() ) {
+			// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Action name only selects the whitelist; handlers verify their own nonce/capability.
+			$action = isset( $_REQUEST['action'] ) ? sanitize_key( wp_unslash( $_REQUEST['action'] ) ) : '';
 
-		if ( $this->user_enrolled( get_current_user_id() ) ) {
-			return;
+			if ( in_array( $action, array( 'heartbeat', 'abss_passkey_register_options', 'abss_passkey_register_verify' ), true ) ) {
+				return;
+			}
+
+			if ( function_exists( 'wp_send_json_error' ) ) {
+				wp_send_json_error(
+					array( 'message' => __( 'Enrol in two-factor authentication from your profile before using wp-admin.', 'ab-security-shield' ) ),
+					403
+				);
+			}
+			exit;
 		}
 
 		global $pagenow;
-		if ( in_array( $pagenow, array( 'profile.php', 'admin-post.php', 'admin-ajax.php' ), true ) ) {
+
+		if ( 'profile.php' === $pagenow ) {
 			return;
+		}
+
+		if ( 'admin-post.php' === $pagenow ) {
+			// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Action name only selects the whitelist; handlers verify their own nonce/capability.
+			$action = isset( $_REQUEST['action'] ) ? sanitize_key( wp_unslash( $_REQUEST['action'] ) ) : '';
+
+			if ( in_array( $action, array( 'abss_2fa_start', 'abss_2fa_confirm', 'abss_2fa_disable', 'abss_2fa_recovery', 'abss_passkey_delete' ), true ) ) {
+				return;
+			}
 		}
 
 		wp_safe_redirect( add_query_arg( 'abss_2fa_required', '1', admin_url( 'profile.php' ) ) );
 		exit;
+	}
+
+	/**
+	 * REST counterpart of enforce_admin_enrolment(): an
+	 * unenrolled administrator's cookie-authenticated REST
+	 * requests are refused until they enrol. Anonymous and
+	 * non-admin requests are untouched.
+	 *
+	 * @param mixed $result  Pre-dispatch result.
+	 * @param mixed $server  REST server (unused).
+	 * @param mixed $request REST request (unused).
+	 * @return mixed Result, or WP_Error when enrolment is required.
+	 */
+	public function enforce_admin_enrolment_rest( $result, $server = null, $request = null ) { // phpcs:ignore Generic.CodeAnalysis.UnusedFunctionParameter.FoundAfterLastUsed -- Filter signature.
+		if ( null !== $result || ! $this->admin_enrolment_required() ) {
+			return $result;
+		}
+
+		return new WP_Error(
+			'abss_two_factor_required',
+			__( 'Enrol in two-factor authentication from your profile before using the REST API.', 'ab-security-shield' ),
+			array( 'status' => 403 )
+		);
 	}
 
 	/**
@@ -358,18 +527,66 @@ class TwoFactor {
 	}
 
 	/**
-	 * Disable two-factor for a user and wipe all its data.
+	 * Disable authenticator-app two-factor for a user and
+	 * wipe its data, including the replay-table row.
+	 *
+	 * Passkeys are separate credentials and are not removed
+	 * here (the administrator reset path removes them
+	 * explicitly). While passkeys remain, recovery codes
+	 * are kept: they are the fallback if the passkey is
+	 * lost, and wiping them would leave a passkey-only
+	 * account with no way back in.
 	 *
 	 * @param int $user_id User ID.
 	 * @return void
 	 */
 	public function disable( $user_id ) {
-		foreach ( array( self::META_SECRET, self::META_ENABLED, self::META_RECOVERY, self::META_LAST_STEP, self::META_PENDING, self::META_PENDING_UNTIL ) as $key ) {
+		global $wpdb;
+
+		$keep_recovery = false;
+		if ( $this->passkeys_enabled() ) {
+			try {
+				$keep_recovery = ( new WebAuthn( $this->clock ) )->credential_count( (int) $user_id ) > 0;
+			} catch ( Throwable $e ) {
+				$keep_recovery = false;
+			}
+		}
+
+		$keys = array( self::META_SECRET, self::META_ENABLED, self::META_LAST_STEP, self::META_PENDING, self::META_PENDING_UNTIL );
+		if ( ! $keep_recovery ) {
+			$keys[] = self::META_RECOVERY;
+		}
+
+		foreach ( $keys as $key ) {
 			delete_user_meta( $user_id, $key );
 		}
 
+		self::ensure_replay_table_if_needed();
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom plugin table; values bound by $wpdb->delete().
+		$wpdb->delete(
+			self::replay_table_name(),
+			array( 'user_id' => (int) $user_id ),
+			array( '%d' )
+		);
+
 		$this->log_event( 'two_factor_disabled', $user_id );
 		$this->invalidate_sessions( $user_id );
+	}
+
+	/**
+	 * Remove a deleted user's TOTP replay row. Core deletes
+	 * usermeta on user deletion; the custom replay table is
+	 * this plugin's responsibility.
+	 *
+	 * @param int $user_id Deleted user ID.
+	 * @return void
+	 */
+	public function cleanup_deleted_user( $user_id ) {
+		global $wpdb;
+
+		self::ensure_replay_table_if_needed();
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom plugin table; values bound by $wpdb->delete(), owner-scoped.
+		$wpdb->delete( self::replay_table_name(), array( 'user_id' => (int) $user_id ), array( '%d' ) );
 	}
 
 	/**
@@ -439,6 +656,26 @@ class TwoFactor {
 		}
 
 		return array( $codes, $hashes );
+	}
+
+	/**
+	 * Issue recovery codes only when none exist yet. Used
+	 * when a passkey becomes the user's first second factor:
+	 * the codes are shown once by the profile screen.
+	 *
+	 * @param int $user_id User ID.
+	 * @return string[]|null Plain codes to show once, or null
+	 *                       when codes already exist or secure
+	 *                       randomness is unavailable.
+	 */
+	public function issue_recovery_codes_if_none( $user_id ) {
+		if ( $this->recovery_remaining( $user_id ) > 0 ) {
+			return null;
+		}
+
+		$codes = $this->issue_recovery_codes( $user_id );
+
+		return false === $codes ? null : $codes;
 	}
 
 	/**
@@ -586,19 +823,149 @@ class TwoFactor {
 	}
 
 	/**
+	 * TOTP replay table name.
+	 *
+	 * @return string
+	 */
+	public static function replay_table_name() {
+		global $wpdb;
+
+		return $wpdb->prefix . 'abss_totp_replay';
+	}
+
+	/**
+	 * Create the replay table when the schema version is
+	 * behind. Migration-safe: runs on activation, plugin
+	 * load and lazily before a claim; one option read when
+	 * current.
+	 *
+	 * @return void
+	 */
+	public static function ensure_replay_table_if_needed() {
+		if ( (int) get_option( self::REPLAY_DB_VERSION_OPTION, 0 ) >= self::REPLAY_DB_VERSION ) {
+			return;
+		}
+
+		self::create_replay_table();
+		update_option( self::REPLAY_DB_VERSION_OPTION, self::REPLAY_DB_VERSION, false );
+	}
+
+	/**
+	 * Create the replay table via dbDelta and migrate legacy
+	 * usermeta last-step values in one bounded batch. Any
+	 * users beyond the batch migrate lazily on their next
+	 * claim (see claim_last_step()), so a large site never
+	 * pays an unbounded migration on one request.
+	 *
+	 * The user_id column is the primary key: one row per account is
+	 * what makes the insert-retry claim race-safe.
+	 *
+	 * @return void
+	 */
+	public static function create_replay_table() {
+		global $wpdb;
+
+		if ( ! isset( $wpdb ) || ! is_object( $wpdb ) ) {
+			return;
+		}
+
+		if ( ! function_exists( 'dbDelta' ) && defined( 'ABSPATH' )
+			&& file_exists( ABSPATH . 'wp-admin/includes/upgrade.php' ) ) {
+			require_once ABSPATH . 'wp-admin/includes/upgrade.php';
+		}
+
+		if ( ! function_exists( 'dbDelta' ) ) {
+			return;
+		}
+
+		$table   = self::replay_table_name();
+		$charset = $wpdb->get_charset_collate();
+
+		$sql = "CREATE TABLE {$table} (
+			user_id bigint(20) unsigned NOT NULL,
+			last_step bigint(20) unsigned NOT NULL DEFAULT 0,
+			updated_at bigint(20) unsigned NOT NULL DEFAULT 0,
+			PRIMARY KEY  (user_id)
+		) {$charset};";
+
+		dbDelta( $sql );
+
+		self::migrate_legacy_last_steps();
+	}
+
+	/**
+	 * Bounded migration of legacy usermeta last-step values
+	 * into the replay table. First row wins for duplicate
+	 * meta rows, matching every other read in this class.
+	 * Existing table rows are never overwritten (the insert
+	 * fails on the primary key and is ignored).
+	 *
+	 * @return void
+	 */
+	private static function migrate_legacy_last_steps() {
+		global $wpdb;
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Core usermeta table; prepared, bounded migration read.
+		$rows = $wpdb->get_results(
+			$wpdb->prepare(
+				'SELECT user_id, meta_value FROM %i WHERE meta_key = %s ORDER BY umeta_id ASC LIMIT %d',
+				$wpdb->usermeta,
+				self::META_LAST_STEP,
+				self::REPLAY_MIGRATION_BATCH
+			)
+		);
+
+		if ( ! is_array( $rows ) ) {
+			return;
+		}
+
+		$seen = array();
+		foreach ( $rows as $row ) {
+			if ( ! isset( $row->user_id, $row->meta_value ) ) {
+				continue;
+			}
+
+			$user_id = (int) $row->user_id;
+			$step    = (int) $row->meta_value;
+
+			if ( $user_id <= 0 || $step <= 0 || isset( $seen[ $user_id ] ) ) {
+				continue;
+			}
+			$seen[ $user_id ] = true;
+
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- Custom plugin table; values bound by $wpdb->insert().
+			$wpdb->insert(
+				self::replay_table_name(),
+				array(
+					'user_id'    => $user_id,
+					'last_step'  => $step,
+					'updated_at' => time(),
+				),
+				array( '%d', '%d', '%d' )
+			);
+		}
+	}
+
+	/**
 	 * Atomically claim a TOTP time step for replay protection.
 	 *
-	 * One prepared UPDATE on usermeta guarded by
-	 * (meta_value + 0) < step, checked by affected rows — the
-	 * read-then-write it replaces let two concurrent requests
-	 * both read the old step and both accept the same code.
-	 * When no meta row exists yet (legacy enrolment), an
-	 * INSERT ... SELECT ... WHERE NOT EXISTS creates it;
-	 * usermeta has no unique key on (user_id, meta_key), so
-	 * that first-claim race is narrowed to a single statement
-	 * rather than eliminated on MySQL — enrolment itself
-	 * claims a step, so in practice the row exists before any
-	 * login code is verified.
+	 * One guarded UPDATE on the replay table
+	 * (last_step < step), checked by affected rows: two
+	 * concurrent requests presenting the same captured code
+	 * cannot both win. When no row exists yet, the legacy
+	 * usermeta value decides first — a code at or below it
+	 * is a replay of a pre-upgrade acceptance and is
+	 * refused (seeding the table row at the legacy step);
+	 * a newer code INSERTs its row, and a concurrent first
+	 * claim loses on the primary key and retries the UPDATE
+	 * once, where it now sees the winner's step. This
+	 * UPDATE/INSERT-retry shape is portable across MySQL
+	 * and SQLite; no vendor upsert syntax is used.
+	 *
+	 * If the table query itself errors (table missing or
+	 * database failure), the previous atomic usermeta claim
+	 * is the fallback: still replay-protected, rather than
+	 * locking every enrolled user out over a storage fault.
 	 *
 	 * @param int $user_id User ID.
 	 * @param int $step    Candidate time step.
@@ -609,6 +976,145 @@ class TwoFactor {
 
 		$user_id = (int) $user_id;
 		$step    = (int) $step;
+
+		self::ensure_replay_table_if_needed();
+
+		// The usermeta mirror is checked first: it records
+		// claims made before the table existed, while the
+		// table was unavailable (fallback), or by an older
+		// plugin version after a downgrade/upgrade cycle.
+		// A code at or below it is a replay, whatever the
+		// table row says; sync the row up to it and refuse.
+		$legacy = (int) $this->meta_first( $user_id, self::META_LAST_STEP );
+
+		if ( $legacy >= $step ) {
+			if ( $legacy > 0 ) {
+				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom plugin table; prepared statement.
+				$wpdb->query(
+					$wpdb->prepare(
+						'UPDATE %i SET last_step = %d, updated_at = %d WHERE user_id = %d AND last_step < %d',
+						self::replay_table_name(),
+						$legacy,
+						$this->now(),
+						$user_id,
+						$legacy
+					)
+				);
+				// Seed the row when none exists yet; a
+				// duplicate-key failure just means the
+				// UPDATE above already handled it.
+				// Duplicate-key failure is an expected outcome here
+				// (atomic claim/race), not an error to display/log.
+				$abss_suppress = $wpdb->suppress_errors( true );
+				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- Custom plugin table; values bound by $wpdb->insert().
+				$wpdb->insert(
+					self::replay_table_name(),
+					array(
+						'user_id'    => $user_id,
+						'last_step'  => $legacy,
+						'updated_at' => $this->now(),
+					),
+					array( '%d', '%d', '%d' )
+				);
+				$wpdb->suppress_errors( $abss_suppress );
+			}
+			return false;
+		}
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom plugin table; prepared statement, affected-rows check is the atomicity mechanism.
+		$updated = $wpdb->query(
+			$wpdb->prepare(
+				'UPDATE %i SET last_step = %d, updated_at = %d WHERE user_id = %d AND last_step < %d',
+				self::replay_table_name(),
+				$step,
+				$this->now(),
+				$user_id,
+				$step
+			)
+		);
+
+		if ( false === $updated ) {
+			return $this->claim_last_step_legacy( $user_id, $step );
+		}
+
+		if ( (int) $updated >= 1 ) {
+			$this->mirror_last_step( $user_id, $step );
+			return true;
+		}
+
+		// First claim for this account: insert the row.
+		// Duplicate-key failure is an expected outcome here
+		// (atomic claim/race), not an error to display/log.
+		$abss_suppress = $wpdb->suppress_errors( true );
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- Custom plugin table; values bound by $wpdb->insert().
+		$inserted = $wpdb->insert(
+			self::replay_table_name(),
+			array(
+				'user_id'    => $user_id,
+				'last_step'  => $step,
+				'updated_at' => $this->now(),
+			),
+			array( '%d', '%d', '%d' )
+		);
+		$wpdb->suppress_errors( $abss_suppress );
+
+		if ( false !== $inserted ) {
+			$this->mirror_last_step( $user_id, $step );
+			return true;
+		}
+
+		// Lost the insert race (or a row appeared): retry
+		// the guarded UPDATE once. It wins only if the
+		// existing step is older than this code's step.
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom plugin table; prepared statement, affected-rows check is the atomicity mechanism.
+		$updated = $wpdb->query(
+			$wpdb->prepare(
+				'UPDATE %i SET last_step = %d, updated_at = %d WHERE user_id = %d AND last_step < %d',
+				self::replay_table_name(),
+				$step,
+				$this->now(),
+				$user_id,
+				$step
+			)
+		);
+
+		if ( false !== $updated && (int) $updated >= 1 ) {
+			$this->mirror_last_step( $user_id, $step );
+			return true;
+		}
+
+		return false;
+	}
+
+	/**
+	 * Mirror a claimed step back to usermeta. Compatibility
+	 * only (downgrade safety, and the legacy fallback claim
+	 * reads it); the replay table is authoritative.
+	 *
+	 * @param int $user_id User ID.
+	 * @param int $step    Claimed step.
+	 * @return void
+	 */
+	private function mirror_last_step( $user_id, $step ) {
+		$this->meta_write( $user_id, self::META_LAST_STEP, $step );
+	}
+
+	/**
+	 * Fallback claim on usermeta, used only when the replay
+	 * table query errors. One guarded UPDATE
+	 * ((meta_value + 0) < step); when no meta row exists,
+	 * INSERT ... SELECT ... WHERE NOT EXISTS creates it.
+	 * usermeta has no unique key on (user_id, meta_key), so
+	 * that first-claim race is narrowed to a single
+	 * statement rather than eliminated — acceptable for a
+	 * fallback that runs only while the table is broken.
+	 *
+	 * @param int $user_id User ID.
+	 * @param int $step    Candidate time step.
+	 * @return bool Whether this request claimed the step.
+	 */
+	private function claim_last_step_legacy( $user_id, $step ) {
+		global $wpdb;
 
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Core usermeta table; prepared statement, affected-rows check is the atomicity mechanism.
 		$updated = $wpdb->query(
@@ -623,9 +1129,6 @@ class TwoFactor {
 		);
 
 		if ( (int) $updated >= 1 ) {
-			// >= 1, not === 1: duplicate meta rows all move
-			// together, and that still counts as this
-			// request winning the claim.
 			$this->forget_meta_cache( $user_id );
 			return true;
 		}
@@ -636,9 +1139,6 @@ class TwoFactor {
 			return false;
 		}
 
-		// No row moved: either the step was already claimed
-		// (replay) or the row does not exist yet. Try to create
-		// it in one statement; affected rows decide.
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Core usermeta table; prepared statement, affected-rows check is the atomicity mechanism.
 		$inserted = $wpdb->query(
 			$wpdb->prepare(

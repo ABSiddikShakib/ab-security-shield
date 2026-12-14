@@ -21,6 +21,17 @@ class ABSS_Fake_WPDB {
 	}
 
 	public $info_schema_rows = null;
+	// When true, the next rate-limit INSERT simulates a
+	// concurrent first request winning the bucket: a
+	// competing row (hit_count 5) appears and our insert
+	// is rejected on the unique bucket key.
+	public $simulate_rate_insert_race = false;
+	public $insert_id = 0;
+	// When true, replay-table UPDATEs error (fallback path).
+	public $simulate_replay_error = false;
+	// When set to a step, the next replay INSERT simulates a
+	// concurrent first claim winning with that step.
+	public $simulate_replay_insert_race_step = null;
 	public $info_schema_pk_rows = null;
 	private $suppress = false;
 
@@ -64,7 +75,50 @@ class ABSS_Fake_WPDB {
 	}
 
 	public function insert( $table, $data, $formats = null ) {
-		$data['id'] = $this->next_id++;
+		// Rate-limit buckets have a unique bucket_key.
+		if ( false !== strpos( $table, 'abss_rate_limits' ) && isset( $data['bucket_key'] ) ) {
+			if ( $this->simulate_rate_insert_race ) {
+				$this->simulate_rate_insert_race = false;
+				$competing              = $data;
+				$competing['hit_count'] = 5;
+				$competing['id']        = $this->next_id++;
+				$this->tables[ $table ][] = (object) $competing;
+				return false;
+			}
+			foreach ( $this->rows( $table ) as $row ) {
+				if ( isset( $row->bucket_key ) && $row->bucket_key === $data['bucket_key'] ) {
+					return false;
+				}
+			}
+		}
+		// Batch C unique keys: replay user_id, credential
+		// hash, challenge token hash.
+		$unique_keys = array(
+			'abss_totp_replay'          => 'user_id',
+			'abss_webauthn_credentials' => 'credential_id_hash',
+			'abss_webauthn_challenges'  => 'token_hash',
+		);
+		foreach ( $unique_keys as $suffix => $key ) {
+			if ( false !== strpos( $table, $suffix ) && isset( $data[ $key ] ) ) {
+				if ( 'abss_totp_replay' === $suffix
+					&& null !== $this->simulate_replay_insert_race_step ) {
+					$competing              = $data;
+					$competing['last_step'] = $this->simulate_replay_insert_race_step;
+					$this->simulate_replay_insert_race_step = null;
+					$this->tables[ $table ][] = (object) $competing;
+					return false;
+				}
+				foreach ( $this->rows( $table ) as $row ) {
+					if ( isset( $row->$key ) && (string) $row->$key === (string) $data[ $key ] ) {
+						return false;
+					}
+				}
+			}
+		}
+		if ( ! isset( $data['id'] ) ) {
+			$data['id'] = $this->next_id++;
+		}
+		$this->insert_id = (int) $data['id'];
 		$this->tables[ $table ][] = (object) $data;
 		return 1;
 	}
@@ -99,6 +153,23 @@ class ABSS_Fake_WPDB {
 		$this->queries[] = $query;
 		$table = $this->table_from_query( $query );
 
+		if ( preg_match( "/credential_id_hash = '([^']*)'/", $query, $m ) ) {
+			foreach ( $this->rows( $table ) as $row ) {
+				if ( isset( $row->credential_id_hash ) && $row->credential_id_hash === $m[1] ) {
+					return $row;
+				}
+			}
+			return null;
+		}
+		if ( preg_match( "/token_hash = '([^']*)' AND purpose = '([^']*)'/", $query, $m ) ) {
+			foreach ( $this->rows( $table ) as $row ) {
+				if ( isset( $row->token_hash, $row->purpose )
+					&& $row->token_hash === $m[1] && $row->purpose === $m[2] ) {
+					return $row;
+				}
+			}
+			return null;
+		}
 		if ( preg_match( "/ip_address = '([^']*)' AND username = '([^']*)'/", $query, $m ) ) {
 			foreach ( $this->rows( $table ) as $row ) {
 				if ( $row->ip_address === $m[1] && $row->username === $m[2] ) {
@@ -152,6 +223,60 @@ class ABSS_Fake_WPDB {
 
 		$table = $this->table_from_query( $query );
 		$rows  = $this->rows( $table );
+
+		// Passkey credentials for one user.
+		if ( false !== strpos( $query, 'abss_webauthn_credentials' )
+			&& preg_match( '/WHERE user_id = (\d+)/', $query, $m ) ) {
+			$rows = array_values(
+				array_filter(
+					$rows,
+					static function ( $row ) use ( $m ) {
+						return isset( $row->user_id ) && (int) $row->user_id === (int) $m[1];
+					}
+				)
+			);
+			usort(
+				$rows,
+				static function ( $a, $b ) {
+					$by_time = (int) $a->created_at - (int) $b->created_at;
+					return 0 !== $by_time ? $by_time : (int) $a->id - (int) $b->id;
+				}
+			);
+			if ( preg_match( '/LIMIT (\d+)/', $query, $limit ) ) {
+				$rows = array_slice( $rows, 0, (int) $limit[1] );
+			}
+			return $rows;
+		}
+
+		// Legacy usermeta last-step migration read.
+		if ( preg_match( "/FROM `wp_usermeta` WHERE meta_key = '([^']*)'/", $query, $m ) ) {
+			$rows = array_values(
+				array_filter(
+					$rows,
+					static function ( $row ) use ( $m ) {
+						return isset( $row->meta_key ) && $row->meta_key === $m[1];
+					}
+				)
+			);
+			if ( preg_match( '/LIMIT (\d+)/', $query, $limit ) ) {
+				$rows = array_slice( $rows, 0, (int) $limit[1] );
+			}
+			return $rows;
+		}
+
+		// Rate-limit / coverage bucket counts by key.
+		if ( false !== strpos( $query, 'abss_rate_limits' )
+			&& preg_match( "/bucket_key IN \(([^)]*)\)/", $query, $m ) ) {
+			preg_match_all( "/'([^']*)'/", $m[1], $key_matches );
+			return array_values(
+				array_filter(
+					$rows,
+					static function ( $row ) use ( $key_matches ) {
+						return isset( $row->bucket_key ) && in_array( $row->bucket_key, $key_matches[1], true );
+					}
+				)
+			);
+		}
 
 		if ( false !== strpos( $query, 'GROUP BY event_type' )
 			&& preg_match( "/event_type IN \(([^)]*)\) AND created_at >= '([^']*)'/", $query, $m ) ) {
@@ -294,6 +419,28 @@ class ABSS_Fake_WPDB {
 		$table = $this->table_from_query( $query );
 		$rows  = $this->rows( $table );
 
+		// Passkey credential count for one user.
+		if ( false !== strpos( $query, 'abss_webauthn_credentials' )
+			&& preg_match( '/WHERE user_id = (\d+)/', $query, $m ) ) {
+			$count = 0;
+			foreach ( $rows as $row ) {
+				if ( isset( $row->user_id ) && (int) $row->user_id === (int) $m[1] ) {
+					$count++;
+				}
+			}
+			return (string) $count;
+		}
+
+		// Rate-limit bucket count read-back.
+		if ( preg_match( "/SELECT hit_count FROM `[^`]+` WHERE bucket_key = '([^']*)'/", $query, $m ) ) {
+			foreach ( $rows as $row ) {
+				if ( isset( $row->bucket_key ) && $row->bucket_key === $m[1] ) {
+					return (string) $row->hit_count;
+				}
+			}
+			return null;
+		}
+
 		if ( false !== strpos( $query, 'SUM(LENGTH(option_value))' ) ) {
 			$total = 0;
 			foreach ( $this->core_filter( $query, $table ) as $row ) {
@@ -331,6 +478,57 @@ class ABSS_Fake_WPDB {
 	public function query( $query ) {
 		$this->queries[] = $query;
 		$table = $this->table_from_query( $query );
+
+		// Malware scan lock CAS: UPDATE options SET option_value
+		// WHERE option_name AND option_value = previous. Backed by
+		// the same store as the get/add/update_option stubs.
+		if ( preg_match( "/UPDATE `wp_options` SET option_value = '((?:[^']|'')*)' WHERE option_name = '([^']*)' AND option_value = '((?:[^']|'')*)'/", $query, $m ) ) {
+			$name = $m[2];
+			if ( isset( $GLOBALS['abss_test_options'][ $name ] )
+				&& serialize( $GLOBALS['abss_test_options'][ $name ] ) === str_replace( "''", "'", $m[3] ) ) {
+				$GLOBALS['abss_test_options'][ $name ] = unserialize( str_replace( "''", "'", $m[1] ), array( 'allowed_classes' => false ) ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.serialize_unserialize -- Test fake only.
+				return 1;
+			}
+			return 0;
+		}
+
+		// Malware scan lock conditional delete.
+		if ( preg_match( "/DELETE FROM `wp_options` WHERE option_name = '([^']*)' AND option_value = '((?:[^']|'')*)'/", $query, $m ) ) {
+			$name = $m[1];
+			if ( isset( $GLOBALS['abss_test_options'][ $name ] )
+				&& serialize( $GLOBALS['abss_test_options'][ $name ] ) === str_replace( "''", "'", $m[2] ) ) {
+				unset( $GLOBALS['abss_test_options'][ $name ] );
+				return 1;
+			}
+			return 0;
+		}
+
+		// Atomic rate-limit increment.
+		if ( preg_match( "/UPDATE `([a-z0-9_]+)` SET hit_count = hit_count \+ 1, updated_at = (\d+) WHERE bucket_key = '([^']*)'/", $query, $m ) ) {
+			foreach ( $this->rows( $m[1] ) as $row ) {
+				if ( isset( $row->bucket_key ) && $row->bucket_key === $m[3] ) {
+					$row->hit_count  = (int) $row->hit_count + 1;
+					$row->updated_at = (int) $m[2];
+					return 1;
+				}
+			}
+			return 0;
+		}
+
+		// Bounded rate-limit cleanup delete by bucket key.
+		if ( preg_match( "/DELETE FROM `([a-z0-9_]+)` WHERE bucket_key IN \(([^)]*)\)/", $query, $m ) ) {
+			preg_match_all( "/'([^']*)'/", $m[2], $key_matches );
+			$before = count( $this->rows( $m[1] ) );
+			$this->tables[ $m[1] ] = array_values(
+				array_filter(
+					$this->rows( $m[1] ),
+					static function ( $row ) use ( $key_matches ) {
+						return ! isset( $row->bucket_key ) || ! in_array( $row->bucket_key, $key_matches[1], true );
+					}
+				)
+			);
+			return $before - count( $this->tables[ $m[1] ] );
+		}
 
 		if ( preg_match( "/DELETE FROM `([a-z0-9_]+)` WHERE `([a-z0-9_]+)` IN \(([0-9,]+)\)/i", $query, $m ) ) {
 			$ids    = array_map( 'intval', explode( ',', $m[3] ) );
@@ -370,6 +568,17 @@ class ABSS_Fake_WPDB {
 			return 0;
 		}
 
+		// Recovery-code compare-and-swap on usermeta.
+		if ( preg_match( "/UPDATE `wp_usermeta` SET meta_value = '(.+?)' WHERE user_id = (\d+) AND meta_key = '([^']*)' AND meta_value = '(.+)'$/s", $query, $m ) ) {
+			$user_id = (int) $m[2];
+			$current = $GLOBALS['abss_test_user_meta'][ $user_id ][ $m[3] ] ?? null;
+			if ( is_array( $current ) && serialize( array_values( $current ) ) === $m[4] ) {
+				$GLOBALS['abss_test_user_meta'][ $user_id ][ $m[3] ] = unserialize( $m[1], array( 'allowed_classes' => false ) );
+				return 1;
+			}
+			return 0;
+		}
+
 		// Atomic TOTP last-step claim on usermeta: UPDATE ... WHERE
 		// (meta_value + 0) < step. Backed by the same store as the
 		// get/update_user_meta stubs so tests see one truth.
@@ -391,6 +600,76 @@ class ABSS_Fake_WPDB {
 				return 1;
 			}
 			return 0;
+		}
+
+		// Atomic TOTP replay claim on the dedicated table.
+		if ( preg_match( "/UPDATE `([a-z0-9_]+)` SET last_step = (\d+), updated_at = (\d+) WHERE user_id = (\d+) AND last_step < (\d+)/", $query, $m ) ) {
+			if ( $this->simulate_replay_error ) {
+				return false;
+			}
+			foreach ( $this->rows( $m[1] ) as $row ) {
+				if ( (int) $row->user_id === (int) $m[4]
+					&& (int) $row->last_step < (int) $m[5] ) {
+					$row->last_step  = (int) $m[2];
+					$row->updated_at = (int) $m[3];
+					return 1;
+				}
+			}
+			return 0;
+		}
+
+		// Atomic WebAuthn challenge/token consume.
+		if ( preg_match( "/UPDATE `([a-z0-9_]+)` SET consumed = 1 WHERE token_hash = '([^']*)' AND purpose = '([^']*)'(?: AND user_id = (\d+))? AND consumed = 0 AND expires_at >= (\d+)/", $query, $m ) ) {
+			foreach ( $this->rows( $m[1] ) as $row ) {
+				if ( $row->token_hash === $m[2] && $row->purpose === $m[3]
+					&& ( '' === $m[4] || (int) $row->user_id === (int) $m[4] )
+					&& 0 === (int) $row->consumed
+					&& (int) $row->expires_at >= (int) $m[5] ) {
+					$row->consumed = 1;
+					return 1;
+				}
+			}
+			return 0;
+		}
+
+		// Sign-count guarded update (clone detection).
+		if ( preg_match( "/UPDATE `([a-z0-9_]+)` SET sign_count = (\d+), last_used_at = (\d+) WHERE id = (\d+) AND sign_count < (\d+)/", $query, $m ) ) {
+			foreach ( $this->rows( $m[1] ) as $row ) {
+				if ( (int) $row->id === (int) $m[4]
+					&& (int) $row->sign_count < (int) $m[5] ) {
+					$row->sign_count   = (int) $m[2];
+					$row->last_used_at = (int) $m[3];
+					return 1;
+				}
+			}
+			return 0;
+		}
+
+		// Last-used touch for zero-counter authenticators.
+		if ( preg_match( "/UPDATE `([a-z0-9_]+)` SET last_used_at = (\d+) WHERE id = (\d+)$/", $query, $m ) ) {
+			foreach ( $this->rows( $m[1] ) as $row ) {
+				if ( (int) $row->id === (int) $m[3] ) {
+					$row->last_used_at = (int) $m[2];
+					return 1;
+				}
+			}
+			return 0;
+		}
+
+		// Bounded expired-challenge cleanup.
+		if ( preg_match( "/DELETE FROM `([a-z0-9_]+)` WHERE expires_at < (\d+) LIMIT (\d+)/", $query, $m ) ) {
+			$kept    = array();
+			$deleted = 0;
+			foreach ( $this->rows( $m[1] ) as $row ) {
+				if ( isset( $row->expires_at ) && (int) $row->expires_at < (int) $m[2]
+					&& $deleted < (int) $m[3] ) {
+					$deleted++;
+					continue;
+				}
+				$kept[] = $row;
+			}
+			$this->tables[ $m[1] ] = $kept;
+			return $deleted;
 		}
 
 		// Options LIKE delete (uninstall transient cleanup).
@@ -516,6 +795,31 @@ class ABSS_Fake_WPDB {
 	public function get_col( $query ) {
 		$this->queries[] = $query;
 		$table = $this->table_from_query( $query );
+
+		// Expired rate-limit buckets, bounded.
+		if ( preg_match( "/SELECT bucket_key FROM `[^`]+` WHERE expires_at < (\d+) ORDER BY expires_at ASC LIMIT (\d+)/", $query, $m ) ) {
+			$rows = array_values(
+				array_filter(
+					$this->rows( $table ),
+					static function ( $row ) use ( $m ) {
+						return isset( $row->expires_at ) && (int) $row->expires_at < (int) $m[1];
+					}
+				)
+			);
+			usort(
+				$rows,
+				static function ( $a, $b ) {
+					return (int) $a->expires_at - (int) $b->expires_at;
+				}
+			);
+			return array_map(
+				static function ( $row ) {
+					return $row->bucket_key;
+				},
+				array_slice( $rows, 0, (int) $m[2] )
+			);
+		}
+
 		$rows  = $this->core_filter( $query, $table );
 		if ( null === $rows ) {
 			$rows = $this->rows( $table );

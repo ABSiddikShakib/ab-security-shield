@@ -33,6 +33,13 @@ class Deactivator {
 		'abss_prune_activity_log',
 		'abss_weekly_report',
 		'abss_cf_ranges_update',
+		'abss_rate_limit_cleanup',
+		'abss_waf_rule_feed_update',
+		'abss_verify_activity_chain',
+		'abss_threat_signature_feed_update',
+		'abss_threat_hash_feed_update',
+		'abss_threat_ip_feed_update',
+		'abss_integrity_watchdog',
 	);
 
 	/**

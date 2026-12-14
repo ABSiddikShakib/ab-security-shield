@@ -243,6 +243,9 @@ function add_filter( $hook, $callback, $priority = 10, $accepted_args = 1 ) {
 
 function get_user_by( $field, $value ) {
 	foreach ( $GLOBALS['abss_test_users'] as $user ) {
+		if ( 'id' === $field && (int) $user->ID === (int) $value ) {
+			return $user;
+		}
 		if ( 'login' === $field && strtolower( $user->user_login ) === strtolower( (string) $value ) ) {
 			return $user;
 		}
@@ -383,6 +386,24 @@ function wp_remote_get( $url, $args = array() ) {
 	return $GLOBALS['abss_test_remote'];
 }
 
+function wp_remote_post( $url, $args = array() ) {
+	$GLOBALS['abss_test_remote_calls'][] = array( $url, $args );
+	if ( is_callable( $GLOBALS['abss_test_remote'] ) ) {
+		return call_user_func( $GLOBALS['abss_test_remote'], $url, $args );
+	}
+	return $GLOBALS['abss_test_remote'];
+}
+
+$GLOBALS['abss_test_cron_array'] = null;
+
+function _get_cron_array() {
+	if ( is_array( $GLOBALS['abss_test_cron_array'] ) ) {
+		return $GLOBALS['abss_test_cron_array'];
+	}
+	$cron = get_option( 'cron', array() );
+	return is_array( $cron ) ? $cron : array();
+}
+
 function wp_remote_retrieve_response_code( $response ) {
 	return is_array( $response ) && isset( $response['code'] ) ? $response['code'] : 0;
 }
@@ -464,7 +485,40 @@ function wp_check_password( $password, $hash, $user_id = 0 ) {
 }
 
 function wp_doing_ajax() {
-	return false;
+	return ! empty( $GLOBALS['abss_test_doing_ajax'] );
+}
+
+function wp_create_nonce( $action ) {
+	return 'nonce-for-' . $action;
+}
+
+function wp_verify_nonce( $nonce, $action ) {
+	return 'nonce-for-' . $action === $nonce ? 1 : false;
+}
+
+class ABSS_Test_JSON extends Exception {
+	public $data;
+	public $status;
+	public $success;
+	public function __construct( $success, $data, $status ) {
+		parent::__construct( 'json' );
+		$this->success = $success;
+		$this->data    = $data;
+		$this->status  = $status;
+	}
+}
+
+function wp_send_json_success( $data = null, $status = 200 ) {
+	throw new ABSS_Test_JSON( true, $data, $status );
+}
+
+function wp_send_json_error( $data = null, $status = 400 ) {
+	throw new ABSS_Test_JSON( false, $data, $status );
+}
+
+function wp_localize_script( $handle, $name, $data ) {
+	$GLOBALS['abss_test_localized'][ $handle ] = array( $name, $data );
+	return true;
 }
 
 function delete_metadata( $type, $id, $key, $value = '', $delete_all = false ) {

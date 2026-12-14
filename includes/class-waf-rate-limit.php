@@ -2,39 +2,68 @@
 /**
  * Per-IP, per-endpoint-group request rate limiting for the WAF.
  *
- * Counters are fixed one-minute windows stored as transients,
- * keyed by a hash of IP + endpoint group + window, so no raw
- * IP address is stored in the transient name. Transient
- * increments are read-modify-write and therefore NOT atomic:
- * under heavy concurrency (or without a persistent object
- * cache) a burst can overshoot the limit by a few requests.
- * This is a blunt abuse brake, not an exact quota; login
- * lockouts remain the atomic control for credential guessing.
- *
- * Defaults are deliberately conservative to avoid breaking
- * real sites (monitor mode is still the WAF default, so by
- * default an exceeded limit only logs):
- *
- * - login and xmlrpc groups: 30 requests/minute/IP, counted
- *   on POST only (page views of wp-login.php are not counted,
- *   so a shared office NAT browsing the login page is safe).
- * - rest and general groups: off unless the owner sets
- *   waf_rate_limit_per_minute, because legitimate REST/admin
- *   traffic (Gutenberg autosave, WooCommerce AJAX) is bursty.
- * - waf_rate_limit_per_minute > 0 applies that limit to every
- *   group. waf_rate_limit_enabled = false disables all of it.
- * - Allowlisted IPs and (unless waf_inspect_admins is on)
- *   administrators are exempt; an unknown/empty IP fails open.
- *
  * @package ABSecurityShield
  */
 
 namespace ABSecurityShield;
 
+use Throwable;
+
 defined( 'ABSPATH' ) || exit;
 
+/*
+Per-IP, per-endpoint-group request rate limiting for the WAF.
+
+Counters are fixed one-minute windows stored in the
+wp_abss_rate_limits table, keyed by a SHA-256 hash of
+IP + endpoint group + window start, so no raw IP address
+is stored. The increment is a single atomic UPDATE
+(hit_count = hit_count + 1) computed by the database, so
+concurrent requests — including requests served by
+different PHP workers or different web servers sharing
+one database ("distributed" in the only sense a plugin
+can offer) — cannot read the same count and overwrite
+each other the way the previous transient
+read-modify-write counters could. The first request in a
+window INSERTs the bucket; a concurrent first request
+loses on the unique bucket key and retries the atomic
+UPDATE once. This UPDATE/INSERT-retry shape is portable
+across MySQL and SQLite (the WordPress SQLite integration
+used on the test site); no vendor upsert syntax
+(INSERT ... ON DUPLICATE KEY UPDATE / ON CONFLICT) is
+used. The count is read back after the increment, so
+under a simultaneous burst a request can observe a count
+that includes a few later increments and be limited
+marginally early — conservative, never late.
+
+If the table cannot be created or written (database
+error), counting falls back to the previous transient
+counters rather than failing open silently, and the
+result reports storage = 'transient_fallback' so the
+degradation is visible to callers/tests. Expired buckets
+are deleted in bounded batches by an hourly cron
+(abss_rate_limit_cleanup); the same table also holds the
+WAF daily coverage counters under 'coverage' buckets
+with a 31-day expiry (see Waf::record_coverage()).
+
+Defaults are deliberately conservative to avoid breaking
+real sites (monitor mode is still the WAF default, so by
+default an exceeded limit only logs):
+
+- login and xmlrpc groups: 30 requests/minute/IP, counted
+	on POST only (page views of wp-login.php are not counted,
+	so a shared office NAT browsing the login page is safe).
+- rest and general groups: off unless the owner sets
+	waf_rate_limit_per_minute, because legitimate REST/admin
+	traffic (Gutenberg autosave, WooCommerce AJAX) is bursty.
+- waf_rate_limit_per_minute > 0 applies that limit to every
+	group. waf_rate_limit_enabled = false disables all of it.
+- Allowlisted IPs and (unless waf_inspect_admins is on)
+	administrators are exempt; an unknown/empty IP fails open.
+*/
+
 /**
- * Fixed-window transient rate limiter, grouped by endpoint.
+ * Fixed-window atomic database rate limiter, grouped by endpoint.
  */
 class WafRateLimit {
 
@@ -57,6 +86,28 @@ class WafRateLimit {
 	const WINDOW_SECONDS = 60;
 
 	/**
+	 * Hourly cleanup cron hook for expired buckets.
+	 */
+	const CLEANUP_CRON_HOOK = 'abss_rate_limit_cleanup';
+
+	/**
+	 * Option storing this table's schema version. Separate
+	 * from the shared abss_db_version (login/activity) so
+	 * this table can migrate independently.
+	 */
+	const DB_VERSION_OPTION = 'abss_rate_limit_db_version';
+
+	/**
+	 * Current schema version for the rate-limit table.
+	 */
+	const DB_VERSION = 1;
+
+	/**
+	 * Maximum expired rows deleted per cleanup run.
+	 */
+	const CLEANUP_BATCH = 1000;
+
+	/**
 	 * Clock callback returning a Unix timestamp. Injectable for tests.
 	 *
 	 * @var callable|null
@@ -70,6 +121,91 @@ class WafRateLimit {
 	 */
 	public function __construct( $clock = null ) {
 		$this->clock = $clock;
+	}
+
+	/**
+	 * Register the cleanup cron and keep its schedule in
+	 * sync with the enabled setting. Table creation is
+	 * migration-safe: it runs here (plugin load), on
+	 * activation, and lazily before first use, gated by
+	 * the schema-version option so it is a no-op once done.
+	 *
+	 * @return void
+	 */
+	public function register() {
+		self::ensure_table_if_needed();
+		add_action( self::CLEANUP_CRON_HOOK, array( $this, 'cleanup_expired' ) );
+		$this->sync_cleanup_schedule();
+	}
+
+	/**
+	 * Rate-limit table name.
+	 *
+	 * @return string
+	 */
+	public static function table_name() {
+		global $wpdb;
+
+		return $wpdb->prefix . 'abss_rate_limits';
+	}
+
+	/**
+	 * Create the table when the schema version is behind.
+	 * Safe on every load/activation: one option read when
+	 * current, dbDelta only when behind.
+	 *
+	 * @return void
+	 */
+	public static function ensure_table_if_needed() {
+		if ( (int) get_option( self::DB_VERSION_OPTION, 0 ) >= self::DB_VERSION ) {
+			return;
+		}
+
+		self::create_table();
+		update_option( self::DB_VERSION_OPTION, self::DB_VERSION, false );
+	}
+
+	/**
+	 * Create the rate-limit table via dbDelta.
+	 *
+	 * The bucket_key column is the primary key: one row per hashed
+	 * IP+group+window (or coverage day+kind) bucket, which
+	 * is what makes the insert-retry race safe.
+	 *
+	 * @return void
+	 */
+	public static function create_table() {
+		global $wpdb;
+
+		if ( ! isset( $wpdb ) || ! is_object( $wpdb ) ) {
+			return;
+		}
+
+		if ( ! function_exists( 'dbDelta' ) && defined( 'ABSPATH' )
+			&& file_exists( ABSPATH . 'wp-admin/includes/upgrade.php' ) ) {
+			require_once ABSPATH . 'wp-admin/includes/upgrade.php';
+		}
+
+		if ( ! function_exists( 'dbDelta' ) ) {
+			return;
+		}
+
+		$table   = self::table_name();
+		$charset = $wpdb->get_charset_collate();
+
+		$sql = "CREATE TABLE {$table} (
+			bucket_key varchar(64) NOT NULL,
+			endpoint_group varchar(20) NOT NULL DEFAULT 'general',
+			window_start bigint(20) unsigned NOT NULL DEFAULT 0,
+			hit_count int(10) unsigned NOT NULL DEFAULT 0,
+			expires_at bigint(20) unsigned NOT NULL DEFAULT 0,
+			updated_at bigint(20) unsigned NOT NULL DEFAULT 0,
+			PRIMARY KEY  (bucket_key),
+			KEY expires_at (expires_at),
+			KEY endpoint_group (endpoint_group)
+		) {$charset};";
+
+		dbDelta( $sql );
 	}
 
 	/**
@@ -142,7 +278,7 @@ class WafRateLimit {
 	 * @param string   $ip    Visitor IP.
 	 * @param string   $group Endpoint group.
 	 * @param int|null $limit Explicit limit; null reads settings.
-	 * @return array{allowed:bool,count:int,limit:int,group:string,retry_after:int,exempt:bool}
+	 * @return array{allowed:bool,count:int,limit:int,group:string,retry_after:int,exempt:bool,storage:string}
 	 */
 	public function check( $ip, $group, $limit = null ) {
 		$group = isset( self::DEFAULT_LIMITS[ $group ] ) ? $group : 'general';
@@ -155,6 +291,7 @@ class WafRateLimit {
 			'group'       => $group,
 			'retry_after' => 0,
 			'exempt'      => false,
+			'storage'     => 'database',
 		);
 
 		if ( 0 === $limit ) {
@@ -166,16 +303,19 @@ class WafRateLimit {
 			return $result;
 		}
 
-		$now    = $this->now();
-		$window = intdiv( $now, self::WINDOW_SECONDS );
-		$key    = 'abss_rl_' . hash( 'sha256', $ip . '|' . $group . '|' . $window );
+		$now          = $this->now();
+		$window_start = $now - ( $now % self::WINDOW_SECONDS );
+		$bucket_key   = hash( 'sha256', $ip . '|' . $group . '|' . $window_start );
+		$expires_at   = $window_start + self::WINDOW_SECONDS + 60;
 
-		$count = get_transient( $key );
-		$count = false === $count ? 1 : (int) $count + 1;
+		$count = self::atomic_increment_bucket( $bucket_key, $group, $window_start, $expires_at, $now );
 
-		// TTL covers the rest of this window plus slack, so
-		// the counter cannot expire mid-window.
-		set_transient( $key, $count, self::WINDOW_SECONDS + 60 );
+		if ( null === $count ) {
+			// Database unavailable: fall back to the old
+			// transient counter instead of failing open.
+			$count             = $this->transient_increment( $ip, $group, $window_start );
+			$result['storage'] = 'transient_fallback';
+		}
 
 		$result['count']       = $count;
 		$result['allowed']     = $count <= $limit;
@@ -184,6 +324,246 @@ class WafRateLimit {
 			: self::WINDOW_SECONDS - ( $now % self::WINDOW_SECONDS );
 
 		return $result;
+	}
+
+	/**
+	 * Atomically increment one bucket and return its new
+	 * count, or null when the database write failed.
+	 *
+	 * Portable MySQL/SQLite shape: atomic UPDATE first;
+	 * on 0 rows, INSERT the bucket at 1; if the INSERT
+	 * loses a race on the primary key, retry the atomic
+	 * UPDATE once. Also used for WAF coverage counters
+	 * (endpoint_group 'coverage', daily windows).
+	 *
+	 * @param string $bucket_key   SHA-256 hex bucket key.
+	 * @param string $group        Endpoint group label.
+	 * @param int    $window_start Window start timestamp.
+	 * @param int    $expires_at   Expiry timestamp for cleanup.
+	 * @param int    $now          Current timestamp.
+	 * @return int|null New count, or null on database failure.
+	 */
+	public static function atomic_increment_bucket( $bucket_key, $group, $window_start, $expires_at, $now ) {
+		global $wpdb;
+
+		if ( ! isset( $wpdb ) || ! is_object( $wpdb ) ) {
+			return null;
+		}
+
+		try {
+			self::ensure_table_if_needed();
+
+			$updated = self::atomic_update( $bucket_key, $now );
+
+			if ( 0 === $updated ) {
+				// First hit in this bucket. A concurrent
+				// first hit may win the insert; the primary
+				// key then rejects ours and we retry the
+				// atomic update once.
+				// Duplicate-key failure is an expected outcome here
+				// (atomic claim/race), not an error to display/log.
+				$abss_suppress = $wpdb->suppress_errors( true );
+				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- Custom plugin table; values bound by $wpdb->insert().
+				$inserted = $wpdb->insert(
+					self::table_name(),
+					array(
+						'bucket_key'     => $bucket_key,
+						'endpoint_group' => substr( (string) $group, 0, 20 ),
+						'window_start'   => (int) $window_start,
+						'hit_count'      => 1,
+						'expires_at'     => (int) $expires_at,
+						'updated_at'     => (int) $now,
+					),
+					array( '%s', '%s', '%d', '%d', '%d', '%d' )
+				);
+				$wpdb->suppress_errors( $abss_suppress );
+
+				if ( false === $inserted ) {
+					$updated = self::atomic_update( $bucket_key, $now );
+					if ( 0 === $updated ) {
+						return null;
+					}
+				} else {
+					return 1;
+				}
+			}
+
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom plugin table; prepared statement.
+			$count = $wpdb->get_var(
+				$wpdb->prepare(
+					'SELECT hit_count FROM %i WHERE bucket_key = %s',
+					self::table_name(),
+					$bucket_key
+				)
+			);
+
+			return null === $count ? null : max( 1, (int) $count );
+		} catch ( Throwable $e ) {
+			return null;
+		}
+	}
+
+	/**
+	 * Read bucket counts by key (coverage reporting).
+	 *
+	 * @param string[] $bucket_keys Bucket keys to read.
+	 * @return array<string,int> Key => count (missing keys absent).
+	 */
+	public static function bucket_counts( array $bucket_keys ) {
+		global $wpdb;
+
+		$counts = array();
+
+		if ( empty( $bucket_keys ) || ! isset( $wpdb ) || ! is_object( $wpdb ) ) {
+			return $counts;
+		}
+
+		try {
+			$keys         = array_values( array_slice( $bucket_keys, 0, 64 ) );
+			$placeholders = implode( ', ', array_fill( 0, count( $keys ), '%s' ) );
+			$args         = array_merge( array( self::table_name() ), $keys );
+
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom plugin table; prepared statement.
+			$rows = $wpdb->get_results(
+				// phpcs:ignore WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- One %s placeholder per bucket key is generated above; sniff cannot count them.
+				$wpdb->prepare(
+					// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Only generated %s placeholders are interpolated; every value goes through prepare().
+					"SELECT bucket_key, hit_count FROM %i WHERE bucket_key IN ({$placeholders})",
+					$args
+				)
+			);
+
+			foreach ( (array) $rows as $row ) {
+				if ( isset( $row->bucket_key ) ) {
+					$counts[ (string) $row->bucket_key ] = isset( $row->hit_count ) ? max( 0, (int) $row->hit_count ) : 0;
+				}
+			}
+		} catch ( Throwable $e ) {
+			return array();
+		}
+
+		return $counts;
+	}
+
+	/**
+	 * Delete expired buckets in one bounded batch.
+	 *
+	 * Select-then-delete by key keeps the statement
+	 * portable: DELETE ... LIMIT is MySQL-only (SQLite
+	 * needs a compile option), and DELETE with a same-table
+	 * subquery is rejected by MySQL.
+	 *
+	 * @return int Rows deleted.
+	 */
+	public function cleanup_expired() {
+		global $wpdb;
+
+		if ( ! isset( $wpdb ) || ! is_object( $wpdb ) ) {
+			return 0;
+		}
+
+		try {
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom plugin table; prepared statement.
+			$keys = $wpdb->get_col(
+				$wpdb->prepare(
+					'SELECT bucket_key FROM %i WHERE expires_at < %d ORDER BY expires_at ASC LIMIT %d',
+					self::table_name(),
+					$this->now(),
+					self::CLEANUP_BATCH
+				)
+			);
+
+			$keys = is_array( $keys ) ? array_values( array_filter( $keys, 'is_string' ) ) : array();
+
+			if ( empty( $keys ) ) {
+				return 0;
+			}
+
+			$placeholders = implode( ', ', array_fill( 0, count( $keys ), '%s' ) );
+			$args         = array_merge( array( self::table_name() ), $keys );
+
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom plugin table; prepared statement.
+			$deleted = $wpdb->query(
+				// phpcs:ignore WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- One %s placeholder per expired key is generated above; sniff cannot count them.
+				$wpdb->prepare(
+					// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Only generated %s placeholders are interpolated; every value goes through prepare().
+					"DELETE FROM %i WHERE bucket_key IN ({$placeholders})",
+					$args
+				)
+			);
+
+			return false === $deleted ? 0 : (int) $deleted;
+		} catch ( Throwable $e ) {
+			return 0;
+		}
+	}
+
+	/**
+	 * One atomic increment UPDATE. Returns rows updated.
+	 *
+	 * @param string $bucket_key Bucket key.
+	 * @param int    $now        Current timestamp.
+	 * @return int
+	 */
+	private static function atomic_update( $bucket_key, $now ) {
+		global $wpdb;
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom plugin table; prepared statement. The increment is computed by the database, so concurrent requests cannot lose counts.
+		$updated = $wpdb->query(
+			$wpdb->prepare(
+				'UPDATE %i SET hit_count = hit_count + 1, updated_at = %d WHERE bucket_key = %s',
+				self::table_name(),
+				(int) $now,
+				$bucket_key
+			)
+		);
+
+		return false === $updated ? 0 : (int) $updated;
+	}
+
+	/**
+	 * Transient fallback counter (database unavailable).
+	 * Read-modify-write, therefore not atomic — used only
+	 * when the table cannot be written, and reported as
+	 * such in the result.
+	 *
+	 * @param string $ip           Visitor IP.
+	 * @param string $group        Endpoint group.
+	 * @param int    $window_start Window start timestamp.
+	 * @return int
+	 */
+	private function transient_increment( $ip, $group, $window_start ) {
+		$key   = 'abss_rl_' . hash( 'sha256', $ip . '|' . $group . '|' . intdiv( $window_start, self::WINDOW_SECONDS ) );
+		$count = get_transient( $key );
+		$count = false === $count ? 1 : (int) $count + 1;
+
+		set_transient( $key, $count, self::WINDOW_SECONDS + 60 );
+
+		return $count;
+	}
+
+	/**
+	 * Keep the hourly cleanup schedule in sync with the
+	 * enabled setting. Coverage buckets share the table,
+	 * so cleanup also runs while coverage stats are on.
+	 *
+	 * @return void
+	 */
+	private function sync_cleanup_schedule() {
+		if ( ! function_exists( 'wp_next_scheduled' ) ) {
+			return;
+		}
+
+		$wanted = (bool) self::setting( 'waf_rate_limit_enabled', true )
+			|| (bool) self::setting( 'waf_coverage_stats_enabled', true );
+
+		if ( $wanted ) {
+			if ( ! wp_next_scheduled( self::CLEANUP_CRON_HOOK ) ) {
+				wp_schedule_event( $this->now() + HOUR_IN_SECONDS, 'hourly', self::CLEANUP_CRON_HOOK );
+			}
+		} elseif ( wp_next_scheduled( self::CLEANUP_CRON_HOOK ) ) {
+			wp_clear_scheduled_hook( self::CLEANUP_CRON_HOOK );
+		}
 	}
 
 	/**

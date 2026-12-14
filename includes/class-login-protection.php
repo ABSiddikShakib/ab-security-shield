@@ -44,6 +44,13 @@ defined( 'ABSPATH' ) || exit;
  * enforced only on form submissions (log/username fields),
  * so application passwords and API auth from the same IP
  * are not challenged; lockouts still apply to those.
+ * Distributed attacks get the same friction without an
+ * account-global lockout (which would let anyone lock the
+ * real admin out): when one account has failures from at
+ * least CAPTCHA_DISTRIBUTED_IPS distinct IPs within an
+ * hour, the CAPTCHA is required for that account from any
+ * IP. The field appears on the re-rendered form after the
+ * first refused attempt, when the username is known.
  *
  * Credential stuffing: many distinct usernames from one IP,
  * or many distinct IPs against one account, within an hour
@@ -141,6 +148,14 @@ class LoginProtection {
 	 * CAPTCHA challenge lifetime in seconds.
 	 */
 	const CAPTCHA_TTL = 600;
+
+	/**
+	 * Distinct IPs failing against one account within an
+	 * hour that trigger the CAPTCHA for that account from
+	 * any IP (distributed credential stuffing friction,
+	 * deliberately not an account lockout).
+	 */
+	const CAPTCHA_DISTRIBUTED_IPS = 5;
 
 	/**
 	 * Known admin login combinations kept per user.
@@ -620,7 +635,53 @@ class LoginProtection {
 			$highest = max( $highest, $pair ? (int) $pair->attempts : 0 );
 		}
 
-		return $highest >= $after;
+		if ( $highest >= $after ) {
+			return true;
+		}
+
+		// Distributed attack on one account: failures from
+		// many IPs, none of which individually reaches the
+		// threshold. Friction, not a lockout.
+		return '' !== (string) $username
+			&& $this->account_targeted_from_many_ips( self::canonical_username( $username ) );
+	}
+
+	/**
+	 * Whether an account has recent failures from at least
+	 * CAPTCHA_DISTRIBUTED_IPS distinct IPs. One bounded
+	 * query over the attempts table; rows are re-filtered
+	 * in PHP so the decision never depends on the query
+	 * shape alone.
+	 *
+	 * @param string $canonical Canonical username.
+	 * @return bool
+	 */
+	private function account_targeted_from_many_ips( $canonical ) {
+		global $wpdb;
+
+		$since = gmdate( 'Y-m-d H:i:s', $this->now() - HOUR_IN_SECONDS );
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom plugin table; prepared, bounded.
+		$rows = $wpdb->get_results(
+			$wpdb->prepare(
+				'SELECT ip_address, username, last_attempt_at FROM %i WHERE username = %s AND last_attempt_at >= %s LIMIT %d',
+				self::table_name(),
+				$canonical,
+				$since,
+				self::STUFFING_QUERY_LIMIT
+			)
+		);
+
+		$ips = array();
+		foreach ( (array) $rows as $row ) {
+			if ( isset( $row->ip_address, $row->username, $row->last_attempt_at )
+				&& (string) $row->username === $canonical
+				&& (string) $row->last_attempt_at >= $since ) {
+				$ips[ (string) $row->ip_address ] = true;
+			}
+		}
+
+		return count( $ips ) >= self::CAPTCHA_DISTRIBUTED_IPS;
 	}
 
 	/**
@@ -639,7 +700,17 @@ class LoginProtection {
 
 		$ip = self::current_ip();
 
-		if ( '' === $ip || ! $this->captcha_required( $ip ) ) {
+		// On a re-rendered form after a failed attempt the
+		// username is known, which lets the distributed-
+		// attack rule show the field for that account.
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- Reading the submitted username to decide whether to render the challenge; it is never output.
+		$username = isset( $_POST['log'] ) ? sanitize_text_field( wp_unslash( $_POST['log'] ) ) : '';
+		if ( '' === $username ) {
+			// phpcs:ignore WordPress.Security.NonceVerification.Missing -- WooCommerce username field, same purpose as above.
+			$username = isset( $_POST['username'] ) ? sanitize_text_field( wp_unslash( $_POST['username'] ) ) : '';
+		}
+
+		if ( '' === $ip || ! $this->captcha_required( $ip, $username ) ) {
 			return;
 		}
 
@@ -1199,6 +1270,9 @@ class LoginProtection {
 	private function insert_record( $ip, $canonical, $max, $now_str, $lock_str ) {
 		global $wpdb;
 
+		// Duplicate-key failure is an expected outcome here
+		// (atomic claim/race), not an error to display/log.
+		$abss_suppress = $wpdb->suppress_errors( true );
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- Custom plugin table; values bound by $wpdb->insert().
 		$inserted = $wpdb->insert(
 			self::table_name(),
@@ -1212,6 +1286,7 @@ class LoginProtection {
 			),
 			array( '%s', '%s', '%d', '%s', '%s', '%s' )
 		);
+		$wpdb->suppress_errors( $abss_suppress );
 
 		return false !== $inserted;
 	}

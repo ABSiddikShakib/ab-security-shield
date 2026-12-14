@@ -17,6 +17,9 @@ use ABSecurityShield\IpBlocking;
 use ABSecurityShield\Settings;
 use ABSecurityShield\WeeklyReport;
 use ABSecurityShield\Waf;
+use ABSecurityShield\WafRuleFeed;
+use ABSecurityShield\ThreatIntelFeed;
+use ABSecurityShield\IntegrityWatchdog;
 use ABSecurityShield\Hardening;
 
 defined( 'ABSPATH' ) || exit;
@@ -137,6 +140,49 @@ class SettingsPage {
 			$input['vulnerability_api_key'] = '';
 		} elseif ( '' === $submitted_key ) {
 			$input['vulnerability_api_key'] = (string) Settings::get( 'vulnerability_api_key', '' );
+		}
+
+		// Signed feeds (WAF rule feed + threat-intel feeds +
+		// privacy report endpoint): warn instead of silently
+		// discarding an invalid URL/secret, and keep the
+		// previously saved value in that case. A blank secret
+		// field means "keep the saved secret" unless its clear
+		// checkbox is ticked (same as the API key).
+		foreach ( array( 'waf_rule_feed', 'threat_signature_feed', 'threat_hash_feed', 'threat_ip_feed', 'threat_report' ) as $feed_prefix ) {
+			if ( isset( $input[ $feed_prefix . '_url' ] ) && is_string( $input[ $feed_prefix . '_url' ] ) ) {
+				$submitted_url = trim( $input[ $feed_prefix . '_url' ] );
+				if ( '' !== $submitted_url && null !== WafRuleFeed::validate_url_syntax( $submitted_url ) ) {
+					if ( function_exists( 'add_settings_error' ) ) {
+						add_settings_error(
+							Settings::OPTION_NAME,
+							'abss_' . $feed_prefix . '_url',
+							__( 'A signed-feed URL was not saved: it must be a public HTTPS URL (no credentials, port 443 only, no local/internal host). The previously saved URL was kept.', 'ab-security-shield' ),
+							'error'
+						);
+					}
+					$input[ $feed_prefix . '_url' ] = (string) Settings::get( $feed_prefix . '_url', '' );
+				}
+			}
+			$clear_feed_secret = ! empty( $input[ 'clear_' . $feed_prefix . '_secret' ] );
+			unset( $input[ 'clear_' . $feed_prefix . '_secret' ] );
+			$submitted_secret = isset( $input[ $feed_prefix . '_secret' ] ) && is_string( $input[ $feed_prefix . '_secret' ] )
+				? trim( $input[ $feed_prefix . '_secret' ] )
+				: '';
+			if ( $clear_feed_secret ) {
+				$input[ $feed_prefix . '_secret' ] = '';
+			} elseif ( '' === $submitted_secret ) {
+				$input[ $feed_prefix . '_secret' ] = (string) Settings::get( $feed_prefix . '_secret', '' );
+			} elseif ( 1 !== preg_match( '/^[A-Za-z0-9+\/=_.\-]{16,256}$/', $submitted_secret ) ) {
+				if ( function_exists( 'add_settings_error' ) ) {
+					add_settings_error(
+						Settings::OPTION_NAME,
+						'abss_' . $feed_prefix . '_secret',
+						__( 'A signed-feed secret was not saved: use 16-256 characters (letters, digits and + / = _ . - only). The previously saved secret was kept.', 'ab-security-shield' ),
+						'error'
+					);
+				}
+				$input[ $feed_prefix . '_secret' ] = (string) Settings::get( $feed_prefix . '_secret', '' );
+			}
 		}
 
 		return Settings::sanitize( $input );
@@ -345,7 +391,19 @@ class SettingsPage {
 				break;
 
 			case 'api_key':
-				$key_saved = '' !== (string) $value;
+				$key_saved   = '' !== (string) $value;
+				$clear_name  = 'vulnerability_api_key' === $field['key']
+					? 'clear_vulnerability_api_key'
+					: 'clear_' . $field['key'];
+				$clear_id    = 'vulnerability_api_key' === $field['key']
+					? 'abss-field-clear-api-key'
+					: 'abss-field-clear-' . str_replace( '_', '-', $field['key'] );
+				$placeholder = isset( $field['placeholder'] ) && is_string( $field['placeholder'] )
+					? $field['placeholder']
+					: __( 'Paste your API key', 'ab-security-shield' );
+				$clear_label = isset( $field['clear_label'] ) && is_string( $field['clear_label'] )
+					? $field['clear_label']
+					: __( 'Remove the saved key', 'ab-security-shield' );
 				?>
 				<input
 					type="password"
@@ -354,17 +412,17 @@ class SettingsPage {
 					value=""
 					class="regular-text"
 					autocomplete="off"
-					placeholder="<?php echo esc_attr( $key_saved ? __( 'Saved — leave blank to keep it', 'ab-security-shield' ) : __( 'Paste your API key', 'ab-security-shield' ) ); ?>"
+					placeholder="<?php echo esc_attr( $key_saved ? __( 'Saved — leave blank to keep it', 'ab-security-shield' ) : $placeholder ); ?>"
 				/>
 				<?php if ( $key_saved ) : ?>
-					<label for="abss-field-clear-api-key">
+					<label for="<?php echo esc_attr( $clear_id ); ?>">
 						<input
 							type="checkbox"
-							id="abss-field-clear-api-key"
-							name="<?php echo esc_attr( Settings::OPTION_NAME ); ?>[clear_vulnerability_api_key]"
+							id="<?php echo esc_attr( $clear_id ); ?>"
+							name="<?php echo esc_attr( Settings::OPTION_NAME . '[' . $clear_name . ']' ); ?>"
 							value="1"
 						/>
-						<?php echo esc_html__( 'Remove the saved key', 'ab-security-shield' ); ?>
+						<?php echo esc_html( $clear_label ); ?>
 					</label>
 				<?php endif; ?>
 				<?php
@@ -625,6 +683,19 @@ class SettingsPage {
 				'warning'        => __( 'Inspecting administrators can block legitimate admin work in block mode (theme/plugin settings, custom code fields, imports). Test in monitor mode first. The ABSS_DISABLE_WAF bypass constant still disables inspection entirely.', 'ab-security-shield' ),
 			),
 			array(
+				'key'         => 'waf_admin_sensitive_policy',
+				'section'     => 'waf',
+				'type'        => 'select',
+				'label'       => __( 'Administrators on sensitive endpoints', 'ab-security-shield' ),
+				'description' => __( 'Applies only to sensitive admin endpoints (options, plugin/theme install or edit, user management, uploads, sensitive admin-ajax and REST routes) and only when “Inspect administrators” above is off. Exempt (default) keeps the historical behaviour. Monitor inspects administrators there but never blocks them. Inspect applies the normal WAF mode there. Ordinary admin screens stay exempt either way.', 'ab-security-shield' ),
+				'warning'     => __( 'Inspect can block legitimate sensitive admin work in block mode. Start with Monitor and review the activity log first.', 'ab-security-shield' ),
+				'options'     => array(
+					'exempt'  => __( 'Exempt (default)', 'ab-security-shield' ),
+					'monitor' => __( 'Monitor only (inspect, never block administrators)', 'ab-security-shield' ),
+					'inspect' => __( 'Inspect (normal WAF mode on sensitive endpoints)', 'ab-security-shield' ),
+				),
+			),
+			array(
 				'key'            => 'waf_rule_sqli',
 				'section'        => 'waf',
 				'type'           => 'checkbox',
@@ -675,21 +746,92 @@ class SettingsPage {
 				'max'         => 1024,
 			),
 			array(
+				'key'         => 'waf_oversized_action',
+				'section'     => 'waf',
+				'type'        => 'select',
+				'label'       => __( 'Oversized body action', 'ab-security-shield' ),
+				'description' => __( 'What happens when a body exceeds the maximum inspected size above. Block on sensitive endpoints (default) blocks it in block mode only on login, XML-RPC, strict REST and sensitive admin endpoints (media uploads excluded); elsewhere it is logged. Monitor never blocks for size alone. Block everywhere blocks any oversized body in block mode, including large legitimate editor or import payloads. Monitor/learning WAF modes never block.', 'ab-security-shield' ),
+				'options'     => array(
+					'monitor'         => __( 'Monitor only (log, never block for size)', 'ab-security-shield' ),
+					'block_sensitive' => __( 'Block on sensitive endpoints (default)', 'ab-security-shield' ),
+					'block_all'       => __( 'Block everywhere', 'ab-security-shield' ),
+				),
+			),
+			array(
 				'key'            => 'waf_rate_limit_enabled',
 				'section'        => 'waf',
 				'type'           => 'checkbox',
 				'label'          => __( 'WAF rate limiting', 'ab-security-shield' ),
 				'checkbox_label' => __( 'Rate-limit sensitive endpoints per IP', 'ab-security-shield' ),
-				'description'    => __( 'Built-in per-minute limits for login/XML-RPC/REST/admin endpoint groups. Allowlisted IPs are exempt. Shared/NAT addresses share one budget.', 'ab-security-shield' ),
+				'description'    => __( 'Atomic database counters (hashed IP + endpoint group, one-minute windows), safe across PHP workers/servers sharing the database. Built-in limit: 30 POST requests/minute/IP for login and XML-RPC; REST and general traffic are unlimited unless a custom limit is set below. Allowlisted IPs are exempt, and administrators are exempt unless inspected. Shared/NAT addresses share one budget.', 'ab-security-shield' ),
 			),
 			array(
 				'key'         => 'waf_rate_limit_per_minute',
 				'section'     => 'waf',
 				'type'        => 'number',
 				'label'       => __( 'Custom rate limit (per minute)', 'ab-security-shield' ),
-				'description' => __( '0 (default) uses the built-in per-endpoint limits. A value above 0 applies that limit to every endpoint group (max 10000). Too low can block legitimate REST/admin use.', 'ab-security-shield' ),
+				'description' => __( '0 (default) uses the built-in limits above (login/XML-RPC only). A value above 0 applies that per-minute limit to every endpoint group, including REST and general traffic (max 10000). Too low can block legitimate REST/admin use.', 'ab-security-shield' ),
 				'min'         => 0,
 				'max'         => 10000,
+			),
+			array(
+				'key'            => 'waf_param_pollution_enabled',
+				'section'        => 'waf',
+				'type'           => 'checkbox',
+				'label'          => __( 'Parameter pollution detection', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Detect duplicate parameters with differing values', 'ab-security-shield' ),
+				'description'    => __( 'On by default. Flags the same scalar parameter sent twice with different values (query string, sensitive form fields, GET/POST disagreement, scalar/array confusion, duplicate JSON keys). Array parameters (name[], name[key]), identical duplicates and tracking parameters (utm_*, fbclid, gclid, …) are exempt. Follows the WAF mode: logged in monitor mode, blocked in block mode.', 'ab-security-shield' ),
+			),
+			array(
+				'key'         => 'waf_svg_action',
+				'section'     => 'waf',
+				'type'        => 'select',
+				'label'       => __( 'Dangerous SVG uploads', 'ab-security-shield' ),
+				'description' => __( 'Uploaded SVGs are content-checked (bounded) for scripts, event handlers, javascript:/external references, @import, entities and PHP tags, whatever the claimed file type. Block dangerous (default) rejects them in block mode and logs them in monitor mode. Sanitise rewrites the upload with those constructs removed and rejects it if it cannot be verified clean afterwards. This never enables SVG uploads in WordPress by itself.', 'ab-security-shield' ),
+				'options'     => array(
+					'block'    => __( 'Block dangerous SVGs (default)', 'ab-security-shield' ),
+					'sanitize' => __( 'Sanitise dangerous SVGs (reject if not verifiably clean)', 'ab-security-shield' ),
+				),
+			),
+			array(
+				'key'            => 'waf_coverage_stats_enabled',
+				'section'        => 'waf',
+				'type'           => 'checkbox',
+				'label'          => __( 'WAF coverage counters', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Record daily inspected / partial / skipped / oversized counters', 'ab-security-shield' ),
+				'description'    => __( 'On by default. One atomic database increment per inspected request (two when oversized), shown on the dashboard and below. Turn off on very busy sites if that write matters; WAF inspection itself is unaffected.', 'ab-security-shield' ),
+			),
+			array(
+				'key'            => 'waf_rule_feed_enabled',
+				'section'        => 'waf',
+				'type'           => 'checkbox',
+				'label'          => __( 'Signed rule feed', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Apply rules from my signed rule feed', 'ab-security-shield' ),
+				'description'    => __( 'Off by default, and there is no built-in feed: you supply the HTTPS feed URL and HMAC secret below. Until all three are set, no network request is made and no feed rules apply. Feed rules behave like custom rules (block-action rules block only in block mode; exclusions can target feed_<id>).', 'ab-security-shield' ),
+			),
+			array(
+				'key'         => 'waf_rule_feed_url',
+				'section'     => 'waf',
+				'type'        => 'text',
+				'label'       => __( 'Rule feed URL (HTTPS)', 'ab-security-shield' ),
+				'description' => __( 'Public HTTPS URL serving the signed JSON feed directly (redirects are not followed). Private/reserved/local addresses are refused, including after DNS resolution. Leave blank to keep the feed inert.', 'ab-security-shield' ),
+			),
+			array(
+				'key'         => 'waf_rule_feed_secret',
+				'section'     => 'waf',
+				'type'        => 'api_key',
+				'label'       => __( 'Rule feed HMAC secret', 'ab-security-shield' ),
+				'description' => __( 'Shared secret used to verify the feed HMAC-SHA256 signature (16–256 characters: letters, digits and + / = _ . -). Masked here, never shown again, and never included in settings export/import.', 'ab-security-shield' ),
+				'placeholder' => __( 'Paste the feed HMAC secret', 'ab-security-shield' ),
+				'clear_label' => __( 'Remove the saved secret', 'ab-security-shield' ),
+			),
+			array(
+				'key'            => 'waf_rule_feed_cron_enabled',
+				'section'        => 'waf',
+				'type'           => 'checkbox',
+				'label'          => __( 'Rule feed auto-update', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Check the signed rule feed daily', 'ab-security-shield' ),
+				'description'    => __( 'Off by default. When on (and the feed is enabled and configured), a daily cron fetches and verifies the feed; failures keep the previous rules and are logged. You can always update manually below.', 'ab-security-shield' ),
 			),
 			array(
 				'key'         => 'waf_custom_rules',
@@ -966,6 +1108,142 @@ class SettingsPage {
 				'description'    => __( 'Bounded batches; findings show table and row ID only, never the content itself.', 'ab-security-shield' ),
 			),
 			array(
+				'key'            => 'malware_cron_check_enabled',
+				'section'        => 'scans',
+				'type'           => 'checkbox',
+				'label'          => __( 'Suspicious cron check', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Check scheduled tasks (WP-Cron) during the malware scan', 'ab-security-shield' ),
+				'description'    => __( 'On by default. Unknown, orphaned or recently added cron hooks and hooks with suspicious arguments (eval-like code, external URLs) are reported as findings. Argument values are never stored or shown. Nothing is unscheduled automatically.', 'ab-security-shield' ),
+			),
+			array(
+				'key'            => 'integrity_watchdog_enabled',
+				'section'        => 'scans',
+				'type'           => 'checkbox',
+				'label'          => __( 'Integrity watchdog (5-minute)', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Check critical files every 5 minutes and alert on change', 'ab-security-shield' ),
+				'description'    => __( 'Off by default. A bounded check (core critical files, wp-config.php by mtime/size/permissions only - its hash is never stored - .htaccess, uploads PHP and baseline files) stats files first and hashes only changed ones. The first run seeds silently. WordPress cron runs when the site gets visits, so on low-traffic sites checks can be later than 5 minutes. It never repairs or deletes anything.', 'ab-security-shield' ),
+			),
+			array(
+				'key'            => 'threat_signature_feed_enabled',
+				'section'        => 'scans',
+				'type'           => 'checkbox',
+				'label'          => __( 'Signed signature feed', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Apply my signed feed', 'ab-security-shield' ),
+				'description'    => __( 'Extra malware signature patterns from your own signed feed, applied in the malware scan (never blocking requests). Off by default, no built-in feed: supply the HTTPS URL and HMAC secret below. Patterns are safety-validated like custom WAF rules; one invalid pattern rejects the whole feed.', 'ab-security-shield' ),
+			),
+			array(
+				'key'         => 'threat_signature_feed_url',
+				'section'     => 'scans',
+				'type'        => 'text',
+				'label'       => __( 'Signed signature feed URL (HTTPS)', 'ab-security-shield' ),
+				'description' => __( 'Public HTTPS URL serving the signed JSON feed directly (redirects are not followed). Private/reserved/local addresses are refused, including after DNS resolution. Leave blank to keep the feed inert.', 'ab-security-shield' ),
+			),
+			array(
+				'key'         => 'threat_signature_feed_secret',
+				'section'     => 'scans',
+				'type'        => 'api_key',
+				'label'       => __( 'Signed signature feed HMAC secret', 'ab-security-shield' ),
+				'description' => __( 'Shared secret used to verify the HMAC-SHA256 signature (16-256 characters: letters, digits and + / = _ . -). Masked here, never shown again, and never included in settings export/import.', 'ab-security-shield' ),
+				'placeholder' => __( 'Paste the feed HMAC secret', 'ab-security-shield' ),
+				'clear_label' => __( 'Remove the saved secret', 'ab-security-shield' ),
+			),
+			array(
+				'key'            => 'threat_signature_feed_cron_enabled',
+				'section'        => 'scans',
+				'type'           => 'checkbox',
+				'label'          => __( 'Signed signature feed auto-update', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Check this signed feed daily', 'ab-security-shield' ),
+				'description'    => __( 'Off by default. When on (and the feed is enabled and configured), a daily cron fetches and verifies it; failures keep the previous data and are logged. You can always update manually below.', 'ab-security-shield' ),
+			),
+			array(
+				'key'            => 'threat_hash_feed_enabled',
+				'section'        => 'scans',
+				'type'           => 'checkbox',
+				'label'          => __( 'Signed known-bad hash feed', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Apply my signed feed', 'ab-security-shield' ),
+				'description'    => __( 'SHA-256 hashes of known-malicious files from your own signed feed; an exact match in a scan is a critical finding. Off by default, no built-in feed.', 'ab-security-shield' ),
+			),
+			array(
+				'key'         => 'threat_hash_feed_url',
+				'section'     => 'scans',
+				'type'        => 'text',
+				'label'       => __( 'Signed known-bad hash feed URL (HTTPS)', 'ab-security-shield' ),
+				'description' => __( 'Public HTTPS URL serving the signed JSON feed directly (redirects are not followed). Private/reserved/local addresses are refused, including after DNS resolution. Leave blank to keep the feed inert.', 'ab-security-shield' ),
+			),
+			array(
+				'key'         => 'threat_hash_feed_secret',
+				'section'     => 'scans',
+				'type'        => 'api_key',
+				'label'       => __( 'Signed known-bad hash feed HMAC secret', 'ab-security-shield' ),
+				'description' => __( 'Shared secret used to verify the HMAC-SHA256 signature (16-256 characters: letters, digits and + / = _ . -). Masked here, never shown again, and never included in settings export/import.', 'ab-security-shield' ),
+				'placeholder' => __( 'Paste the feed HMAC secret', 'ab-security-shield' ),
+				'clear_label' => __( 'Remove the saved secret', 'ab-security-shield' ),
+			),
+			array(
+				'key'            => 'threat_hash_feed_cron_enabled',
+				'section'        => 'scans',
+				'type'           => 'checkbox',
+				'label'          => __( 'Signed known-bad hash feed auto-update', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Check this signed feed daily', 'ab-security-shield' ),
+				'description'    => __( 'Off by default. When on (and the feed is enabled and configured), a daily cron fetches and verifies it; failures keep the previous data and are logged. You can always update manually below.', 'ab-security-shield' ),
+			),
+			array(
+				'key'            => 'threat_ip_feed_enabled',
+				'section'        => 'scans',
+				'type'           => 'checkbox',
+				'label'          => __( 'Signed malicious-IP feed', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Apply my signed feed', 'ab-security-shield' ),
+				'description'    => __( 'IP/CIDR list from your own signed feed, applied to LOGIN blocking only (browsing/checkout unaffected, allowlisted IPs exempt, overly broad ranges rejected, entries stop at the feed expiry). Off by default, no built-in feed.', 'ab-security-shield' ),
+			),
+			array(
+				'key'         => 'threat_ip_feed_url',
+				'section'     => 'scans',
+				'type'        => 'text',
+				'label'       => __( 'Signed malicious-IP feed URL (HTTPS)', 'ab-security-shield' ),
+				'description' => __( 'Public HTTPS URL serving the signed JSON feed directly (redirects are not followed). Private/reserved/local addresses are refused, including after DNS resolution. Leave blank to keep the feed inert.', 'ab-security-shield' ),
+			),
+			array(
+				'key'         => 'threat_ip_feed_secret',
+				'section'     => 'scans',
+				'type'        => 'api_key',
+				'label'       => __( 'Signed malicious-IP feed HMAC secret', 'ab-security-shield' ),
+				'description' => __( 'Shared secret used to verify the HMAC-SHA256 signature (16-256 characters: letters, digits and + / = _ . -). Masked here, never shown again, and never included in settings export/import.', 'ab-security-shield' ),
+				'placeholder' => __( 'Paste the feed HMAC secret', 'ab-security-shield' ),
+				'clear_label' => __( 'Remove the saved secret', 'ab-security-shield' ),
+			),
+			array(
+				'key'            => 'threat_ip_feed_cron_enabled',
+				'section'        => 'scans',
+				'type'           => 'checkbox',
+				'label'          => __( 'Signed malicious-IP feed auto-update', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Check this signed feed daily', 'ab-security-shield' ),
+				'description'    => __( 'Off by default. When on (and the feed is enabled and configured), a daily cron fetches and verifies it; failures keep the previous data and are logged. You can always update manually below.', 'ab-security-shield' ),
+			),
+			array(
+				'key'            => 'threat_report_enabled',
+				'section'        => 'scans',
+				'type'           => 'checkbox',
+				'label'          => __( 'Anonymised threat reporting', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Send anonymised scan counts to my endpoint after each completed malware scan', 'ab-security-shield' ),
+				'description'    => __( 'Off by default, admin endpoint only, no built-in endpoint. The payload is exactly: schema version, send timestamp, finding counts by category, files checked and database rows scanned - no site URL/name, no file paths, no hashes, no usernames, no IP addresses in the payload. The receiving server still sees the connecting IP and TLS metadata, as with any HTTPS request. The report is HMAC-signed with the secret below.', 'ab-security-shield' ),
+			),
+			array(
+				'key'         => 'threat_report_url',
+				'section'     => 'scans',
+				'type'        => 'text',
+				'label'       => __( 'Threat report endpoint (HTTPS)', 'ab-security-shield' ),
+				'description' => __( 'Public HTTPS URL that receives the signed counts report (redirects are not followed; private/local addresses refused).', 'ab-security-shield' ),
+			),
+			array(
+				'key'         => 'threat_report_secret',
+				'section'     => 'scans',
+				'type'        => 'api_key',
+				'label'       => __( 'Threat report HMAC secret', 'ab-security-shield' ),
+				'description' => __( 'Shared secret used to verify the HMAC-SHA256 signature (16-256 characters: letters, digits and + / = _ . -). Masked here, never shown again, and never included in settings export/import.', 'ab-security-shield' ),
+				'placeholder' => __( 'Paste the feed HMAC secret', 'ab-security-shield' ),
+				'clear_label' => __( 'Remove the saved secret', 'ab-security-shield' ),
+			),
+			array(
 				'key'            => 'vulnerability_check_enabled',
 				'section'        => 'scans',
 				'type'           => 'checkbox',
@@ -1058,6 +1336,14 @@ class SettingsPage {
 				'description'    => __( 'Unenrolled administrators are redirected to their profile to enrol (profile and logout stay reachable).', 'ab-security-shield' ),
 				'warning'        => __( 'Only enable after at least one administrator has enrolled and saved recovery codes, or you may lock admins out of wp-admin.', 'ab-security-shield' ),
 			),
+			array(
+				'key'            => 'passkeys_enabled',
+				'section'        => 'two_factor',
+				'type'           => 'checkbox',
+				'label'          => __( 'Passkeys (WebAuthn)', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Allow users to register passkeys as a second factor', 'ab-security-shield' ),
+				'description'    => __( 'A passkey satisfies the two-factor check after the password; it does not replace the password, so there is no passwordless sign-in. Users register passkeys from their profile (current password required). Requires HTTPS, or localhost for development. Switching this off stops passkey challenges but keeps registered passkeys stored.', 'ab-security-shield' ),
+			),
 
 			// Log.
 			array(
@@ -1067,6 +1353,14 @@ class SettingsPage {
 				'label'          => __( 'Activity log', 'ab-security-shield' ),
 				'checkbox_label' => __( 'Record security events', 'ab-security-shield' ),
 				'description'    => '',
+			),
+			array(
+				'key'            => 'activity_log_chain_verify_enabled',
+				'section'        => 'log',
+				'type'           => 'checkbox',
+				'label'          => __( 'Daily hash-chain verification', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Verify the activity-log hash chain daily and alert on a break', 'ab-security-shield' ),
+				'description'    => __( 'On by default. A daily check recomputes the log hash chain; a break (edited, deleted or reordered rows) logs an alert event and emails alert recipients once per break, not every day. The last result is shown on the Activity Log screen, where you can also verify manually.', 'ab-security-shield' ),
 			),
 			array(
 				'key'         => 'activity_log_retention_days',
@@ -1144,6 +1438,71 @@ class SettingsPage {
 			<?php submit_button( __( 'Refresh Cloudflare ranges now', 'ab-security-shield' ), 'secondary', 'submit', false ); ?>
 			<p class="description"><?php echo esc_html__( 'Fetches the Cloudflare ips-v4 and ips-v6 lists over HTTPS and validates every range before trusting it; on any failure the previous/bundled ranges stay in force.', 'ab-security-shield' ); ?></p>
 		</form>
+
+		<?php
+		$waf_today   = ( new Waf() )->today_counts();
+		$waf_week    = ( new Waf() )->counts_last_days( 7 );
+		$feed        = new WafRuleFeed();
+		$feed_state  = $feed->state();
+		$feed_active = $feed->is_configured();
+		?>
+		<h2><?php echo esc_html__( 'WAF coverage', 'ab-security-shield' ); ?></h2>
+		<p><?php echo esc_html__( 'How much traffic the WAF actually inspected. Partial means bounded scanning cut something off (oversized body/value, too many parameters or multipart parts); skipped means exempt (administrator, allowlist or disabled). Oversized is a subset of partial.', 'ab-security-shield' ); ?></p>
+		<table class="widefat striped" style="max-width:760px;">
+			<thead><tr>
+				<th scope="col"><?php echo esc_html__( 'Period', 'ab-security-shield' ); ?></th>
+				<th scope="col"><?php echo esc_html__( 'Inspected', 'ab-security-shield' ); ?></th>
+				<th scope="col"><?php echo esc_html__( 'Partial', 'ab-security-shield' ); ?></th>
+				<th scope="col"><?php echo esc_html__( 'Skipped', 'ab-security-shield' ); ?></th>
+				<th scope="col"><?php echo esc_html__( 'Oversized', 'ab-security-shield' ); ?></th>
+				<th scope="col"><?php echo esc_html__( 'Monitored', 'ab-security-shield' ); ?></th>
+				<th scope="col"><?php echo esc_html__( 'Blocked', 'ab-security-shield' ); ?></th>
+			</tr></thead>
+			<tbody>
+				<tr>
+					<th scope="row"><?php echo esc_html__( 'Today', 'ab-security-shield' ); ?></th>
+					<td><?php echo esc_html( (string) (int) $waf_today['inspected'] ); ?></td>
+					<td><?php echo esc_html( (string) (int) $waf_today['partial'] ); ?></td>
+					<td><?php echo esc_html( (string) (int) $waf_today['skipped'] ); ?></td>
+					<td><?php echo esc_html( (string) (int) $waf_today['oversized'] ); ?></td>
+					<td><?php echo esc_html( (string) (int) $waf_today['monitored'] ); ?></td>
+					<td><?php echo esc_html( (string) (int) $waf_today['blocked'] ); ?></td>
+				</tr>
+				<tr>
+					<th scope="row"><?php echo esc_html__( 'Last 7 days', 'ab-security-shield' ); ?></th>
+					<td><?php echo esc_html( (string) (int) $waf_week['inspected'] ); ?></td>
+					<td><?php echo esc_html( (string) (int) $waf_week['partial'] ); ?></td>
+					<td><?php echo esc_html( (string) (int) $waf_week['skipped'] ); ?></td>
+					<td><?php echo esc_html( (string) (int) $waf_week['oversized'] ); ?></td>
+					<td><?php echo esc_html( (string) (int) $waf_week['monitored'] ); ?></td>
+					<td><?php echo esc_html( (string) (int) $waf_week['blocked'] ); ?></td>
+				</tr>
+			</tbody>
+		</table>
+
+		<h2><?php echo esc_html__( 'Signed WAF rule feed', 'ab-security-shield' ); ?></h2>
+		<p><?php echo esc_html__( 'Your own HTTPS feed of extra WAF rules, verified with HMAC-SHA256 before anything is applied. There is no built-in feed URL. The feed must serve JSON directly over HTTPS (redirects are not followed; private/local addresses are refused): {"payload":{"version":7,"rules":[{"id":"feed-rule-1","pattern":"evilbot","action":"block","label":"Known bad bot"}]},"signature":"<hex HMAC-SHA256 of the canonical payload JSON>"}. Canonical JSON means object keys sorted recursively, list order preserved, no whitespace, unescaped slashes/unicode. One invalid rule, a bad signature or a lower version rejects the whole feed and keeps the previous rules.', 'ab-security-shield' ); ?></p>
+		<table class="widefat striped" style="max-width:760px;">
+			<tbody>
+				<tr><th scope="row"><?php echo esc_html__( 'Status', 'ab-security-shield' ); ?></th><td><?php echo esc_html( $feed_active ? __( 'Enabled and configured — feed rules are in force', 'ab-security-shield' ) : __( 'Not active (enable it and set the URL + secret above; no request is made until then)', 'ab-security-shield' ) ); ?></td></tr>
+				<tr><th scope="row"><?php echo esc_html__( 'Current version', 'ab-security-shield' ); ?></th><td><?php echo esc_html( $feed_state['version'] > 0 ? sprintf( /* translators: 1: version, 2: rule count, 3: date/time. */ __( 'Version %1$d, %2$d rule(s), updated %3$s', 'ab-security-shield' ), $feed_state['version'], count( $feed_state['rules'] ), $feed_state['updated_at'] ? wp_date( get_option( 'date_format', 'Y-m-d' ) . ' ' . get_option( 'time_format', 'H:i' ), $feed_state['updated_at'] ) : '—' ) : __( 'No feed rules stored yet', 'ab-security-shield' ) ); ?></td></tr>
+				<tr><th scope="row"><?php echo esc_html__( 'Previous version (rollback)', 'ab-security-shield' ); ?></th><td><?php echo esc_html( $feed_state['previous_version'] > 0 || ! empty( $feed_state['previous_rules'] ) ? sprintf( /* translators: 1: version, 2: rule count. */ __( 'Version %1$d, %2$d rule(s)', 'ab-security-shield' ), $feed_state['previous_version'], count( $feed_state['previous_rules'] ) ) : __( 'None', 'ab-security-shield' ) ); ?></td></tr>
+				<tr><th scope="row"><?php echo esc_html__( 'Last check', 'ab-security-shield' ); ?></th><td><?php echo esc_html( $feed_state['last_check'] ? sprintf( /* translators: 1: date/time, 2: status code, 3: error detail. */ __( '%1$s — %2$s%3$s', 'ab-security-shield' ), wp_date( get_option( 'date_format', 'Y-m-d' ) . ' ' . get_option( 'time_format', 'H:i' ), $feed_state['last_check'] ), '' !== $feed_state['last_status'] ? $feed_state['last_status'] : '—', '' !== $feed_state['last_error'] ? ': ' . $feed_state['last_error'] : '' ) : __( 'Never checked', 'ab-security-shield' ) ); ?></td></tr>
+			</tbody>
+		</table>
+		<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="margin-top:12px;">
+			<input type="hidden" name="action" value="abss_waf_rule_feed_update" />
+			<?php wp_nonce_field( 'abss_waf_rule_feed_update' ); ?>
+			<?php submit_button( __( 'Update rule feed now', 'ab-security-shield' ), 'secondary', 'submit', false ); ?>
+		</form>
+		<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="margin-top:12px;">
+			<input type="hidden" name="action" value="abss_waf_rule_feed_rollback" />
+			<?php wp_nonce_field( 'abss_waf_rule_feed_rollback' ); ?>
+			<?php submit_button( __( 'Roll back to previous feed rules', 'ab-security-shield' ), 'secondary', 'submit', false ); ?>
+			<p class="description"><?php echo esc_html__( 'Rollback swaps current and previous rule sets, so rolling back again undoes it. Save the feed settings above before updating.', 'ab-security-shield' ); ?></p>
+		</form>
+
+		<?php $this->render_threat_feed_panel(); ?>
 
 		<h2><?php echo esc_html__( 'WAF learning entries', 'ab-security-shield' ); ?></h2>
 		<p><?php echo esc_html__( 'Contexts that would have blocked in learning mode (rule, path and parameter name only — never values). Learning never creates exclusions automatically; add one only for a context you recognise as legitimate.', 'ab-security-shield' ); ?></p>
@@ -1346,6 +1705,138 @@ class SettingsPage {
 		$this->guard_panel_action( 'abss_cf_refresh' );
 		$result = ClientIp::update_cloudflare_ranges();
 		$this->redirect_to_settings( ! empty( $result['updated'] ) ? 'cf-refreshed' : 'cf-refresh-failed' );
+	}
+
+	/**
+	 * Fetch and apply the signed rule feed now.
+	 *
+	 * @return void
+	 */
+	public function handle_rule_feed_update() {
+		$this->guard_panel_action( 'abss_waf_rule_feed_update' );
+		$result = ( new WafRuleFeed() )->update_now();
+		$this->redirect_to_settings( ! empty( $result['ok'] ) ? 'rule-feed-updated' : 'rule-feed-failed' );
+	}
+
+	/**
+	 * Roll back to the previous signed-feed rule set.
+	 *
+	 * @return void
+	 */
+	public function handle_rule_feed_rollback() {
+		$this->guard_panel_action( 'abss_waf_rule_feed_rollback' );
+		$result = ( new WafRuleFeed() )->rollback();
+		$this->redirect_to_settings( ! empty( $result['ok'] ) ? 'rule-feed-rolled-back' : 'rule-feed-failed' );
+	}
+
+	/**
+	 * Threat-intel feed status panel: per-feed version, item
+	 * count, expiry, last check, update/rollback forms, and the
+	 * privacy-report status with its exact payload disclosure.
+	 *
+	 * @return void
+	 */
+	private function render_threat_feed_panel() {
+		$feeds       = new ThreatIntelFeed();
+		$labels      = array(
+			'signatures' => __( 'Signature feed', 'ab-security-shield' ),
+			'hashes'     => __( 'Known-bad hash feed', 'ab-security-shield' ),
+			'ips'        => __( 'Malicious-IP feed (login blocking)', 'ab-security-shield' ),
+		);
+		$date_format = get_option( 'date_format', 'Y-m-d' ) . ' ' . get_option( 'time_format', 'H:i' );
+		?>
+		<h2><?php echo esc_html__( 'Signed threat-intel feeds', 'ab-security-shield' ); ?></h2>
+		<p><?php echo esc_html__( 'Your own HTTPS feeds, verified with HMAC-SHA256 before anything is applied. There are no built-in feed URLs. Each feed must serve JSON directly over HTTPS (redirects are not followed; private/local addresses are refused): {"payload":{"version":7,...},"signature":"<hex HMAC-SHA256 of the canonical payload JSON>"}. Signature payload: {"version":7,"signatures":[{"id":"x1","pattern":"evilmarker","severity":"high","label":"..."}]} (pattern = regex body, no delimiters). Hash payload: {"version":7,"hashes":["<sha256>", ...]}. IP payload: {"version":7,"expires_at":1234567890,"cidrs":["45.33.10.0/24", ...]}. One invalid entry, a bad signature or a lower version rejects the whole feed and keeps the previous data. Canonical JSON: object keys sorted recursively, list order preserved, no whitespace, unescaped slashes/unicode.', 'ab-security-shield' ); ?></p>
+		<table class="widefat striped" style="max-width:900px;">
+			<thead><tr>
+				<th scope="col"><?php echo esc_html__( 'Feed', 'ab-security-shield' ); ?></th>
+				<th scope="col"><?php echo esc_html__( 'Status', 'ab-security-shield' ); ?></th>
+				<th scope="col"><?php echo esc_html__( 'Version / items', 'ab-security-shield' ); ?></th>
+				<th scope="col"><?php echo esc_html__( 'Expiry', 'ab-security-shield' ); ?></th>
+				<th scope="col"><?php echo esc_html__( 'Last check', 'ab-security-shield' ); ?></th>
+				<th scope="col"><?php echo esc_html__( 'Actions', 'ab-security-shield' ); ?></th>
+			</tr></thead>
+			<tbody>
+			<?php foreach ( $labels as $type => $label ) : ?>
+				<?php
+				$state   = $feeds->state( $type );
+				$active  = $feeds->is_configured( $type );
+				$expired = 'ips' === $type && $state['expires_at'] > 0 && $state['expires_at'] <= time();
+				?>
+				<tr>
+					<td><?php echo esc_html( $label ); ?></td>
+					<td><?php echo esc_html( $expired ? __( 'Expired - entries no longer applied', 'ab-security-shield' ) : ( $active ? __( 'Enabled and configured', 'ab-security-shield' ) : __( 'Not active (no request is made)', 'ab-security-shield' ) ) ); ?></td>
+					<td><?php echo esc_html( $state['version'] > 0 ? sprintf( /* translators: 1: version, 2: item count, 3: previous version. */ __( 'Version %1$d, %2$d item(s); previous version %3$d', 'ab-security-shield' ), $state['version'], count( $state['items'] ), $state['previous_version'] ) : __( 'Nothing stored yet', 'ab-security-shield' ) ); ?></td>
+					<td><?php echo esc_html( $state['expires_at'] > 0 ? wp_date( $date_format, $state['expires_at'] ) : '—' ); ?></td>
+					<td><?php echo esc_html( $state['last_check'] ? sprintf( /* translators: 1: date/time, 2: status code, 3: error detail. */ __( '%1$s — %2$s%3$s', 'ab-security-shield' ), wp_date( $date_format, $state['last_check'] ), '' !== $state['last_status'] ? $state['last_status'] : '—', '' !== $state['last_error'] ? ': ' . $state['last_error'] : '' ) : __( 'Never checked', 'ab-security-shield' ) ); ?></td>
+					<td>
+						<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
+							<input type="hidden" name="action" value="abss_threat_feed_update" />
+							<input type="hidden" name="feed" value="<?php echo esc_attr( $type ); ?>" />
+							<?php wp_nonce_field( 'abss_threat_feed_update' ); ?>
+							<?php submit_button( __( 'Update now', 'ab-security-shield' ), 'secondary small', 'submit', false ); ?>
+						</form>
+						<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
+							<input type="hidden" name="action" value="abss_threat_feed_rollback" />
+							<input type="hidden" name="feed" value="<?php echo esc_attr( $type ); ?>" />
+							<?php wp_nonce_field( 'abss_threat_feed_rollback' ); ?>
+							<?php submit_button( __( 'Roll back', 'ab-security-shield' ), 'secondary small', 'submit', false ); ?>
+						</form>
+					</td>
+				</tr>
+			<?php endforeach; ?>
+			</tbody>
+		</table>
+		<p class="description"><?php echo esc_html__( 'Save the feed settings above before updating. Rollback swaps current and previous data sets, so rolling back again undoes it.', 'ab-security-shield' ); ?></p>
+
+		<h2><?php echo esc_html__( 'Anonymised threat reporting', 'ab-security-shield' ); ?></h2>
+		<?php $report_state = $feeds->report_state(); ?>
+		<p><?php echo esc_html__( 'Opt-in, off by default, sent only to the endpoint you configured above after a completed malware scan (or manually below). Exact payload: {"schema":1,"sent_at":<unix timestamp>,"counts":{"critical":N,"high":N,"medium":N,"checksum_modified":N,"checksum_missing":N,"checksum_unexpected":N,"unverifiable":N,"uploads_php":N,"known_bad_hash":N,"unknown_php":N,"cron_suspicious":N,"db_findings":N,"allowlisted":N},"checked_files":N,"db_rows_scanned":N}, HMAC-signed in the X-ABSS-Signature header. No site URL or name, file paths, hashes, usernames or IP addresses are in the payload; the receiving server still sees the connecting IP and TLS metadata, as with any HTTPS request.', 'ab-security-shield' ); ?></p>
+		<p><?php echo esc_html( sprintf( /* translators: 1: status, 2: last sent date/time or never, 3: last status code. */ __( 'Status: %1$s. Last sent: %2$s (%3$s).', 'ab-security-shield' ), $feeds->report_configured() ? __( 'enabled and configured', 'ab-security-shield' ) : __( 'not active (no request is made)', 'ab-security-shield' ), $report_state['last_sent'] ? wp_date( $date_format, $report_state['last_sent'] ) : __( 'never', 'ab-security-shield' ), '' !== $report_state['last_status'] ? $report_state['last_status'] : '—' ) ); ?></p>
+		<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
+			<input type="hidden" name="action" value="abss_threat_report_send" />
+			<?php wp_nonce_field( 'abss_threat_report_send' ); ?>
+			<?php submit_button( __( 'Send anonymised report now (last scan counts)', 'ab-security-shield' ), 'secondary', 'submit', false ); ?>
+		</form>
+		<?php
+	}
+
+	/**
+	 * Fetch and apply one threat-intel feed now.
+	 *
+	 * @return void
+	 */
+	public function handle_threat_feed_update() {
+		$this->guard_panel_action( 'abss_threat_feed_update' );
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- Nonce verified in guard_panel_action().
+		$feed   = isset( $_POST['feed'] ) ? sanitize_key( wp_unslash( $_POST['feed'] ) ) : '';
+		$result = ( new ThreatIntelFeed() )->update_now( $feed );
+		$this->redirect_to_settings( ! empty( $result['ok'] ) ? 'threat-feed-updated' : 'threat-feed-failed' );
+	}
+
+	/**
+	 * Roll back one threat-intel feed.
+	 *
+	 * @return void
+	 */
+	public function handle_threat_feed_rollback() {
+		$this->guard_panel_action( 'abss_threat_feed_rollback' );
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- Nonce verified in guard_panel_action().
+		$feed   = isset( $_POST['feed'] ) ? sanitize_key( wp_unslash( $_POST['feed'] ) ) : '';
+		$result = ( new ThreatIntelFeed() )->rollback( $feed );
+		$this->redirect_to_settings( ! empty( $result['ok'] ) ? 'threat-feed-rolled-back' : 'threat-feed-failed' );
+	}
+
+	/**
+	 * Send the anonymised report with the last scan counts now.
+	 *
+	 * @return void
+	 */
+	public function handle_threat_report_send() {
+		$this->guard_panel_action( 'abss_threat_report_send' );
+		$state  = ( new \ABSecurityShield\MalwareScan() )->get_state();
+		$result = ( new ThreatIntelFeed() )->send_report( $state );
+		$this->redirect_to_settings( ! empty( $result['ok'] ) ? 'threat-report-sent' : 'threat-report-failed' );
 	}
 
 	/**

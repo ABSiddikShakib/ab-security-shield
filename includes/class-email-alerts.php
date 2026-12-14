@@ -64,6 +64,9 @@ class EmailAlerts {
 		'suspicious_login',
 		'credential_stuffing',
 		'quarantine_reconcile_issue',
+		'activity_log_chain_broken',
+		'integrity_watchdog_change',
+		'suspicious_cron',
 	);
 
 	/**
@@ -328,12 +331,15 @@ class EmailAlerts {
 	 */
 	private function subject( $event_type ) {
 		$labels = array(
-			'lockout_created'       => __( 'Login lockout created', 'ab-security-shield' ),
-			'file_integrity_issues' => __( 'Core file integrity issues found', 'ab-security-shield' ),
-			'malware_found'         => __( 'Malware scan findings', 'ab-security-shield' ),
-			'vulnerability_found'   => __( 'Known vulnerabilities found', 'ab-security-shield' ),
-			'admin_login'           => __( 'Administrator login from a new IP address', 'ab-security-shield' ),
-			'suspicious_activity'   => __( 'Suspicious activity detected', 'ab-security-shield' ),
+			'lockout_created'           => __( 'Login lockout created', 'ab-security-shield' ),
+			'file_integrity_issues'     => __( 'Core file integrity issues found', 'ab-security-shield' ),
+			'malware_found'             => __( 'Malware scan findings', 'ab-security-shield' ),
+			'vulnerability_found'       => __( 'Known vulnerabilities found', 'ab-security-shield' ),
+			'admin_login'               => __( 'Administrator login from a new IP address', 'ab-security-shield' ),
+			'suspicious_activity'       => __( 'Suspicious activity detected', 'ab-security-shield' ),
+			'activity_log_chain_broken' => __( 'Activity log tampering suspected', 'ab-security-shield' ),
+			'integrity_watchdog_change' => __( 'Critical file changed (integrity watchdog)', 'ab-security-shield' ),
+			'suspicious_cron'           => __( 'Suspicious scheduled task found', 'ab-security-shield' ),
 		);
 
 		$label = isset( $labels[ $event_type ] ) ? $labels[ $event_type ] : $event_type;
@@ -413,12 +419,15 @@ class EmailAlerts {
 	 */
 	private function review_url( $event_type ) {
 		$pages = array(
-			'lockout_created'       => 'ab-security-shield-lockouts',
-			'file_integrity_issues' => 'ab-security-shield-file-integrity',
-			'malware_found'         => 'ab-security-shield-malware-scan',
-			'vulnerability_found'   => 'ab-security-shield-vulnerabilities',
-			'admin_login'           => 'ab-security-shield-activity-log',
-			'suspicious_activity'   => 'ab-security-shield-activity-log',
+			'lockout_created'           => 'ab-security-shield-lockouts',
+			'file_integrity_issues'     => 'ab-security-shield-file-integrity',
+			'malware_found'             => 'ab-security-shield-malware-scan',
+			'vulnerability_found'       => 'ab-security-shield-vulnerabilities',
+			'admin_login'               => 'ab-security-shield-activity-log',
+			'suspicious_activity'       => 'ab-security-shield-activity-log',
+			'activity_log_chain_broken' => 'ab-security-shield-activity-log',
+			'integrity_watchdog_change' => 'ab-security-shield-file-integrity',
+			'suspicious_cron'           => 'ab-security-shield-malware-scan',
 		);
 
 		$page = isset( $pages[ $event_type ] ) ? $pages[ $event_type ] : 'ab-security-shield';

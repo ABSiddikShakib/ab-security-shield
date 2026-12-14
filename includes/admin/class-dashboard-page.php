@@ -300,14 +300,14 @@ class DashboardPage {
 			),
 			array(
 				'label'       => __( 'Two-factor authentication', 'ab-security-shield' ),
-				'configured'  => (bool) $settings['two_factor_enabled'],
+				'configured'  => (bool) $settings['two_factor_enabled'] || ! empty( $settings['passkeys_enabled'] ),
 				'active'      => true,
 				'phase'       => 9,
 				'section'     => 'two_factor',
-				'description' => __( 'Authenticator-app codes for enrolled users, entered on the login form. Enrol from your profile screen.', 'ab-security-shield' ),
-				'detail'      => $settings['two_factor_enabled']
+				'description' => __( 'Authenticator-app codes and passkeys for enrolled users, used with the password on the login form. Enrol from your profile screen.', 'ab-security-shield' ),
+				'detail'      => ( $settings['two_factor_enabled'] || ! empty( $settings['passkeys_enabled'] ) )
 					? ( $settings['two_factor_require_admins']
-						? __( 'Required for administrators.', 'ab-security-shield' )
+						? __( 'Required for administrators (authenticator app or passkey).', 'ab-security-shield' )
 						: __( 'Optional per user.', 'ab-security-shield' ) )
 					: __( 'Switched off. Enable it in settings, then enrol from your profile.', 'ab-security-shield' ),
 			),
@@ -342,11 +342,15 @@ class DashboardPage {
 		$today = ( new Waf() )->today_counts();
 
 		return sprintf(
-			/* translators: 1: mode (monitor/block), 2: monitored today, 3: blocked today. */
-			__( 'Mode: %1$s. Today: %2$d monitored, %3$d blocked. See the activity log for rule details.', 'ab-security-shield' ),
+			/* translators: 1: mode (monitor/block), 2: monitored today, 3: blocked today, 4: inspected today, 5: partially inspected today, 6: skipped today, 7: oversized today. */
+			__( 'Mode: %1$s. Today: %2$d monitored, %3$d blocked. Coverage today: %4$d inspected, %5$d partial, %6$d skipped, %7$d oversized. See the activity log for rule details.', 'ab-security-shield' ),
 			'block' === $settings['waf_mode'] ? __( 'block', 'ab-security-shield' ) : ( 'learning' === $settings['waf_mode'] ? __( 'learning (nothing blocked)', 'ab-security-shield' ) : __( 'monitor (nothing blocked)', 'ab-security-shield' ) ),
 			$today['monitored'],
-			$today['blocked']
+			$today['blocked'],
+			isset( $today['inspected'] ) ? (int) $today['inspected'] : 0,
+			isset( $today['partial'] ) ? (int) $today['partial'] : 0,
+			isset( $today['skipped'] ) ? (int) $today['skipped'] : 0,
+			isset( $today['oversized'] ) ? (int) $today['oversized'] : 0
 		);
 	}
 

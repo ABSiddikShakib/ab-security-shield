@@ -49,7 +49,7 @@ check( 'wp_login hook registered', isset( $GLOBALS['abss_test_hooks']['wp_login'
 check( 'login table created on load after update', count( $GLOBALS['abss_test_dbdelta'] ) >= 1 );
 check(
 	'table has unique ip+username key',
-	false !== strpos( $GLOBALS['abss_test_dbdelta'][0], 'UNIQUE KEY ip_username (ip_address, username)' )
+	false !== strpos( implode( ' ', $GLOBALS['abss_test_dbdelta'] ), 'UNIQUE KEY ip_username (ip_address, username)' )
 );
 
 // Known admin account for canonicalisation tests.
@@ -472,6 +472,44 @@ unset( $_SERVER['HTTP_USER_AGENT'] );
 $_SERVER['REMOTE_ADDR'] = '203.0.113.10';
 $_POST = array();
 
+
+
+// --- Batch C (v2.3.0): distributed-attack CAPTCHA -------------------------
+// One failure each from many IPs against one account: no single
+// IP reaches the CAPTCHA threshold, but the account is targeted.
+$_POST = array();
+for ( $i = 1; $i <= 4; $i++ ) {
+	$_SERVER['REMOTE_ADDR'] = '198.51.100.' . $i;
+	$cp->record_failure( 'targeted-user', $bad_password );
+}
+check( 'distributed captcha not required at 4 IPs', ! $cp->captcha_required( '198.51.100.250', 'targeted-user' ) );
+$_SERVER['REMOTE_ADDR'] = '198.51.100.5';
+$cp->record_failure( 'targeted-user', $bad_password );
+check( 'distributed captcha required at 5 IPs from fresh IP', $cp->captcha_required( '198.51.100.250', 'targeted-user' ) );
+check( 'distributed captcha is per-account', ! $cp->captcha_required( '198.51.100.250', 'other-user' ) );
+check( 'distributed captcha needs a username', ! $cp->captcha_required( '198.51.100.250', '' ) );
+check( 'distributed attack does not lock the account', ! $cp->is_locked( '198.51.100.250', 'targeted-user' ) );
+
+// Field renders on the re-rendered form (username in POST).
+$_SERVER['REMOTE_ADDR'] = '198.51.100.250';
+$_POST = array( 'log' => 'targeted-user' );
+$html = capture( array( $cp, 'render_captcha_field' ) );
+check( 'distributed captcha field renders for targeted account', false !== strpos( $html, 'abss_captcha_answer' ) );
+preg_match( '/what is (\d+) \+ (\d+)\?/', $html, $qm );
+preg_match( '/name="abss_captcha_token" value="([^"]+)"/', $html, $tm );
+preg_match( '/name="abss_captcha_signature" value="([^"]+)"/', $html, $sm );
+$_POST = array( 'log' => 'targeted-user' );
+$result = $cp->check_authentication( $fake_user, 'targeted-user', 'correct-password' );
+check( 'distributed captcha enforced at authentication', $result instanceof WP_Error && 'abss_captcha_failed' === $result->get_error_code() );
+$_POST = array(
+	'log'                      => 'targeted-user',
+	'abss_captcha_token'       => $tm[1],
+	'abss_captcha_signature'   => $sm[1],
+	'abss_captcha_answer'      => (string) ( (int) $qm[1] + (int) $qm[2] ),
+);
+check( 'distributed captcha correct answer passes', $fake_user === $cp->check_authentication( $fake_user, 'targeted-user', 'correct-password' ) );
+$_SERVER['REMOTE_ADDR'] = '203.0.113.10';
+$_POST = array();
 
 echo $failures ? "\n{$failures} failure(s)\n" : "\nAll login protection tests passed.\n";
 exit( $failures ? 1 : 0 );

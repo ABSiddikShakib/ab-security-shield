@@ -62,7 +62,7 @@ class SettingsTransfer {
 	 *
 	 * @var string[]
 	 */
-	const SECRET_KEYS = array( 'vulnerability_api_key' );
+	const SECRET_KEYS = array( 'vulnerability_api_key', 'waf_rule_feed_secret', 'threat_signature_feed_secret', 'threat_hash_feed_secret', 'threat_ip_feed_secret', 'threat_report_secret' );
 
 	/**
 	 * Signature algorithm identifier stored in exports.

@@ -86,8 +86,27 @@ class ActivityLogPage {
 				<input type="hidden" name="action" value="abss_verify_log_chain" />
 				<?php wp_nonce_field( 'abss_verify_log_chain' ); ?>
 				<?php submit_button( __( 'Verify hash chain', 'ab-security-shield' ), 'secondary', 'submit', false ); ?>
-				<span class="description"><?php echo esc_html__( 'Checks that stored rows have not been edited, deleted or reordered since they were written.', 'ab-security-shield' ); ?></span>
+				<span class="description"><?php echo esc_html__( 'Checks that stored rows have not been edited, deleted or reordered since they were written. Verification also runs daily automatically (Settings > Activity log) and alerts on a break.', 'ab-security-shield' ); ?></span>
 			</form>
+			<?php $chain_state = $log->chain_state(); ?>
+			<p class="description">
+				<?php
+				if ( $chain_state['last_verified_at'] > 0 ) {
+					echo esc_html(
+						sprintf(
+							/* translators: 1: date/time, 2: result, 3: checked rows, 4: unverifiable rows. */
+							__( 'Last verification: %1$s — %2$s (%3$d row(s) checked, %4$d unverifiable older row(s)).', 'ab-security-shield' ),
+							wp_date( get_option( 'date_format', 'Y-m-d' ) . ' ' . get_option( 'time_format', 'H:i' ), $chain_state['last_verified_at'] ),
+							$chain_state['ok'] ? __( 'chain intact', 'ab-security-shield' ) : __( 'CHAIN BROKEN', 'ab-security-shield' ),
+							$chain_state['checked'],
+							$chain_state['unverifiable_prefix']
+						)
+					);
+				} else {
+					echo esc_html__( 'The hash chain has not been verified yet; the first daily verification runs within a day, or verify now above.', 'ab-security-shield' );
+				}
+				?>
+			</p>
 
 			<form method="get" action="<?php echo esc_url( admin_url( 'admin.php' ) ); ?>">
 				<input type="hidden" name="page" value="<?php echo esc_attr( self::SLUG ); ?>" />
@@ -171,7 +190,7 @@ class ActivityLogPage {
 		}
 		check_admin_referer( 'abss_verify_log_chain' );
 
-		$result = ( new ActivityLog() )->verify_chain();
+		$result = ( new ActivityLog() )->verify_chain_scheduled();
 
 		wp_safe_redirect(
 			add_query_arg(

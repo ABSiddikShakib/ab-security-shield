@@ -653,7 +653,8 @@ class WeeklyReport {
 		$lines  = array( __( 'Two-factor authentication', 'ab-security-shield' ) );
 		$counts = $this->admin_two_factor_counts();
 
-		if ( ! Settings::get( 'two_factor_enabled', false ) ) {
+		if ( ! Settings::get( 'two_factor_enabled', false )
+			&& ! Settings::get( 'passkeys_enabled', false ) ) {
 			$lines[] = sprintf(
 				/* translators: 1: enrolled administrators, 2: total administrators. */
 				__( 'Switched off. %1$d of %2$d administrator(s) are enrolled.', 'ab-security-shield' ),
@@ -738,8 +739,12 @@ class WeeklyReport {
 		);
 
 		$two_factor = new TwoFactor( $this->clock );
-		$enrolled   = 0;
-		$total      = 0;
+		// With both factors switched off, count stored TOTP
+		// enrolments for the "switched off" line; with either
+		// on, count usable factors (passkey counts too).
+		$any_on   = $two_factor->any_factor_enabled();
+		$enrolled = 0;
+		$total    = 0;
 
 		foreach ( (array) $admins as $admin ) {
 			$id = is_object( $admin ) && isset( $admin->ID ) ? (int) $admin->ID : (int) $admin;
@@ -747,7 +752,7 @@ class WeeklyReport {
 				continue;
 			}
 			++$total;
-			if ( $two_factor->user_enrolled( $id ) ) {
+			if ( $any_on ? $two_factor->has_second_factor( $id ) : $two_factor->user_enrolled( $id ) ) {
 				++$enrolled;
 			}
 		}

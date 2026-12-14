@@ -10,6 +10,7 @@
 namespace ABSecurityShield\Admin;
 
 use ABSecurityShield\FileIntegrity;
+use ABSecurityShield\IntegrityWatchdog;
 
 defined( 'ABSPATH' ) || exit;
 
@@ -143,8 +144,72 @@ class FileIntegrityPage {
 
 			<p class="description"><?php echo esc_html__( 'WordPress.org publishes MD5 checksums. They reliably detect changed files, but MD5 is not cryptographic proof against a targeted attacker who can also replace the reference. Treat a clean scan as one signal, not a guarantee.', 'ab-security-shield' ); ?></p>
 
+			<?php $this->render_watchdog(); ?>
 			<?php $this->render_baseline( $integrity, $state ); ?>
 		</div>
+		<?php
+	}
+
+	/**
+	 * Near-real-time watchdog status: enabled/scheduled, last
+	 * check, monitored/truncated, world-writable count and the
+	 * last change list, with trusted-restoration guidance.
+	 *
+	 * @return void
+	 */
+	private function render_watchdog() {
+		$summary = ( new IntegrityWatchdog() )->summary();
+		$counts  = isset( $summary['counts'] ) && is_array( $summary['counts'] ) ? $summary['counts'] : array();
+		$changes = isset( $summary['changes'] ) && is_array( $summary['changes'] ) ? $summary['changes'] : array();
+		?>
+		<h2><?php echo esc_html__( 'Near-real-time integrity watchdog', 'ab-security-shield' ); ?></h2>
+		<p><?php echo esc_html__( 'Optional 5-minute check (enable in Settings > Scans) over core critical files, wp-config.php (mtime/size/permissions only — its hash is never stored), .htaccess/.user.ini/web.config, PHP files in uploads and baseline files. Files are stat-checked first and hashed only when changed. The first run seeds silently; later changes alert once and stay listed here. WordPress cron runs when the site gets visits, so low-traffic sites may check less often. The watchdog never repairs, deletes or downloads anything.', 'ab-security-shield' ); ?></p>
+		<table class="widefat striped" style="max-width:760px;">
+			<tbody>
+				<tr>
+					<th scope="row"><?php echo esc_html__( 'Status', 'ab-security-shield' ); ?></th>
+					<td><?php echo esc_html( ! empty( $summary['enabled'] ) ? sprintf( /* translators: %s: next scheduled check date/time, or a dash. */ __( 'Enabled; next check %s', 'ab-security-shield' ), ! empty( $summary['scheduled'] ) ? $this->format_time( (int) $summary['scheduled'] ) : '—' ) : __( 'Disabled (enable in Settings)', 'ab-security-shield' ) ); ?></td>
+				</tr>
+				<tr>
+					<th scope="row"><?php echo esc_html__( 'Last check / seeded', 'ab-security-shield' ); ?></th>
+					<td><?php echo esc_html( ( ! empty( $summary['last_check'] ) ? $this->format_time( (int) $summary['last_check'] ) : __( 'Never', 'ab-security-shield' ) ) . ' / ' . ( ! empty( $summary['seeded_at'] ) ? $this->format_time( (int) $summary['seeded_at'] ) : __( 'not seeded yet', 'ab-security-shield' ) ) ); ?></td>
+				</tr>
+				<tr>
+					<th scope="row"><?php echo esc_html__( 'Files monitored / checked / hashed (last run)', 'ab-security-shield' ); ?></th>
+					<td><?php echo esc_html( (int) ( $summary['monitored'] ?? 0 ) . ' / ' . (int) ( $counts['checked'] ?? 0 ) . ' / ' . (int) ( $counts['hashed'] ?? 0 ) ); ?><?php echo esc_html( ! empty( $summary['truncated'] ) ? __( ' — monitored set truncated at the cap; not every baseline file is watched', 'ab-security-shield' ) : '' ); ?><?php echo esc_html( ! empty( $summary['partial'] ) ? __( ' — last run stopped at its budget (partial)', 'ab-security-shield' ) : '' ); ?></td>
+				</tr>
+				<tr>
+					<th scope="row"><?php echo esc_html__( 'World-writable monitored files', 'ab-security-shield' ); ?></th>
+					<td><?php echo esc_html( (string) (int) ( $counts['world_writable'] ?? 0 ) ); ?></td>
+				</tr>
+				<tr>
+					<th scope="row"><?php echo esc_html__( 'Baseline coverage', 'ab-security-shield' ); ?></th>
+					<td><?php echo esc_html( 'invalid' === ( $summary['baseline_hmac'] ?? '' ) ? __( 'Baseline signature INVALID — baseline files are not watched until it is recreated.', 'ab-security-shield' ) : ( 'none' === ( $summary['baseline_hmac'] ?? 'none' ) ? __( 'No baseline; create one below to extend watchdog coverage to plugin/theme files.', 'ab-security-shield' ) : __( 'Baseline files included.', 'ab-security-shield' ) ) ); ?></td>
+				</tr>
+			</tbody>
+		</table>
+		<?php if ( ! empty( $summary['last_change_at'] ) ) : ?>
+			<p><?php echo esc_html( sprintf( /* translators: %s: last change date/time. */ __( 'Last detected change: %s. Updates legitimately change files; review anything you cannot explain.', 'ab-security-shield' ), $this->format_time( (int) $summary['last_change_at'] ) ) ); ?></p>
+			<?php
+			foreach ( array(
+				'changed'            => __( 'Changed', 'ab-security-shield' ),
+				'new'                => __( 'New', 'ab-security-shield' ),
+				'missing'            => __( 'Missing', 'ab-security-shield' ),
+				'permission_changed' => __( 'Permission-changed', 'ab-security-shield' ),
+			) as $key => $label ) :
+				if ( empty( $changes[ $key ] ) || ! is_array( $changes[ $key ] ) ) {
+					continue;
+				}
+				?>
+				<h3><?php echo esc_html( $label ); ?></h3>
+				<ul>
+				<?php foreach ( array_slice( $changes[ $key ], 0, 50 ) as $item ) : ?>
+					<li><code><?php echo esc_html( (string) $item ); ?></code></li>
+				<?php endforeach; ?>
+				</ul>
+			<?php endforeach; ?>
+		<?php endif; ?>
+		<p class="description"><?php echo esc_html__( 'Trusted restoration only: restore a changed file from quarantine (hash-verified), an official WordPress/plugin/theme release, or a known-good backup — never from an unofficial source, and never let a tool auto-download a replacement. wp-config.php is watched by mtime/size/permissions only, so an attacker preserving those exactly could evade that one file; the malware signature scan still pattern-scans it.', 'ab-security-shield' ); ?></p>
 		<?php
 	}
 
@@ -187,17 +252,38 @@ class FileIntegrityPage {
 						</td>
 					</tr>
 					<tr>
-						<th scope="row"><?php echo esc_html__( 'Components', 'ab-security-shield' ); ?></th>
+						<th scope="row"><?php echo esc_html__( 'Baseline age', 'ab-security-shield' ); ?></th>
 						<td>
-							<?php
-							$parts = array();
-							foreach ( $summary['components'] as $component ) {
-								$parts[] = $component['type'] . ': ' . $component['slug'] . ' ' . $component['version'] . ' (' . $component['files'] . ')';
-							}
-							echo esc_html( implode( '; ', $parts ) );
-							?>
+							<?php echo esc_html( sprintf( /* translators: %d: baseline age in days. */ __( '%d day(s) old', 'ab-security-shield' ), (int) ( $summary['age_days'] ?? 0 ) ) ); ?>
+							<?php if ( (int) ( $summary['age_days'] ?? 0 ) > 90 ) : ?>
+								<strong><?php echo esc_html__( 'This baseline is stale. After a verified-clean update/restore, replace it so legitimate changes stop looking like findings.', 'ab-security-shield' ); ?></strong>
+							<?php endif; ?>
 						</td>
 					</tr>
+				</tbody>
+			</table>
+			<table class="widefat striped" style="max-width:900px;margin-top:12px;">
+				<thead><tr>
+					<th scope="col"><?php echo esc_html__( 'Component', 'ab-security-shield' ); ?></th>
+					<th scope="col"><?php echo esc_html__( 'Type', 'ab-security-shield' ); ?></th>
+					<th scope="col"><?php echo esc_html__( 'Version', 'ab-security-shield' ); ?></th>
+					<th scope="col"><?php echo esc_html__( 'Files', 'ab-security-shield' ); ?></th>
+					<th scope="col"><?php echo esc_html__( 'Verification available', 'ab-security-shield' ); ?></th>
+				</tr></thead>
+				<tbody>
+				<?php foreach ( $summary['components'] as $component ) : ?>
+					<tr>
+						<td><?php echo esc_html( (string) $component['slug'] ); ?></td>
+						<td><?php echo esc_html( (string) $component['type'] ); ?></td>
+						<td><?php echo esc_html( '' !== $component['version'] ? (string) $component['version'] : '—' ); ?></td>
+						<td><?php echo esc_html( (string) (int) $component['files'] ); ?></td>
+						<td><?php echo esc_html( (string) ( $component['verification'] ?? '' ) ); ?></td>
+					</tr>
+				<?php endforeach; ?>
+				</tbody>
+			</table>
+			<table class="widefat striped" style="max-width:720px;margin-top:12px;">
+				<tbody>
 					<tr>
 						<th scope="row"><?php echo esc_html__( 'Baseline signature (HMAC)', 'ab-security-shield' ); ?></th>
 						<td>

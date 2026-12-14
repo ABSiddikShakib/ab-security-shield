@@ -2,8 +2,9 @@
 /**
  * Runs on plugin activation.
  *
- * Stores default settings, creates the login attempts (Phase 2)
- * and activity log (Phase 4) tables, and records the version.
+ * Stores default settings, creates the login attempts,
+ * activity log, WAF rate-limit, TOTP replay and WebAuthn
+ * tables, and records the version.
  *
  * @package ABSecurityShield
  */
@@ -26,6 +27,9 @@ class Activator {
 		Settings::ensure_defaults();
 		LoginProtection::ensure_table_if_needed();
 		ActivityLog::ensure_table_if_needed();
+		WafRateLimit::ensure_table_if_needed();
+		TwoFactor::ensure_replay_table_if_needed();
+		WebAuthn::ensure_tables_if_needed();
 
 		update_option( Settings::VERSION_OPTION, ABSS_VERSION, false );
 	}

@@ -884,6 +884,19 @@ $hit = waf_get( 'hello evilbot world' );
 check( 'custom rule matches with block action', null !== $hit && 'custom_1' === $hit['rule'] && 'block' === $hit['action'] );
 check( 'custom rule clean value passes', null === waf_get( 'hello world' ) );
 waf_unset_raw( 'waf_custom_rules' );
+// Regex CPU guard: a pattern that passes the nested-quantifier
+// heuristic but backtracks heavily must still finish quickly
+// (bounded text + lowered pcre.backtrack_limit in matching),
+// must not match, and must restore the backtrack limit.
+waf_set_raw( 'waf_custom_rules', array( array( 'pattern' => 'a*a*a*a*a*a*b', 'action' => 'block', 'label' => 'slow' ) ) );
+$abss_before_limit = ini_get( 'pcre.backtrack_limit' );
+$abss_t0           = microtime( true );
+$abss_slow_hit     = waf_get( str_repeat( 'a', 4000 ) . 'c' );
+$abss_elapsed      = microtime( true ) - $abss_t0;
+check( 'regex CPU guard: heavy-backtrack rule finishes fast', $abss_elapsed < 2.0 );
+check( 'regex CPU guard: heavy-backtrack rule does not false-match', null === $abss_slow_hit || 'custom_1' !== $abss_slow_hit['rule'] );
+check( 'regex CPU guard: backtrack limit restored', ini_get( 'pcre.backtrack_limit' ) === $abss_before_limit );
+waf_unset_raw( 'waf_custom_rules' );
 
 // Rate limiting.
 $limiter = new WafRateLimit( static function () { return 1700000000; } );

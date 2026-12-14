@@ -45,7 +45,7 @@ class SessionsPage {
 		?>
 		<div class="wrap abss-wrap">
 			<h1><?php echo esc_html__( 'Sessions', 'ab-security-shield' ); ?></h1>
-			<p><?php echo esc_html__( 'Active login sessions (first 100 users with sessions). Force-logging out a user destroys all of their sessions on every device. Password resets, password changes and role changes already revoke other sessions automatically. Trusted devices only suppress suspicious-login alerts — they never bypass password or two-factor checks, and there is no WebAuthn/passkey support.', 'ab-security-shield' ); ?></p>
+			<p><?php echo esc_html__( 'Active login sessions (first 100 users with sessions). Force-logging out a user destroys all of their sessions on every device. Password resets, password changes and role changes already revoke other sessions automatically. Trusted devices only suppress suspicious-login alerts — they never bypass password or two-factor checks. Passkeys are managed from the profile screen of each user.', 'ab-security-shield' ); ?></p>
 
 			<?php if ( '' !== $status ) : ?>
 				<div class="notice notice-success is-dismissible"><p>

@@ -136,6 +136,11 @@ class AdminMenu {
 		add_action( 'admin_post_abss_waf_remove_exclusion', array( $this->settings_page, 'handle_remove_exclusion' ) );
 		add_action( 'admin_post_abss_waf_clear_learning', array( $this->settings_page, 'handle_clear_learning' ) );
 		add_action( 'admin_post_abss_cf_refresh', array( $this->settings_page, 'handle_cf_refresh' ) );
+		add_action( 'admin_post_abss_waf_rule_feed_update', array( $this->settings_page, 'handle_rule_feed_update' ) );
+		add_action( 'admin_post_abss_waf_rule_feed_rollback', array( $this->settings_page, 'handle_rule_feed_rollback' ) );
+		add_action( 'admin_post_abss_threat_feed_update', array( $this->settings_page, 'handle_threat_feed_update' ) );
+		add_action( 'admin_post_abss_threat_feed_rollback', array( $this->settings_page, 'handle_threat_feed_rollback' ) );
+		add_action( 'admin_post_abss_threat_report_send', array( $this->settings_page, 'handle_threat_report_send' ) );
 		add_action( 'admin_post_abss_verify_log_chain', array( $this->activity_log_page, 'handle_verify_chain' ) );
 	}
 

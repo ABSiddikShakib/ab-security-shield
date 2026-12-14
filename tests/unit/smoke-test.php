@@ -30,7 +30,7 @@ function check( $label, $condition ) {
 // Bootstrap the plugin exactly as WordPress would include it.
 require dirname( __DIR__, 2 ) . '/ab-security-shield.php';
 
-check( 'version constant defined', defined( 'ABSS_VERSION' ) && '2.2.1' === ABSS_VERSION );
+check( 'version constant defined', defined( 'ABSS_VERSION' ) && '2.3.0' === ABSS_VERSION );
 check( 'activation hook registered', isset( $GLOBALS['abss_test_hooks']['activation'] ) );
 check( 'deactivation hook registered', isset( $GLOBALS['abss_test_hooks']['deactivation'] ) );
 check( 'plugins_loaded hook registered', isset( $GLOBALS['abss_test_hooks']['plugins_loaded'] ) );
@@ -59,14 +59,17 @@ check( 'admin_init hook registered in admin', isset( $GLOBALS['abss_test_hooks']
 // Activation stores defaults + version.
 call_user_func( $GLOBALS['abss_test_hooks']['activation'] );
 check( 'activation stores settings', is_array( get_option( 'abss_settings' ) ) );
-check( 'activation stores version', '2.2.1' === get_option( 'abss_version' ) );
-check( 'activation creates login table via dbDelta', count( $GLOBALS['abss_test_dbdelta'] ) >= 1 && false !== strpos( $GLOBALS['abss_test_dbdelta'][0], 'wp_abss_login_attempts' ) );
+check( 'activation stores version', '2.3.0' === get_option( 'abss_version' ) );
+check( 'activation creates login table via dbDelta', false !== strpos( implode( ' ', $GLOBALS['abss_test_dbdelta'] ), 'wp_abss_login_attempts' ) );
+check( 'rate-limit table created via dbDelta', false !== strpos( implode( ' ', $GLOBALS['abss_test_dbdelta'] ), 'wp_abss_rate_limits' ) );
+check( 'totp replay table created via dbDelta', false !== strpos( implode( ' ', $GLOBALS['abss_test_dbdelta'] ), 'wp_abss_totp_replay' ) );
+check( 'webauthn tables created via dbDelta', false !== strpos( implode( ' ', $GLOBALS['abss_test_dbdelta'] ), 'wp_abss_webauthn_credentials' ) && false !== strpos( implode( ' ', $GLOBALS['abss_test_dbdelta'] ), 'wp_abss_webauthn_challenges' ) );
 check( 'activation stores db version', 3 === (int) get_option( 'abss_db_version' ) );
 check( 'activity log table created via dbDelta', false !== strpos( implode( ' ', $GLOBALS['abss_test_dbdelta'] ), 'wp_abss_activity_log' ) );
 
 // Deactivation clears cron but keeps settings and transients.
 call_user_func( $GLOBALS['abss_test_hooks']['deactivation'] );
-check( 'deactivation clears cron hooks', 8 === count( $GLOBALS['abss_test_cleared'] ) );
+check( 'deactivation clears cron hooks', 15 === count( $GLOBALS['abss_test_cleared'] ) );
 check( 'deactivation keeps transients (uninstall removes them)', 0 === count( $GLOBALS['abss_test_transients'] ) );
 check( 'deactivation keeps settings', is_array( get_option( 'abss_settings' ) ) );
 
@@ -105,11 +108,15 @@ $drop_queries = array_values(
 		}
 	)
 );
-check( 'uninstall drops both plugin tables', 2 === count( $drop_queries ) );
+check( 'uninstall drops all plugin tables', 6 === count( $drop_queries ) );
 check(
 	'uninstall drops only prefixed plugin tables',
 	false !== strpos( $drop_queries[0], 'wp_abss_login_attempts' )
 		&& false !== strpos( $drop_queries[1], 'wp_abss_activity_log' )
+		&& false !== strpos( $drop_queries[2], 'wp_abss_rate_limits' )
+		&& false !== strpos( $drop_queries[3], 'wp_abss_totp_replay' )
+		&& false !== strpos( $drop_queries[4], 'wp_abss_webauthn_credentials' )
+		&& false !== strpos( $drop_queries[5], 'wp_abss_webauthn_challenges' )
 );
 
 echo $failures ? "\n{$failures} failure(s)\n" : "\nAll smoke tests passed.\n";

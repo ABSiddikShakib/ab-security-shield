@@ -56,6 +56,16 @@ class ActivityLog {
 	const CRON_HOOK = 'abss_prune_activity_log';
 
 	/**
+	 * Daily hash-chain verification cron hook.
+	 */
+	const CHAIN_VERIFY_CRON_HOOK = 'abss_verify_activity_chain';
+
+	/**
+	 * Option storing the last chain-verification result.
+	 */
+	const CHAIN_STATE_OPTION = 'abss_activity_chain_state';
+
+	/**
 	 * Hard cap on stored rows. Oldest rows go first.
 	 */
 	const MAX_ROWS = 10000;
@@ -129,6 +139,9 @@ class ActivityLog {
 			'alert_failed'                  => __( 'Alert email failed', 'ab-security-shield' ),
 			'two_factor_enabled'            => __( 'Two-factor enabled', 'ab-security-shield' ),
 			'two_factor_disabled'           => __( 'Two-factor disabled', 'ab-security-shield' ),
+			'passkey_registered'            => __( 'Passkey added', 'ab-security-shield' ),
+			'passkey_removed'               => __( 'Passkey removed', 'ab-security-shield' ),
+			'passkey_clone_suspected'       => __( 'Possible cloned passkey detected', 'ab-security-shield' ),
 			'database_cleanup'              => __( 'Database cleanup', 'ab-security-shield' ),
 			'weekly_report_sent'            => __( 'Weekly report sent', 'ab-security-shield' ),
 			'weekly_report_failed'          => __( 'Weekly report email failed', 'ab-security-shield' ),
@@ -157,6 +170,18 @@ class ActivityLog {
 			'quarantine_reconcile_issue'    => __( 'Quarantine inconsistency', 'ab-security-shield' ),
 			'baseline_tampered'             => __( 'Integrity baseline signature failed', 'ab-security-shield' ),
 			'baseline_unsigned'             => __( 'Integrity baseline unsigned (legacy)', 'ab-security-shield' ),
+			'waf_param_pollution'           => __( 'WAF parameter pollution', 'ab-security-shield' ),
+			'waf_svg_sanitized'             => __( 'WAF SVG upload sanitised', 'ab-security-shield' ),
+			'waf_rule_feed_updated'         => __( 'WAF rule feed updated', 'ab-security-shield' ),
+			'waf_rule_feed_failed'          => __( 'WAF rule feed update failed', 'ab-security-shield' ),
+			'activity_log_chain_broken'     => __( 'Activity log hash chain broken', 'ab-security-shield' ),
+			'activity_log_chain_verified'   => __( 'Activity log hash chain verified', 'ab-security-shield' ),
+			'threat_feed_updated'           => __( 'Threat-intel feed updated', 'ab-security-shield' ),
+			'threat_feed_failed'            => __( 'Threat-intel feed update failed', 'ab-security-shield' ),
+			'threat_report_sent'            => __( 'Anonymised threat report sent', 'ab-security-shield' ),
+			'threat_report_failed'          => __( 'Anonymised threat report failed', 'ab-security-shield' ),
+			'integrity_watchdog_change'     => __( 'Integrity watchdog change detected', 'ab-security-shield' ),
+			'suspicious_cron'               => __( 'Suspicious scheduled task (cron) found', 'ab-security-shield' ),
 		);
 	}
 
@@ -204,6 +229,9 @@ class ActivityLog {
 				'alert_failed',
 				'two_factor_enabled',
 				'two_factor_disabled',
+				'passkey_registered',
+				'passkey_removed',
+				'passkey_clone_suspected',
 				'database_cleanup',
 				'weekly_report_sent',
 				'weekly_report_failed',
@@ -232,6 +260,18 @@ class ActivityLog {
 				'quarantine_reconcile_issue',
 				'baseline_tampered',
 				'baseline_unsigned',
+				'waf_param_pollution',
+				'waf_svg_sanitized',
+				'waf_rule_feed_updated',
+				'waf_rule_feed_failed',
+				'activity_log_chain_broken',
+				'activity_log_chain_verified',
+				'threat_feed_updated',
+				'threat_feed_failed',
+				'threat_report_sent',
+				'threat_report_failed',
+				'integrity_watchdog_change',
+				'suspicious_cron',
 			);
 		}
 
@@ -266,6 +306,8 @@ class ActivityLog {
 
 		add_action( 'update_option_' . Settings::OPTION_NAME, array( $this, 'log_settings_changed' ), 10, 2 );
 		add_action( self::CRON_HOOK, array( $this, 'prune_expired' ) );
+		add_action( self::CHAIN_VERIFY_CRON_HOOK, array( $this, 'verify_chain_scheduled' ) );
+		$this->sync_chain_verify_schedule();
 	}
 
 	/**
@@ -406,9 +448,11 @@ class ActivityLog {
 	public static function redact_secrets( $description ) {
 		$description = (string) $description;
 
-		$api_key = (string) Settings::get( 'vulnerability_api_key', '' );
-		if ( '' !== $api_key ) {
-			$description = str_replace( $api_key, '[redacted]', $description );
+		foreach ( array( 'vulnerability_api_key', 'waf_rule_feed_secret', 'threat_signature_feed_secret', 'threat_hash_feed_secret', 'threat_ip_feed_secret', 'threat_report_secret' ) as $secret_key ) {
+			$secret = (string) Settings::get( $secret_key, '' );
+			if ( '' !== $secret ) {
+				$description = str_replace( $secret, '[redacted]', $description );
+			}
 		}
 
 		$redacted = preg_replace(
@@ -1347,6 +1391,98 @@ class ActivityLog {
 			: __( 'Activity log hash chain verified.', 'ab-security-shield' );
 
 		return $result;
+	}
+
+	/**
+	 * Last scheduled/manual chain-verification state.
+	 *
+	 * @return array{last_verified_at:int,ok:bool,checked:int,unverifiable_prefix:int,broken_at_id:int,forks:int}
+	 */
+	public function chain_state() {
+		$stored = get_option( self::CHAIN_STATE_OPTION, array() );
+		$stored = is_array( $stored ) ? $stored : array();
+
+		return array(
+			'last_verified_at'    => isset( $stored['last_verified_at'] ) ? (int) $stored['last_verified_at'] : 0,
+			'ok'                  => ! isset( $stored['ok'] ) || (bool) $stored['ok'],
+			'checked'             => isset( $stored['checked'] ) ? (int) $stored['checked'] : 0,
+			'unverifiable_prefix' => isset( $stored['unverifiable_prefix'] ) ? (int) $stored['unverifiable_prefix'] : 0,
+			'broken_at_id'        => isset( $stored['broken_at_id'] ) ? (int) $stored['broken_at_id'] : 0,
+			'forks'               => isset( $stored['forks'] ) ? (int) $stored['forks'] : 0,
+		);
+	}
+
+	/**
+	 * Scheduled (daily cron) chain verification. Stores
+	 * the result for the admin screen and, on a break,
+	 * logs + alerts via the activity_log_chain_broken
+	 * event — but only on transition (previous state OK,
+	 * or a different broken row), so a known break does
+	 * not re-alert every day. A break that later verifies
+	 * clean again is logged once as verified. The alert
+	 * row itself is appended to the chain like any event;
+	 * it does not repair or hide the break, and the next
+	 * verification still reports the original broken row.
+	 *
+	 * @return array{ok:bool,checked:int,unverifiable_prefix:int,broken_at_id:int,forks:int,message:string}
+	 */
+	public function verify_chain_scheduled() {
+		$previous = $this->chain_state();
+		$result   = $this->verify_chain();
+
+		update_option(
+			self::CHAIN_STATE_OPTION,
+			array(
+				'last_verified_at'    => $this->now(),
+				'ok'                  => (bool) $result['ok'],
+				'checked'             => (int) $result['checked'],
+				'unverifiable_prefix' => (int) $result['unverifiable_prefix'],
+				'broken_at_id'        => (int) $result['broken_at_id'],
+				'forks'               => (int) $result['forks'],
+			),
+			false
+		);
+
+		if ( ! $result['ok']
+			&& ( $previous['ok'] || $previous['broken_at_id'] !== (int) $result['broken_at_id'] ) ) {
+			$this->log(
+				'activity_log_chain_broken',
+				sprintf(
+					/* translators: %d: log row ID where verification failed. */
+					__( 'Activity log hash chain verification FAILED at row #%d: a row was edited, deleted or reordered, or its hash was stripped. Treat this as possible tampering and investigate.', 'ab-security-shield' ),
+					(int) $result['broken_at_id']
+				)
+			);
+		} elseif ( $result['ok'] && ! $previous['ok'] && $previous['last_verified_at'] > 0 ) {
+			$this->log(
+				'activity_log_chain_verified',
+				__( 'Activity log hash chain verifies clean again after a previously reported break.', 'ab-security-shield' )
+			);
+		}
+
+		return $result;
+	}
+
+	/**
+	 * Keep the daily chain-verification schedule in sync
+	 * with its setting. Runs even when log storage is off
+	 * (existing rows can still be tampered with, and the
+	 * alert event fires without storage).
+	 *
+	 * @return void
+	 */
+	private function sync_chain_verify_schedule() {
+		if ( ! function_exists( 'wp_next_scheduled' ) ) {
+			return;
+		}
+
+		if ( (bool) Settings::get( 'activity_log_chain_verify_enabled', true ) ) {
+			if ( ! wp_next_scheduled( self::CHAIN_VERIFY_CRON_HOOK ) ) {
+				wp_schedule_event( $this->now() + DAY_IN_SECONDS, 'daily', self::CHAIN_VERIFY_CRON_HOOK );
+			}
+		} elseif ( wp_next_scheduled( self::CHAIN_VERIFY_CRON_HOOK ) ) {
+			wp_clear_scheduled_hook( self::CHAIN_VERIFY_CRON_HOOK );
+		}
 	}
 
 	/**

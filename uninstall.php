@@ -28,13 +28,25 @@ delete_option( 'abss_cf_ranges' );
 delete_option( 'abss_malware_allowlist' );
 delete_option( 'abss_malware_scan_cancel' );
 delete_option( 'abss_quarantine_items' );
+delete_option( 'abss_rate_limit_db_version' );
+delete_option( 'abss_totp_replay_db_version' );
+delete_option( 'abss_webauthn_db_version' );
+delete_option( 'abss_waf_rule_feed_state' );
+delete_option( 'abss_activity_chain_state' );
+delete_option( 'abss_threat_signature_feed_state' );
+delete_option( 'abss_threat_hash_feed_state' );
+delete_option( 'abss_threat_ip_feed_state' );
+delete_option( 'abss_threat_report_state' );
+delete_option( 'abss_malware_scan_history' );
+delete_option( 'abss_cron_first_seen' );
+delete_option( 'abss_integrity_watchdog_state' );
 // NOTE: quarantined files under wp-content/abss-quarantine/
 // are deliberately KEPT on uninstall. They may be the only
 // copy of a file the owner quarantined; deleting them with
 // the plugin could destroy evidence or a needed file.
 // Remove that directory manually once reviewed.
 
-foreach ( array( 'abss_file_integrity_scan', 'abss_file_integrity_continue', 'abss_malware_scan', 'abss_malware_scan_continue', 'abss_vulnerability_check', 'abss_prune_activity_log', 'abss_weekly_report', 'abss_cf_ranges_update' ) as $abss_hook ) {
+foreach ( array( 'abss_file_integrity_scan', 'abss_file_integrity_continue', 'abss_malware_scan', 'abss_malware_scan_continue', 'abss_vulnerability_check', 'abss_prune_activity_log', 'abss_weekly_report', 'abss_cf_ranges_update', 'abss_rate_limit_cleanup', 'abss_waf_rule_feed_update', 'abss_verify_activity_chain', 'abss_threat_signature_feed_update', 'abss_threat_hash_feed_update', 'abss_threat_ip_feed_update', 'abss_integrity_watchdog' ) as $abss_hook ) {
 	wp_clear_scheduled_hook( $abss_hook );
 }
 
@@ -61,7 +73,7 @@ foreach ( array( 'abss_2fa_secret', 'abss_2fa_enabled', 'abss_2fa_recovery', 'ab
 
 // Table names are built only from the site prefix plus fixed suffixes
 // owned by this plugin; no user input is involved.
-foreach ( array( 'abss_login_attempts', 'abss_activity_log' ) as $abss_table_suffix ) {
+foreach ( array( 'abss_login_attempts', 'abss_activity_log', 'abss_rate_limits', 'abss_totp_replay', 'abss_webauthn_credentials', 'abss_webauthn_challenges' ) as $abss_table_suffix ) {
 	$abss_table = $wpdb->prefix . $abss_table_suffix;
 	// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.DirectDatabaseQuery.SchemaChange -- Dropping this plugin's own table on uninstall.
 	$wpdb->query( $wpdb->prepare( 'DROP TABLE IF EXISTS %i', $abss_table ) );

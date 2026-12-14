@@ -251,12 +251,22 @@ class IntegrityBaseline {
 		}
 		$components = array();
 		foreach ( (array) $baseline['components'] as $key => $component ) {
+			$type         = isset( $component['type'] ) ? (string) $component['type'] : '';
 			$components[] = array(
-				'key'     => (string) $key,
-				'type'    => isset( $component['type'] ) ? (string) $component['type'] : '',
-				'slug'    => isset( $component['slug'] ) ? (string) $component['slug'] : '',
-				'version' => isset( $component['version'] ) ? (string) $component['version'] : '',
-				'files'   => isset( $component['files'] ) && is_array( $component['files'] ) ? count( $component['files'] ) : 0,
+				'key'          => (string) $key,
+				'type'         => $type,
+				'slug'         => isset( $component['slug'] ) ? (string) $component['slug'] : '',
+				'version'      => isset( $component['version'] ) ? (string) $component['version'] : '',
+				'files'        => isset( $component['files'] ) && is_array( $component['files'] ) ? count( $component['files'] ) : 0,
+				// How this component can be verified: themes
+				// have no WordPress.org checksums, so the
+				// baseline is their only integrity reference;
+				// plugins may also have official checksums.
+				'verification' => 'theme' === $type
+					? __( 'Baseline only (WordPress.org publishes no theme checksums)', 'ab-security-shield' )
+					: ( 'plugin' === $type
+						? __( 'WordPress.org checksums when hosted there, plus this baseline', 'ab-security-shield' )
+						: __( 'Baseline only (custom monitored path)', 'ab-security-shield' ) ),
 			);
 		}
 		return array(
@@ -269,6 +279,71 @@ class IntegrityBaseline {
 			'truncated'        => ! empty( $baseline['truncated'] ),
 			'skipped_large'    => isset( $baseline['skipped_large'] ) ? (int) $baseline['skipped_large'] : 0,
 			'components'       => $components,
+			'age_days'         => isset( $baseline['created_at'] ) && (int) $baseline['created_at'] > 0
+				? max( 0, (int) floor( ( $this->now() - (int) $baseline['created_at'] ) / DAY_IN_SECONDS ) )
+				: 0,
+		);
+	}
+
+	/**
+	 * Absolute paths of baseline files, for the near-real-time
+	 * watchdog. Returns an empty list when there is no baseline
+	 * or its signature is invalid (a tampered manifest must not
+	 * define what gets watched). Display keys are
+	 * "type:slug/relative/path".
+	 *
+	 * @param int $max_files Maximum paths returned.
+	 * @return array{paths:array<string,string>,truncated:bool,hmac_status:string}
+	 */
+	public function baseline_file_paths( $max_files = 20000 ) {
+		$baseline = $this->get_baseline();
+		if ( null === $baseline ) {
+			return array(
+				'paths'       => array(),
+				'truncated'   => false,
+				'hmac_status' => 'none',
+			);
+		}
+		$hmac_status = $this->hmac_status( $baseline );
+		if ( 'invalid' === $hmac_status ) {
+			return array(
+				'paths'       => array(),
+				'truncated'   => false,
+				'hmac_status' => 'invalid',
+			);
+		}
+		$dirs = array();
+		foreach ( array_merge( $this->inventory(), $this->custom_components()['components'] ) as $component ) {
+			$key          = $component['type'] . ':' . $component['slug'];
+			$dirs[ $key ] = $component;
+		}
+		$paths     = array();
+		$truncated = false;
+		foreach ( (array) $baseline['components'] as $key => $component ) {
+			$base_key = preg_replace( '/#[a-f0-9]{8}$/', '', (string) $key );
+			if ( ! isset( $dirs[ $base_key ] ) || ! isset( $component['files'] ) || ! is_array( $component['files'] ) ) {
+				continue;
+			}
+			$inventory_component = $dirs[ $base_key ];
+			foreach ( array_keys( $component['files'] ) as $relative ) {
+				if ( count( $paths ) >= (int) $max_files ) {
+					$truncated = true;
+					break 2;
+				}
+				if ( ! empty( $inventory_component['file'] ) ) {
+					$full = (string) $inventory_component['file'];
+				} elseif ( ! empty( $inventory_component['dir'] ) ) {
+					$full = rtrim( (string) $inventory_component['dir'], '/' ) . '/' . $relative;
+				} else {
+					continue;
+				}
+				$paths[ $key . '/' . $relative ] = $full;
+			}
+		}
+		return array(
+			'paths'       => $paths,
+			'truncated'   => $truncated,
+			'hmac_status' => $hmac_status,
 		);
 	}
 

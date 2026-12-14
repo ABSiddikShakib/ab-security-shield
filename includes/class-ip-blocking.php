@@ -144,11 +144,19 @@ class IpBlocking {
 	 *                                     lookup may run (only after
 	 *                                     password verification). The
 	 *                                     CF-IPCountry header always applies.
-	 * @return string|null 'ip', 'country:XX', or null when allowed.
+	 * @return string|null 'ip', 'threat_feed', 'country:XX', or null when allowed.
 	 */
 	public function block_reason( $ip, $allow_country_lookup = true ) {
 		if ( $this->ip_is_blocklisted( $ip ) ) {
 			return 'ip';
+		}
+
+		// Signed malicious-IP feed (off by default, admin
+		// endpoint only; expired/disabled feeds apply nothing).
+		// Login-only like the manual blocklist; allowlisted IPs
+		// are exempted by the caller before this runs.
+		if ( ( new ThreatIntelFeed() )->ip_is_blocked( $ip ) ) {
+			return 'threat_feed';
 		}
 
 		if ( (bool) Settings::get( 'country_block_enabled', false ) ) {
@@ -414,6 +422,13 @@ class IpBlocking {
 				$canonical,
 				$ip,
 				substr( $reason, 8 )
+			);
+		} elseif ( 'threat_feed' === $reason ) {
+			$description = sprintf(
+				/* translators: 1: attempted username, 2: IP address. */
+				__( 'Blocked login attempt for username %1$s from IP %2$s (signed malicious-IP feed).', 'ab-security-shield' ),
+				$canonical,
+				$ip
 			);
 		} else {
 			$description = sprintf(

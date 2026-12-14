@@ -179,9 +179,9 @@ check( 'first claim of step accepted', $tf2->verify_code( 21, $code2 ) );
 check( 'concurrent replay of same step rejected', ! $tf2->verify_code( 21, $code2 ) );
 check( 'third replay also rejected', ! $tf2->verify_code( 21, $code2 ) );
 $claim_queries = implode( "\n", $GLOBALS['wpdb']->queries );
-check( 'replay claim is one guarded UPDATE on usermeta',
-	false !== strpos( $claim_queries, 'UPDATE `wp_usermeta` SET meta_value =' )
-	&& false !== strpos( $claim_queries, '(meta_value + 0) <' ) );
+check( 'replay claim is one guarded UPDATE on the replay table',
+	false !== strpos( $claim_queries, 'UPDATE `wp_abss_totp_replay` SET last_step =' )
+	&& false !== strpos( $claim_queries, 'AND last_step <' ) );
 // Absent meta row: first claim inserts, replay rejected.
 unset( $GLOBALS['abss_test_user_meta'][21][ TwoFactor::META_LAST_STEP ] );
 $now += 30;
@@ -234,6 +234,102 @@ $user31 = new WP_User( 31, 'trusteduser' );
 check( 'trusted device does not skip 2FA', $tf3->verify_login( $user31, 'trusteduser', 'pass' ) instanceof WP_Error );
 unset( $_COOKIE[ ABSecurityShield\SessionManager::COOKIE_NAME ] );
 
+
+
+// --- Batch C: dedicated TOTP replay table -------------------------------
+function replay_row( $user_id ) {
+	foreach ( $GLOBALS['wpdb']->tables['wp_abss_totp_replay'] ?? array() as $row ) {
+		if ( (int) $row->user_id === (int) $user_id ) {
+			return $row;
+		}
+	}
+	return null;
+}
+function drop_replay_row( $user_id ) {
+	$GLOBALS['wpdb']->tables['wp_abss_totp_replay'] = array_values(
+		array_filter(
+			$GLOBALS['wpdb']->tables['wp_abss_totp_replay'] ?? array(),
+			static function ( $row ) use ( $user_id ) {
+				return (int) $row->user_id !== (int) $user_id;
+			}
+		)
+	);
+}
+
+$now = 1700003000;
+$tf4 = new TwoFactor( $clock );
+$secret41 = $tf4->start_enrolment( 41 );
+$tf4->confirm_enrolment( 41, TwoFactor::totp( $secret41, $now ) );
+check( 'enrolment claims step in replay table', null !== replay_row( 41 ) && intdiv( $now, 30 ) === (int) replay_row( 41 )->last_step );
+check( 'claim mirrors step to usermeta for downgrade compat', intdiv( $now, 30 ) === (int) get_user_meta( 41, TwoFactor::META_LAST_STEP, true ) );
+$now += 30;
+check( 'next step accepted via table', $tf4->verify_code( 41, TwoFactor::totp( $secret41, $now ) ) );
+check( 'replay table advanced', intdiv( $now, 30 ) === (int) replay_row( 41 )->last_step );
+
+// Legacy-only user (pre-upgrade): usermeta step seeds the table,
+// a code at that step is refused, the next step is accepted.
+$secret42 = $tf4->start_enrolment( 42 );
+$tf4->confirm_enrolment( 42, TwoFactor::totp( $secret42, $now ) );
+drop_replay_row( 42 );
+check( 'legacy step code refused and seeds table', ! $tf4->verify_code( 42, TwoFactor::totp( $secret42, $now ) ) && intdiv( $now, 30 ) === (int) replay_row( 42 )->last_step );
+$now += 30;
+check( 'post-migration next code accepted', $tf4->verify_code( 42, TwoFactor::totp( $secret42, $now ) ) );
+
+// Concurrent first claim, competing request wins the insert with
+// the same step: this request must lose the retry.
+$secret43 = $tf4->start_enrolment( 43 );
+$tf4->confirm_enrolment( 43, TwoFactor::totp( $secret43, $now ) );
+drop_replay_row( 43 );
+unset( $GLOBALS['abss_test_user_meta'][43][ TwoFactor::META_LAST_STEP ] );
+$now += 30;
+$GLOBALS['wpdb']->simulate_replay_insert_race_step = intdiv( $now, 30 );
+check( 'insert race same step: loser rejected', ! $tf4->verify_code( 43, TwoFactor::totp( $secret43, $now ) ) );
+check( 'insert race winner row stands', intdiv( $now, 30 ) === (int) replay_row( 43 )->last_step );
+
+// Concurrent first claim, competing row is an older step: the
+// retry UPDATE wins and the code is accepted.
+$secret44 = $tf4->start_enrolment( 44 );
+$tf4->confirm_enrolment( 44, TwoFactor::totp( $secret44, $now ) );
+drop_replay_row( 44 );
+unset( $GLOBALS['abss_test_user_meta'][44][ TwoFactor::META_LAST_STEP ] );
+$now += 30;
+$GLOBALS['wpdb']->simulate_replay_insert_race_step = intdiv( $now, 30 ) - 1;
+check( 'insert race older step: retry update accepted', $tf4->verify_code( 44, TwoFactor::totp( $secret44, $now ) ) );
+check( 'insert race retry replay rejected', ! $tf4->verify_code( 44, TwoFactor::totp( $secret44, $now ) ) );
+
+// Table unavailable: atomic usermeta fallback still protects,
+// and its claim is honoured after the table recovers.
+$secret45 = $tf4->start_enrolment( 45 );
+$tf4->confirm_enrolment( 45, TwoFactor::totp( $secret45, $now ) );
+$now += 30;
+$code45 = TwoFactor::totp( $secret45, $now );
+$GLOBALS['wpdb']->simulate_replay_error = true;
+check( 'table error falls back to usermeta claim', $tf4->verify_code( 45, $code45 ) );
+check( 'fallback replay rejected', ! $tf4->verify_code( 45, $code45 ) );
+$GLOBALS['wpdb']->simulate_replay_error = false;
+check( 'fallback claim honoured after table recovers', ! $tf4->verify_code( 45, $code45 ) );
+$now += 30;
+check( 'next code accepted after recovery', $tf4->verify_code( 45, TwoFactor::totp( $secret45, $now ) ) );
+
+// Bounded bulk migration: first duplicate row wins.
+$GLOBALS['wpdb']->tables['wp_usermeta'] = array(
+	(object) array( 'user_id' => 51, 'meta_key' => 'abss_2fa_last_step', 'meta_value' => '1000' ),
+	(object) array( 'user_id' => 51, 'meta_key' => 'abss_2fa_last_step', 'meta_value' => '2000' ),
+	(object) array( 'user_id' => 52, 'meta_key' => 'abss_2fa_last_step', 'meta_value' => '1500' ),
+	(object) array( 'user_id' => 53, 'meta_key' => 'other_key', 'meta_value' => '9999' ),
+);
+TwoFactor::create_replay_table();
+check( 'bulk migration first duplicate row wins', 1000 === (int) replay_row( 51 )->last_step );
+check( 'bulk migration second user migrated', 1500 === (int) replay_row( 52 )->last_step );
+check( 'bulk migration ignores other meta keys', null === replay_row( 53 ) );
+
+// Deleted-user cleanup removes the replay row (Batch D).
+$tf4->cleanup_deleted_user( 51 );
+check( 'deleted user replay row removed', null === replay_row( 51 ) );
+
+// Disable removes the replay row.
+$tf4->disable( 41 );
+check( 'disable deletes replay row', null === replay_row( 41 ) );
 
 echo $failures ? "\n{$failures} failure(s)\n" : "\nAll two-factor tests passed.\n";
 exit( $failures ? 1 : 0 );
