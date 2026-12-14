@@ -105,6 +105,13 @@ class Settings {
 			'waf_rule_rce'                       => true,
 			'waf_rule_lfi'                       => true,
 			'waf_rule_scanner'                   => true,
+
+			// Malware scan (Phase 19). Report-only; weekly by
+			// default. Plugin checksums contact WordPress.org
+			// with slug+version only; signatures are local.
+			'malware_scan_schedule'              => 'weekly',
+			'malware_checksums_enabled'          => true,
+			'malware_signatures_enabled'         => true,
 		);
 	}
 
@@ -218,6 +225,8 @@ class Settings {
 			'waf_rule_rce',
 			'waf_rule_lfi',
 			'waf_rule_scanner',
+			'malware_checksums_enabled',
+			'malware_signatures_enabled',
 		);
 
 		foreach ( $booleans as $key ) {
@@ -261,6 +270,13 @@ class Settings {
 			$input,
 			'waf_mode',
 			array( 'monitor', 'block' ),
+			$defaults
+		);
+
+		$output['malware_scan_schedule'] = self::sanitize_enum(
+			$input,
+			'malware_scan_schedule',
+			array( 'off', 'daily', 'weekly' ),
 			$defaults
 		);
 

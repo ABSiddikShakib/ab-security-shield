@@ -340,11 +340,11 @@ class SettingsPage {
 			),
 			'scans'       => array(
 				'title' => __( 'Scans', 'ab-security-shield' ),
-				'intro' => __( 'File integrity and the vulnerability check are active. The vulnerability check uses your own WPScan API token: the free plan allows 25 requests per day for non-commercial use, so checks rotate through components. Business/client sites need a paid WPScan plan — check their terms.', 'ab-security-shield' ),
+				'intro' => __( 'File integrity, the malware scan and the vulnerability check are active. The malware scan is report-only: plugin files are compared with official WordPress.org checksums (slug and version only are sent; themes cannot be checksum-verified) and PHP files are signature-scanned locally. Nothing is deleted automatically. The vulnerability check uses your own WPScan API token: the free plan allows 25 requests per day for non-commercial use, so checks rotate through components. Business/client sites need a paid WPScan plan — check their terms.', 'ab-security-shield' ),
 			),
 			'alerts'      => array(
 				'title' => __( 'Email alerts', 'ab-security-shield' ),
-				'intro' => __( 'Active. Alerts cover login lockouts, file integrity issues, known vulnerabilities and administrator logins from new IP addresses. Repeat alerts are throttled and capped daily; suppressed events are counted and summarised in the next alert. The weekly security report (on by default) summarises the last 7 days from data already stored on this site — it triggers no scans and contacts no external service. Send a test email or the report now from the dashboard.', 'ab-security-shield' ),
+				'intro' => __( 'Active. Alerts cover login lockouts, file integrity issues, malware scan findings, known vulnerabilities and administrator logins from new IP addresses. Repeat alerts are throttled and capped daily; suppressed events are counted and summarised in the next alert. The weekly security report (on by default) summarises the last 7 days from data already stored on this site — it triggers no scans and contacts no external service. Send a test email or the report now from the dashboard.', 'ab-security-shield' ),
 			),
 			'two_factor'  => array(
 				'title' => __( 'Two-factor authentication', 'ab-security-shield' ),
@@ -643,6 +643,34 @@ class SettingsPage {
 					'daily'      => __( 'Daily (recommended)', 'ab-security-shield' ),
 					'weekly'     => __( 'Weekly', 'ab-security-shield' ),
 				),
+			),
+			array(
+				'key'         => 'malware_scan_schedule',
+				'section'     => 'scans',
+				'type'        => 'select',
+				'label'       => __( 'Malware scan schedule', 'ab-security-shield' ),
+				'description' => __( 'Report-only scan of plugin checksums and PHP signature patterns. Weekly by default; you can also run it now from Security Shield > Malware Scan.', 'ab-security-shield' ),
+				'options'     => array(
+					'off'    => __( 'Off (manual only)', 'ab-security-shield' ),
+					'daily'  => __( 'Daily', 'ab-security-shield' ),
+					'weekly' => __( 'Weekly (recommended)', 'ab-security-shield' ),
+				),
+			),
+			array(
+				'key'            => 'malware_checksums_enabled',
+				'section'        => 'scans',
+				'type'           => 'checkbox',
+				'label'          => __( 'Plugin checksum verification', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Compare plugin files with official WordPress.org checksums', 'ab-security-shield' ),
+				'description'    => __( 'Only each plugin slug and installed version are sent to downloads.wordpress.org. Themes and premium/custom plugins cannot be verified this way and are reported as could-not-verify, never as clean.', 'ab-security-shield' ),
+			),
+			array(
+				'key'            => 'malware_signatures_enabled',
+				'section'        => 'scans',
+				'type'           => 'checkbox',
+				'label'          => __( 'Signature scanning', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Scan PHP files for webshell and decode-and-execute patterns', 'ab-security-shield' ),
+				'description'    => __( 'Runs locally on PHP files in plugins, themes, mu-plugins and uploads. PHP files in uploads are always flagged critical. A clean result is not a guarantee.', 'ab-security-shield' ),
 			),
 			array(
 				'key'            => 'vulnerability_check_enabled',

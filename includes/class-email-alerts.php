@@ -56,6 +56,7 @@ class EmailAlerts {
 	const ALERTABLE = array(
 		'lockout_created',
 		'file_integrity_issues',
+		'malware_found',
 		'vulnerability_found',
 		'admin_login',
 	);
@@ -324,6 +325,7 @@ class EmailAlerts {
 		$labels = array(
 			'lockout_created'       => __( 'Login lockout created', 'ab-security-shield' ),
 			'file_integrity_issues' => __( 'Core file integrity issues found', 'ab-security-shield' ),
+			'malware_found'         => __( 'Malware scan findings', 'ab-security-shield' ),
 			'vulnerability_found'   => __( 'Known vulnerabilities found', 'ab-security-shield' ),
 			'admin_login'           => __( 'Administrator login from a new IP address', 'ab-security-shield' ),
 		);
@@ -407,6 +409,7 @@ class EmailAlerts {
 		$pages = array(
 			'lockout_created'       => 'ab-security-shield-lockouts',
 			'file_integrity_issues' => 'ab-security-shield-file-integrity',
+			'malware_found'         => 'ab-security-shield-malware-scan',
 			'vulnerability_found'   => 'ab-security-shield-vulnerabilities',
 			'admin_login'           => 'ab-security-shield-activity-log',
 		);

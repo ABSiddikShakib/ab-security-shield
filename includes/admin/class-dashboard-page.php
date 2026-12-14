@@ -16,6 +16,7 @@ namespace ABSecurityShield\Admin;
 
 use ABSecurityShield\ActivityLog;
 use ABSecurityShield\FileIntegrity;
+use ABSecurityShield\MalwareScan;
 use ABSecurityShield\EmailAlerts;
 use ABSecurityShield\VulnerabilityCheck;
 use ABSecurityShield\LoginProtection;
@@ -50,7 +51,7 @@ class DashboardPage {
 
 			<div class="notice notice-info">
 				<p>
-					<strong><?php echo esc_html__( 'All modules: web application firewall, login protection, IP/country blocking, hardening, activity log, file integrity, vulnerability check, email alerts, weekly security report, two-factor authentication and database check/cleanup.', 'ab-security-shield' ); ?></strong>
+					<strong><?php echo esc_html__( 'All modules: web application firewall, login protection, IP/country blocking, hardening, activity log, file integrity, malware scan, vulnerability check, email alerts, weekly security report, two-factor authentication and database check/cleanup.', 'ab-security-shield' ); ?></strong>
 					<?php echo esc_html__( 'This dashboard shows how the plugin is configured, module by module. As with any security plugin, test changes on staging first and keep a current backup.', 'ab-security-shield' ); ?>
 				</p>
 			</div>
@@ -227,6 +228,16 @@ class DashboardPage {
 				'section'     => 'scans',
 				'description' => __( 'Checks WordPress core files against official checksums and reports changed files.', 'ab-security-shield' ),
 				'detail'      => $this->file_integrity_detail( $settings ),
+			),
+			array(
+				'label'       => __( 'Malware scan', 'ab-security-shield' ),
+				'configured'  => 'off' !== $settings['malware_scan_schedule'],
+				'active'      => true,
+				'phase'       => 19,
+				'section'     => 'scans',
+				'url'         => add_query_arg( array( 'page' => MalwareScanPage::SLUG ), admin_url( 'admin.php' ) ),
+				'description' => __( 'Plugin files checked against official WordPress.org checksums, plus signature scanning of PHP files for webshell patterns. Report only — nothing is deleted automatically.', 'ab-security-shield' ),
+				'detail'      => $this->malware_detail( $settings ),
 			),
 			array(
 				'label'       => __( 'Vulnerability check', 'ab-security-shield' ),
@@ -426,6 +437,38 @@ class DashboardPage {
 			/* translators: %s: scan schedule, e.g. daily. */
 			__( 'Scheduled: %s. No scan has run yet.', 'ab-security-shield' ),
 			$settings['file_integrity_schedule']
+		);
+	}
+
+	/**
+	 * Malware scan card detail: schedule plus last result.
+	 *
+	 * @param array<string,mixed> $settings Current settings.
+	 * @return string
+	 */
+	private function malware_detail( array $settings ) {
+		$state = ( new MalwareScan() )->get_state();
+
+		if ( 'complete' === $state['status'] ) {
+			$counts = array_merge( MalwareScan::empty_counts(), (array) $state['counts'] );
+			return sprintf(
+				/* translators: 1: scan schedule, 2: critical count, 3: high count, 4: could-not-verify count. */
+				__( 'Scheduled: %1$s. Last scan: %2$d critical, %3$d high findings; %4$d components could not be checksum-verified. See Malware Scan page.', 'ab-security-shield' ),
+				$settings['malware_scan_schedule'],
+				(int) $counts['critical'],
+				(int) $counts['high'],
+				(int) $counts['unverifiable']
+			);
+		}
+
+		if ( 'running' === $state['status'] ) {
+			return __( 'Scan in progress. See Malware Scan page.', 'ab-security-shield' );
+		}
+
+		return sprintf(
+			/* translators: %s: scan schedule, e.g. weekly. */
+			__( 'Scheduled: %s. No scan has run yet. See Malware Scan page.', 'ab-security-shield' ),
+			$settings['malware_scan_schedule']
 		);
 	}
 

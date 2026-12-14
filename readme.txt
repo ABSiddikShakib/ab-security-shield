@@ -4,11 +4,11 @@ Tags: security, firewall, waf, login protection, hardening
 Requires at least: 6.5
 Tested up to: 7.2
 Requires PHP: 8.1
-Stable tag: 2.0.2
+Stable tag: 2.1.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
-Lightweight security: WAF (monitor/block), login protection, hardening, file integrity, vulnerability alerts, activity log.
+Lightweight security: WAF (monitor/block), login protection, hardening, file integrity, malware scan, vulnerability alerts, activity log.
 
 == Description ==
 
@@ -19,13 +19,14 @@ AB Security Shield is a lightweight security plugin for small business and WooCo
 * Login IP & country blocking: reject login attempts from blocklisted IPs/CIDR ranges or blocked countries (browsing and WooCommerce checkout are never blocked).
 * Safe, reversible hardening toggles.
 * WordPress core file integrity checks against official checksums.
+* Malware scan (report only, weekly by default): plugin files compared with the official checksums WordPress.org publishes (modified/missing/unexpected reported; themes and premium/custom plugins are could-not-verify, never shown as clean, because WordPress.org publishes no theme checksums), plus local signature scanning of PHP files in plugins, themes, mu-plugins and uploads for known webshell markers and decode-and-execute patterns. PHP files in uploads are always flagged critical. Nothing is deleted or quarantined automatically, and a clean scan is not a guarantee.
 * Known-vulnerability alerts for plugins and themes (optional, uses your own API key).
 * Activity log and throttled email alerts for serious events.
 * Weekly email security report: a plain-text summary of the last 7 days (login activity, file integrity, vulnerabilities, database warnings, administrator two-factor enrolment) built only from data already stored on your site. On by default, sent to the alert recipient.
 * Optional authenticator-app two-factor authentication (TOTP) with recovery codes.
 * Database check & manual cleanup: read-only health checks (table prefix, autoloaded options, expired transients, revisions, spam, orphaned meta, database size) plus conservative one-click-at-a-time cleanup of well-defined junk. Never automatic.
 
-Version 2.0.2 closes remaining WAF POST-body exemption bypasses and fixes lockout counting order and Cloudflare country blocking (see changelog). Version 2.0.0 added the web application firewall (monitor mode by default). Version 1.0.0 was the first stable release. It has been tested on a local WordPress 7.2 install (activation, login lockout, IP/country blocking, hardening headers/enumeration blocks, activity log, file-integrity scan including modified-file detection, two-factor login, database cleanup, and every admin screen), locally with WooCommerce 11.3.2 and Elementor 4.4.3 active, and checked with the official Plugin Check tool. Honest limitations: the WAF is an in-plugin firewall — it inspects requests after WordPress and PHP have loaded, so it is not a server-level firewall and cannot stop attacks that never reach WordPress; it does not remove malware; login IP detection uses the direct connection IP, so behind some proxies/CDNs lockouts can be blunt (see the FAQ); the optional vulnerability check needs your own WPScan token and its free plan is quota-limited and non-commercial. As with any security plugin, test on staging first and keep a current backup.
+Version 2.1.0 adds the malware scan described above. Version 2.0.2 closed remaining WAF POST-body exemption bypasses and fixes lockout counting order and Cloudflare country blocking (see changelog). Version 2.0.0 added the web application firewall (monitor mode by default). Version 1.0.0 was the first stable release. It has been tested on a local WordPress 7.2 install (activation, login lockout, IP/country blocking, hardening headers/enumeration blocks, activity log, file-integrity scan including modified-file detection, two-factor login, database cleanup, and every admin screen), locally with WooCommerce 11.3.2 and Elementor 4.4.3 active, and checked with the official Plugin Check tool. Honest limitations: the WAF is an in-plugin firewall — it inspects requests after WordPress and PHP have loaded, so it is not a server-level firewall and cannot stop attacks that never reach WordPress; it does not remove malware (the malware scan reports findings only); login IP detection uses the direct connection IP, so behind some proxies/CDNs lockouts can be blunt (see the FAQ); the optional vulnerability check needs your own WPScan token and its free plan is quota-limited and non-commercial. As with any security plugin, test on staging first and keep a current backup.
 
 Single-site installs only. Multisite is not supported.
 
@@ -71,6 +72,10 @@ Login protection and the activity log use the direct connection IP (REMOTE_ADDR)
 
 Your own WPScan API token from wpscan.com, entered under Security Shield > Settings > Scans. The check is off by default and makes no requests without a token. The free WPScan plan allows 25 requests per day for non-commercial use (one per plugin, theme and WordPress core), so this plugin caps each run at 20 lookups, rotates through components least-recently-checked first, and caches responses for 24 hours. Components not yet checked are shown as not checked — never as safe. Stored vulnerability details expire 24 hours after they are fetched: after that the details are deleted and the component shows as not verified until the next check, never as safe. Business or client sites need a paid WPScan plan; check WPScan's terms.
 
+= How does the malware scan work, and what should I do with a finding? =
+
+It runs weekly by default (change or disable under Security Shield > Settings > Scans, or run it now from Security Shield > Malware Scan) and does two report-only checks. First, each installed plugin's files are compared with the official checksums WordPress.org publishes for that exact version: modified, missing and unexpected executable files are listed. Only the plugin slug and installed version are sent to WordPress.org, and responses are cached for 12 hours. WordPress.org does not publish theme checksums, and premium/custom plugins are not hosted there, so those components are shown as could-not-verify — never as clean. Second, PHP files under wp-content (plugins, themes, mu-plugins, uploads) are scanned locally for known webshell markers and decode-and-execute / input-to-execution patterns, with severity tiers and redacted snippets; any PHP file in uploads is flagged critical, because uploads should never contain code. Scans are batched in the background, critical/high findings trigger a throttled email alert, and results appear on the dashboard and in the weekly report. Honest limits: signature matching cannot catch every infection (obfuscated or database-only malware can evade it), a clean result is not a guarantee, and this plugin never deletes or quarantines files. If you get a finding you cannot explain (a manual edit or incomplete update can also modify files), restore the affected plugin/theme from its official source or a known-clean backup, change administrator passwords, rotate the salts in wp-config.php, check the activity log, and consider professional cleanup.
+
 = How reliable is the file integrity check? =
 
 It compares core files against the official MD5 checksums WordPress.org publishes for your exact version and locale. That reliably detects changed, missing and unexpected PHP files. MD5 is not cryptographic proof against a targeted attacker who can also replace the reference, and hosts sometimes patch core files legitimately — treat findings as "investigate this", not automatic proof of a hack. The plugin reports only; it never repairs or deletes files.
@@ -105,13 +110,15 @@ Add their IP address to the IP allowlist (allowlisted IPs are always exempt), sw
 
 = Does this replace Wordfence or a server firewall? =
 
-No. It adds an in-plugin WAF with monitor/block modes alongside login protection, hardening, integrity checks and alerts, but it is not a server-level firewall, has no malware removal, and does not use a cloud threat-intelligence feed.
+No. It adds an in-plugin WAF with monitor/block modes alongside login protection, hardening, integrity checks and alerts, but it is not a server-level firewall, has no malware removal, and does not use a cloud threat-intelligence feed. Its malware scan reports findings only and removes nothing.
 
 == Privacy ==
 
 Login protection stores failed-login IP addresses and usernames; rows are pruned after 7 days. The activity log records security events (logins, lockouts, user/plugin/theme changes, updates, settings changes) with IP addresses and usernames, kept for a configurable retention period (default 30 days, deleted daily, with a hard row cap). Failed-login entries are sampled at most once per IP per 5 minutes so a flood cannot evict genuine evidence; counts of failed logins therefore undercount floods. Passwords, tokens, cookies and API keys are never logged, and settings changes are logged by key name only, never by value. The vulnerability check, when enabled by the site owner, sends plugin/theme slugs and the WordPress version to WPScan using the site owner's own API token; installed plugin/theme versions are compared on this site and are not sent. Country blocking, when enabled and no Cloudflare country header is present, sends the login visitor's IP address to ipapi.co; the detected country is cached on this site for 24 hours. Blocked login attempts are recorded in the activity log at most once per IP per hour. The WAF inspects request URIs, parameters and user agents on this site only and sends nothing anywhere; matches are recorded with the rule ID, request path and IP address (throttled to once per IP and rule per hour), never with parameter values, and daily monitored/blocked counters are kept for 30 days.
 
 == External services ==
+
+Malware scans contact the WordPress.org plugin checksums service (https://downloads.wordpress.org/plugin-checksums/{plugin-slug}/{version}.json) when a scan runs manually or on schedule and plugin checksum verification is enabled. Only each installed plugin's slug (folder name) and version are sent. No site URL, user data or file contents are transmitted; signature scanning is entirely local. Responses (including not-found for premium/custom plugins) are cached for 12 hours. WordPress.org privacy policy: https://wordpress.org/about/privacy/
 
 File integrity scans contact the WordPress.org core checksums API (https://api.wordpress.org/core/checksums/1.0/) when a scan runs manually or on schedule. Only the installed WordPress version and site locale are sent. No site URL, user data or file contents are transmitted. Responses are cached for 12 hours. WordPress.org privacy policy: https://wordpress.org/about/privacy/
 
@@ -120,6 +127,9 @@ The vulnerability check contacts the WPScan API (https://wpscan.com/api/v3/) whe
 Country blocking contacts the ipapi.co API (https://ipapi.co/) only when country blocking is enabled, the submitted password has verified, and no Cloudflare CF-IPCountry header is present. Only the visitor's IP address is sent, in the request URL over HTTPS, to https://ipapi.co/{ip}/country/ ; the plain-text two-letter country code returned is cached on this site for 24 hours. Private/reserved IP addresses are never sent. If the lookup fails, the login is allowed. ipapi.co privacy policy: https://ipapi.co/privacy/ Terms of service: https://ipapi.co/terms/
 
 == Upgrade Notice ==
+
+= 2.1.0 =
+Adds a report-only malware scan (weekly by default): plugin files checked against WordPress.org checksums, PHP files signature-scanned locally. Nothing is deleted automatically. Schedule/scope: Settings > Scans.
 
 = 2.0.2 =
 Security fixes: closes WAF POST-body exemption bypasses (checkout field names / wc-ajax actions / cart-checkout paths no longer exempt whole bodies), fixes lockout counting order on MySQL, and applies Cloudflare country blocking before password verification. Update recommended. No settings changes.
@@ -161,6 +171,11 @@ Adds optional TOTP two-factor authentication (off by default). Test enrolment an
 QA build. Tested on local WordPress 7.2 and with Plugin Check.
 
 == Changelog ==
+
+= 2.1.0 =
+* New malware scan (major feature), report-only, scheduled weekly by default (off/daily/weekly under Settings > Scans; run now from the new Security Shield > Malware Scan page). Plugin checksum verification against the official WordPress.org plugin-checksums service (verified endpoint: downloads.wordpress.org/plugin-checksums/{slug}/{version}.json, MD5+SHA256 per file; only slug and installed version sent, responses and not-found results cached 12 hours): modified, missing and unexpected executable files reported per plugin. WordPress.org publishes no theme checksums, so themes and premium/custom plugins are reported as could-not-verify — never as clean — and still get signature scanning.
+* Signature/heuristic scanning of PHP files in plugins, themes, mu-plugins and uploads: known webshell markers, decode-and-execute chains, request input passed to execution/inclusion, preg_replace /e, remote/php:// includes, long encoded blobs with decoding, hidden iframe/script injection, and code/shell execution functions at medium severity. Any PHP file in uploads is critical. Findings carry severity, rule ID, file, line and a redacted snippet; files over 1 MB are skipped and counted. Scans are batched with a time budget and cron continuation; stored findings are capped with exact counts.
+* Critical/high findings (or modified/unexpected plugin files) are recorded in the activity log and emailed through the existing throttled alert system; dashboard card and weekly-report section added. Honest limits documented: signatures cannot catch every infection, a clean scan is not a guarantee, and nothing is deleted, quarantined or repaired automatically — restore from an official source or backup.
 
 = 2.0.2 =
 * WAF: WooCommerce POST-body exemptions are now field-level. Previously a checkout field name (add-to-cart, woocommerce_cart_nonce, woocommerce_checkout_place_order), a known wc-ajax action on any URL, a /cart/ or /checkout/ path segment, or any path containing /wp-json/wc/ skipped inspection of the whole POST body, so a payload in another field was never checked. Now, in a WooCommerce context, only address (billing_/shipping_) and order-note fields are relaxed to code-execution/file-inclusion rules; every other field is checked with all categories everywhere. REST detection is anchored to the real route (home path + /wp-json/..., or ?rest_route=), so /anything/wp-json/wc/ earns no relief.

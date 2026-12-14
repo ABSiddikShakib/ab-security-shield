@@ -71,6 +71,13 @@ class AdminMenu {
 	private $file_integrity_page;
 
 	/**
+	 * Malware scan page object.
+	 *
+	 * @var MalwareScanPage
+	 */
+	private $malware_scan_page;
+
+	/**
 	 * Vulnerability page object.
 	 *
 	 * @var VulnerabilityPage
@@ -101,6 +108,7 @@ class AdminMenu {
 		$this->lockouts_page       = new LockoutsPage();
 		$this->activity_log_page   = new ActivityLogPage();
 		$this->file_integrity_page = new FileIntegrityPage();
+		$this->malware_scan_page   = new MalwareScanPage();
 		$this->vulnerability_page  = new VulnerabilityPage();
 		$this->database_page       = new DatabasePage();
 	}
@@ -161,6 +169,15 @@ class AdminMenu {
 			array( $this->file_integrity_page, 'render' )
 		);
 
+		$malware_hook = add_submenu_page(
+			self::DASHBOARD_SLUG,
+			__( 'Malware Scan', 'ab-security-shield' ),
+			__( 'Malware Scan', 'ab-security-shield' ),
+			self::CAPABILITY,
+			MalwareScanPage::SLUG,
+			array( $this->malware_scan_page, 'render' )
+		);
+
 		$vuln_hook = add_submenu_page(
 			self::DASHBOARD_SLUG,
 			__( 'Vulnerabilities', 'ab-security-shield' ),
@@ -199,7 +216,7 @@ class AdminMenu {
 			array( $this->dashboard_page, 'render' )
 		);
 
-		$this->page_hooks = array_filter( array( $dashboard_hook, $lockouts_hook, $activity_hook, $integrity_hook, $vuln_hook, $database_hook, $settings_hook ) );
+		$this->page_hooks = array_filter( array( $dashboard_hook, $lockouts_hook, $activity_hook, $integrity_hook, $malware_hook, $vuln_hook, $database_hook, $settings_hook ) );
 	}
 
 	/**

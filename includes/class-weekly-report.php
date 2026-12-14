@@ -321,6 +321,7 @@ class WeeklyReport {
 		$lines = array_merge( $lines, $this->login_lines() );
 		$lines = array_merge( $lines, $this->waf_lines() );
 		$lines = array_merge( $lines, $this->integrity_lines( $actions ) );
+		$lines = array_merge( $lines, $this->malware_lines( $actions ) );
 		$lines = array_merge( $lines, $this->vulnerability_lines( $actions ) );
 		$lines = array_merge( $lines, $this->database_lines( $actions ) );
 		$lines = array_merge( $lines, $this->two_factor_lines( $actions ) );
@@ -459,6 +460,48 @@ class WeeklyReport {
 			$lines[] = __( 'A scan is currently in progress.', 'ab-security-shield' );
 		} else {
 			$lines[] = __( 'No scan has run yet.', 'ab-security-shield' );
+		}
+
+		$lines[] = '';
+
+		return $lines;
+	}
+
+	/**
+	 * Malware scan section.
+	 *
+	 * @param string[] $actions Action items, appended by reference.
+	 * @return string[]
+	 */
+	private function malware_lines( array &$actions ) {
+		$lines = array( __( 'Malware scan', 'ab-security-shield' ) );
+		$state = ( new MalwareScan( $this->clock ) )->get_state();
+
+		if ( 'complete' === $state['status'] ) {
+			$counts  = array_merge( MalwareScan::empty_counts(), (array) $state['counts'] );
+			$when    = ! empty( $state['finished_at'] )
+				? wp_date( get_option( 'date_format', 'Y-m-d' ) . ' ' . get_option( 'time_format', 'H:i' ), (int) $state['finished_at'] )
+				: __( 'unknown time', 'ab-security-shield' );
+			$lines[] = sprintf(
+				/* translators: 1: last scan date/time, 2: critical, 3: high, 4: medium, 5: could-not-verify components. */
+				__( 'Last scan %1$s: %2$d critical, %3$d high, %4$d medium findings; %5$d components could not be checksum-verified. A clean scan is not a guarantee.', 'ab-security-shield' ),
+				$when,
+				(int) $counts['critical'],
+				(int) $counts['high'],
+				(int) $counts['medium'],
+				(int) $counts['unverifiable']
+			);
+			if ( (int) $counts['critical'] + (int) $counts['high'] > 0 ) {
+				$actions[] = sprintf(
+					/* translators: %s: admin page URL. */
+					__( 'Review the malware scan findings and restore affected files from an official source or backup: %s', 'ab-security-shield' ),
+					$this->admin_page_url( 'ab-security-shield-malware-scan' )
+				);
+			}
+		} elseif ( 'running' === $state['status'] ) {
+			$lines[] = __( 'A scan is currently in progress.', 'ab-security-shield' );
+		} else {
+			$lines[] = __( 'No malware scan has run yet.', 'ab-security-shield' );
 		}
 
 		$lines[] = '';
