@@ -126,7 +126,7 @@ check( 'reset-style write clears API key', '' === $clean['vulnerability_api_key'
 
 // --- Dashboard rendering --------------------------------------------------
 $dashboard_html = capture( array( new DashboardPage(), 'render' ) );
-check( 'dashboard warns other modules not active', false !== strpos( $dashboard_html, 'all modules are active' ) );
+check( 'dashboard lists all modules', false !== strpos( $dashboard_html, 'All modules:' ) && false === strpos( $dashboard_html, 'Pre-release' ) );
 check( 'dashboard login card shows Active', false !== strpos( $dashboard_html, '>Active<' ) || false !== strpos( $dashboard_html, 'Active' ) );
 check( 'dashboard no longer says coming phase 2', false === strpos( $dashboard_html, 'Coming in Phase 2' ) );
 check( 'dashboard shows no coming phases', false === strpos( $dashboard_html, 'Coming in Phase' ) );

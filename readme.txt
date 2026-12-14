@@ -4,7 +4,7 @@ Tags: security, login protection, hardening, file integrity, activity log
 Requires at least: 6.5
 Tested up to: 7.2
 Requires PHP: 8.1
-Stable tag: 0.13.0
+Stable tag: 1.0.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -23,7 +23,7 @@ AB Security Shield is a lightweight security plugin for small business and WooCo
 * Optional authenticator-app two-factor authentication (TOTP) with recovery codes.
 * Database check & manual cleanup: read-only health checks (table prefix, autoloaded options, expired transients, revisions, spam, orphaned meta, database size) plus conservative one-click-at-a-time cleanup of well-defined junk. Never automatic.
 
-**Current status: 0.13.0 is a pre-release build.** All MVP modules are active. It has been tested on a local WordPress 7.2 install (activation, login lockout, hardening headers/enumeration blocks, activity log, file-integrity scan including modified-file detection, and every admin screen) and checked with the official Plugin Check tool. It has also been tested locally with WooCommerce and Elementor active. It has not yet been tested on shared hosting or behind a CDN — test on staging before relying on it for a live site.
+Version 1.0.0 is the first stable release. It has been tested on a local WordPress 7.2 install (activation, login lockout, IP/country blocking, hardening headers/enumeration blocks, activity log, file-integrity scan including modified-file detection, two-factor login, database cleanup, and every admin screen), locally with WooCommerce and Elementor active, and checked with the official Plugin Check tool. Honest limitations: it is not a web application firewall and does not remove malware; login IP detection uses the direct connection IP, so behind some proxies/CDNs lockouts can be blunt (see the FAQ); the optional vulnerability check needs your own WPScan token and its free plan is quota-limited and non-commercial. As with any security plugin, test on staging first and keep a current backup.
 
 Single-site installs only. Multisite is not supported in v1.
 
@@ -65,7 +65,7 @@ Login protection and the activity log use the direct connection IP (REMOTE_ADDR)
 
 = What do I need for the vulnerability check? =
 
-Your own WPScan API token from wpscan.com, entered under Security Shield > Settings > Scans. The check is off by default and makes no requests without a token. The free WPScan plan allows 25 requests per day for non-commercial use (one per plugin, theme and WordPress core), so this plugin caps each run at 20 lookups, rotates through components least-recently-checked first, and caches responses for 24 hours. Components not yet checked are shown as not checked — never as safe. Business or client sites need a paid WPScan plan; check WPScan's terms.
+Your own WPScan API token from wpscan.com, entered under Security Shield > Settings > Scans. The check is off by default and makes no requests without a token. The free WPScan plan allows 25 requests per day for non-commercial use (one per plugin, theme and WordPress core), so this plugin caps each run at 20 lookups, rotates through components least-recently-checked first, and caches responses for 24 hours. Components not yet checked are shown as not checked — never as safe. Stored vulnerability details expire 24 hours after they are fetched: after that the details are deleted and the component shows as not verified until the next check, never as safe. Business or client sites need a paid WPScan plan; check WPScan's terms.
 
 = How reliable is the file integrity check? =
 
@@ -91,11 +91,14 @@ Login protection stores failed-login IP addresses and usernames; rows are pruned
 
 File integrity scans contact the WordPress.org core checksums API (https://api.wordpress.org/core/checksums/1.0/) when a scan runs manually or on schedule. Only the installed WordPress version and site locale are sent. No site URL, user data or file contents are transmitted. Responses are cached for 12 hours. WordPress.org privacy policy: https://wordpress.org/about/privacy/
 
-The vulnerability check contacts the WPScan API (https://wpscan.com/api/v3/) when enabled with your own API token, manually or daily. Only component slugs (plugin/theme) and the WordPress version are sent, with your token in the Authorization header over HTTPS; installed versions are compared on this site. Responses are cached for 24 hours. The free WPScan plan allows 25 requests per day for non-commercial use; business use needs a paid plan. See wpscan.com for their privacy policy and API terms.
+The vulnerability check contacts the WPScan API (https://wpscan.com/api/v3/) when enabled with your own API token, manually or daily. Only component slugs (plugin/theme) and the WordPress version are sent, with your token in the Authorization header over HTTPS; installed versions are compared on this site. Responses are cached for 24 hours, and stored vulnerability details are deleted 24 hours after fetching. The free WPScan plan allows 25 requests per day for non-commercial use; business use needs a paid plan. See wpscan.com for their privacy policy and API terms.
 
 Country blocking contacts the ipapi.co API (https://ipapi.co/) only when country blocking is enabled, a login is attempted, and no Cloudflare CF-IPCountry header is present. Only the visitor's IP address is sent, in the request URL over HTTPS, to https://ipapi.co/{ip}/country/ ; the plain-text two-letter country code returned is cached on this site for 24 hours. Private/reserved IP addresses are never sent. If the lookup fails, the login is allowed. ipapi.co privacy policy: https://ipapi.co/privacy/ Terms of service: https://ipapi.co/terms/
 
 == Upgrade Notice ==
+
+= 1.0.0 =
+First stable release. Stored WPScan vulnerability details now expire and are deleted 24 hours after fetching (component then shows as not verified until re-checked, never as safe). No settings changes; safe to upgrade in place. Keep a current backup, as with any security plugin update.
 
 = 0.13.0 =
 Adds Security Shield > Database: read-only database health checks and conservative manual cleanup (expired transients, revisions, old auto-drafts, spam/trashed comments, orphaned meta, oEmbed cache), batched with hard limits. Back up before cleaning. Nothing runs automatically.
@@ -113,9 +116,14 @@ Two-factor enrolment now shows a scannable QR code generated locally on your sit
 Adds optional TOTP two-factor authentication (off by default). Test enrolment and recovery codes on staging before requiring it for administrators.
 
 = 0.9.0 =
-Pre-release QA build. Tested on local WordPress 7.2 and with Plugin Check. Test on staging before live use, especially with WooCommerce/Elementor or behind a CDN.
+QA build. Tested on local WordPress 7.2 and with Plugin Check.
 
 == Changelog ==
+
+= 1.0.0 =
+* First stable release, bringing together all modules: login protection with IP+username lockouts and allowlist; login IP & country blocking; safe reversible hardening; activity log with secret redaction; core file-integrity checks against official WordPress.org checksums; optional WPScan vulnerability check with your own token; throttled email alerts; TOTP two-factor authentication with locally generated QR code and recovery codes; database health check with conservative manual cleanup; honest dashboard with no invented security score.
+* Stored WPScan vulnerability details now expire 24 hours after fetching (matching the response-cache lifetime): details are deleted from stored state and the verdict becomes "not verified — re-check needed", never "safe". Legacy stored state without a details timestamp is treated as expired.
+* Documented limitations remain (not a WAF, no malware removal, direct-connection-IP detection behind proxies/CDNs, single-site only).
 
 = 0.13.0 =
 * Phase 11 database check & cleanup: new Security Shield > Database page with read-only checks (default wp_ prefix warning without overstating it, autoloaded options total with 800 KB warning threshold and largest option names/sizes, expired transients, revisions, auto-drafts older than 7 days, trashed posts, spam/trashed comments, orphaned post/comment/user meta, orphaned term relationships report-only, oEmbed cache, database/table sizes when information_schema is available and an honest "could not determine" otherwise). Manual cleanup only, one category per click, capability + nonce + confirmation, prominent backup warning, batched (max 1,000 rows per click; 100 via core APIs for revisions/auto-drafts/comments), deleted/remaining counts reported, every cleanup logged to the activity log. Never offered: prefix changes, user deletion, option deletion beyond expired transients, truncating, optimize/repair, or scheduled cleanup. Dashboard card added.

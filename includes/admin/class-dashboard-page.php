@@ -46,10 +46,10 @@ class DashboardPage {
 		<div class="wrap abss-wrap">
 			<h1><?php echo esc_html__( 'AB Security Shield', 'ab-security-shield' ); ?></h1>
 
-			<div class="notice notice-warning">
+			<div class="notice notice-info">
 				<p>
-					<strong><?php echo esc_html__( 'Pre-release build — all modules are active: login protection, IP/country blocking, hardening, activity log, file integrity, vulnerability check, email alerts, two-factor authentication and database check/cleanup.', 'ab-security-shield' ); ?></strong>
-					<?php echo esc_html__( 'This dashboard shows how the plugin is configured. Each module switches on in its build phase, listed on its card. Do not rely on this build to protect a live site yet.', 'ab-security-shield' ); ?>
+					<strong><?php echo esc_html__( 'All modules: login protection, IP/country blocking, hardening, activity log, file integrity, vulnerability check, email alerts, two-factor authentication and database check/cleanup.', 'ab-security-shield' ); ?></strong>
+					<?php echo esc_html__( 'This dashboard shows how the plugin is configured, module by module. As with any security plugin, test changes on staging first and keep a current backup.', 'ab-security-shield' ); ?>
 				</p>
 			</div>
 
