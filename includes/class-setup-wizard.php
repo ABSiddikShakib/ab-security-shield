@@ -71,8 +71,11 @@ class SetupWizard {
 		$steps = array();
 		foreach ( self::step_keys() as $key ) {
 			$steps[ $key ] = array(
-				'status'  => 'pending',
-				'changes' => array(),
+				'status'       => 'pending',
+				'changes'      => array(),
+				'snapshot'     => array(),
+				'snapshot_at'  => 0,
+				'snapshot_sig' => '',
 			);
 		}
 		return array(
@@ -110,9 +113,12 @@ class SetupWizard {
 			$step          = isset( $stored['steps'][ $key ] ) && is_array( $stored['steps'][ $key ] )
 				? $stored['steps'][ $key ] : array();
 			$steps[ $key ] = array(
-				'status'  => isset( $step['status'] ) && in_array( $step['status'], array( 'pending', 'applied', 'skipped' ), true )
+				'status'       => isset( $step['status'] ) && in_array( $step['status'], array( 'pending', 'applied', 'skipped', 'undone' ), true )
 					? $step['status'] : 'pending',
-				'changes' => isset( $step['changes'] ) && is_array( $step['changes'] ) ? $step['changes'] : array(),
+				'changes'      => isset( $step['changes'] ) && is_array( $step['changes'] ) ? $step['changes'] : array(),
+				'snapshot'     => isset( $step['snapshot'] ) && is_array( $step['snapshot'] ) ? $step['snapshot'] : array(),
+				'snapshot_at'  => isset( $step['snapshot_at'] ) ? (int) $step['snapshot_at'] : 0,
+				'snapshot_sig' => isset( $step['snapshot_sig'] ) && is_string( $step['snapshot_sig'] ) ? $step['snapshot_sig'] : '',
 			);
 		}
 		$state['steps']               = $steps;
@@ -276,6 +282,120 @@ class SetupWizard {
 			return '';
 		}
 		return $keys[ $index - 1 ];
+	}
+
+	/**
+	 * How long a wizard step snapshot stays undoable.
+	 */
+	const UNDO_TTL = 604800; // 7 days.
+
+	/**
+	 * Sign a step snapshot so a tampered wizard-state
+	 * option cannot inject settings through Undo.
+	 *
+	 * @param string              $step     Step key.
+	 * @param array<string,mixed> $snapshot Pre-step values.
+	 * @param int                 $at       Snapshot timestamp.
+	 * @return string
+	 */
+	private static function snapshot_signature( $step, array $snapshot, $at ) {
+		$salt = function_exists( 'wp_salt' ) ? wp_salt() : 'abss';
+		return hash_hmac( 'sha256', $step . '|' . $at . '|' . (string) wp_json_encode( $snapshot ), $salt );
+	}
+
+	/**
+	 * Whether a step can currently be undone: it was
+	 * applied, a signed snapshot exists and it has not
+	 * expired. Secret keys never enter snapshots, so a
+	 * step that only changed a secret has nothing to undo.
+	 *
+	 * @param string                   $step  Step key.
+	 * @param array<string,mixed>|null $state Wizard state (loaded when null).
+	 * @return bool
+	 */
+	public static function can_undo_step( $step, $state = null ) {
+		if ( null === $state ) {
+			$state = self::get_state();
+		}
+		if ( ! isset( $state['steps'][ $step ] ) ) {
+			return false;
+		}
+		$record = $state['steps'][ $step ];
+		return 'applied' === $record['status']
+			&& ! empty( $record['snapshot'] )
+			&& $record['snapshot_at'] > 0
+			&& time() - $record['snapshot_at'] <= self::UNDO_TTL
+			&& hash_equals(
+				self::snapshot_signature( $step, $record['snapshot'], $record['snapshot_at'] ),
+				(string) $record['snapshot_sig']
+			);
+	}
+
+	/**
+	 * Undo one applied step: restore the exact settings
+	 * values from before that step was applied, mark the
+	 * step undone and return to it so the admin can
+	 * choose again (apply differently, skip, or leave).
+	 * Caller must verify capability + nonce first.
+	 *
+	 * @param string $step Step key.
+	 * @return bool Whether the undo happened.
+	 */
+	public static function undo_step( $step ) {
+		$state = self::get_state();
+		if ( ! self::can_undo_step( $step, $state ) ) {
+			return false;
+		}
+		$snapshot = array_filter(
+			$state['steps'][ $step ]['snapshot'],
+			static function ( $value, $key ) {
+				return SettingsUndo::is_snapshotable( $key );
+			},
+			ARRAY_FILTER_USE_BOTH
+		);
+		if ( ! empty( $snapshot ) ) {
+			Settings::update( $snapshot );
+		}
+		$state['steps'][ $step ]['status']       = 'undone';
+		$state['steps'][ $step ]['snapshot']     = array();
+		$state['steps'][ $step ]['snapshot_at']  = 0;
+		$state['steps'][ $step ]['snapshot_sig'] = '';
+		$state['current_step']                   = $step;
+		if ( 'completed' === $state['status'] || 'skipped' === $state['status'] ) {
+			$state['status'] = 'in_progress';
+		}
+		self::save_state( $state );
+		( new ActivityLog() )->log(
+			'setup_wizard_undone',
+			sprintf(
+				/* translators: %s: wizard step title. */
+				__( 'Setup wizard step undone: %s. Settings restored to their values from before that step.', 'ab-security-shield' ),
+				self::steps()[ $step ]
+			)
+		);
+		return true;
+	}
+
+	/**
+	 * Move the wizard resume point to a step without
+	 * changing anything (Back / Change / Revisit
+	 * navigation). Applied steps keep their snapshot, so
+	 * Undo stays available after going back.
+	 *
+	 * @param string $step Step key.
+	 * @return string The step, or '' for an unknown step.
+	 */
+	public static function go_to_step( $step ) {
+		if ( ! in_array( $step, self::step_keys(), true ) ) {
+			return '';
+		}
+		$state = self::get_state();
+		if ( 'in_progress' !== $state['status'] ) {
+			$state = self::start();
+		}
+		$state['current_step'] = $step;
+		self::save_state( $state );
+		return $step;
 	}
 
 	/**
@@ -545,6 +665,18 @@ class SetupWizard {
 				$values['two_factor_enabled']       = ! empty( $raw['two_factor_enabled'] );
 				$values['passkeys_enabled']         = ! empty( $raw['passkeys_enabled'] );
 				$require                            = ! empty( $raw['two_factor_require_admins'] );
+				if ( $require && ( $values['two_factor_enabled'] || $values['passkeys_enabled'] )
+					&& function_exists( 'get_current_user_id' ) && get_current_user_id() > 0
+					&& ! ( new TwoFactor() )->user_enrolled( get_current_user_id() )
+					&& ! ( Settings::get( 'passkeys_enabled' ) && ( new WebAuthn() )->credential_count( get_current_user_id() ) > 0 ) ) {
+					// Turning the requirement on before the
+					// admin running the wizard has enrolled
+					// would trap them on their profile mid-
+					// wizard. Keep it off, say so, and let
+					// them enable it after enrolling.
+					$require = false;
+					$notes[] = __( 'Require-two-factor stayed off because you have not enrolled yet — turning it on now would lock you out of wp-admin until you enrol. Enrol on your profile first, then enable it under Settings > Two-Factor & Sessions.', 'ab-security-shield' );
+				}
 				if ( $require && ! $values['two_factor_enabled'] && ! $values['passkeys_enabled'] ) {
 					// Requiring a factor nobody can enrol in
 					// would be a dead setting; keep it off and
@@ -651,6 +783,15 @@ class SetupWizard {
 		}
 
 		$changes = self::diff_bundle( $values );
+		// Snapshot the exact pre-step values (secrets
+		// excluded) so this step can be undone later.
+		$before   = Settings::all();
+		$snapshot = array();
+		foreach ( array_keys( $values ) as $key ) {
+			if ( SettingsUndo::is_snapshotable( $key ) && array_key_exists( $key, $before ) ) {
+				$snapshot[ $key ] = $before[ $key ];
+			}
+		}
 		if ( ! empty( $values ) ) {
 			Settings::update( $values );
 		}
@@ -683,9 +824,13 @@ class SetupWizard {
 			);
 		}
 
+		$snapshot_at             = time();
 		$state['steps'][ $step ] = array(
-			'status'  => 'applied',
-			'changes' => $changes,
+			'status'       => 'applied',
+			'changes'      => $changes,
+			'snapshot'     => $snapshot,
+			'snapshot_at'  => $snapshot_at,
+			'snapshot_sig' => self::snapshot_signature( $step, $snapshot, $snapshot_at ),
 		);
 
 		$next = self::next_step( $step );
@@ -734,11 +879,19 @@ class SetupWizard {
 		if ( 'in_progress' !== $state['status'] ) {
 			$state = self::start();
 		}
-		$state['steps'][ $step ] = array(
-			'status'  => 'skipped',
-			'changes' => array(),
-		);
-		$next                    = self::next_step( $step );
+		// Skipping a step that was already applied (went
+		// Back, then Skip) must not erase its changes or
+		// its undo snapshot; it only advances.
+		if ( 'applied' !== $state['steps'][ $step ]['status'] ) {
+			$state['steps'][ $step ] = array(
+				'status'       => 'skipped',
+				'changes'      => array(),
+				'snapshot'     => array(),
+				'snapshot_at'  => 0,
+				'snapshot_sig' => '',
+			);
+		}
+		$next = self::next_step( $step );
 		if ( 'finish' === $step || '' === $next ) {
 			$state['status']       = 'completed';
 			$state['current_step'] = 'finish';

@@ -474,7 +474,7 @@ class TwoFactor {
 			// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Action name only selects the whitelist; handlers verify their own nonce/capability.
 			$action = isset( $_REQUEST['action'] ) ? sanitize_key( wp_unslash( $_REQUEST['action'] ) ) : '';
 
-			if ( in_array( $action, array( 'abss_2fa_start', 'abss_2fa_confirm', 'abss_2fa_disable', 'abss_2fa_recovery', 'abss_passkey_delete' ), true ) ) {
+			if ( in_array( $action, array( 'abss_2fa_start', 'abss_2fa_confirm', 'abss_2fa_disable', 'abss_2fa_recovery', 'abss_passkey_delete', 'abss_2fa_cancel_pending', 'abss_2fa_turn_off_requirement' ), true ) ) {
 				if ( in_array( $action, array( 'abss_2fa_disable', 'abss_passkey_delete' ), true ) ) {
 					// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Target only narrows the whitelist; the handler verifies nonce/capability/step-up.
 					$target = isset( $_REQUEST['abss_2fa_user'] ) ? (int) $_REQUEST['abss_2fa_user'] : get_current_user_id();
@@ -557,6 +557,21 @@ class TwoFactor {
 		}
 
 		return $this->decrypt( (string) $this->meta_first( $user_id, self::META_PENDING ) );
+	}
+
+	/**
+	 * Cancel a pending (unconfirmed) enrolment: delete the
+	 * pending secret so the setup key shown earlier can
+	 * never be confirmed later. Enrolled factors are
+	 * untouched. This is the "go back" path from the
+	 * scan-the-QR step.
+	 *
+	 * @param int $user_id User ID.
+	 * @return void
+	 */
+	public function cancel_pending_enrolment( $user_id ) {
+		delete_user_meta( $user_id, self::META_PENDING );
+		delete_user_meta( $user_id, self::META_PENDING_UNTIL );
 	}
 
 	/**

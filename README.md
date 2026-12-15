@@ -2,7 +2,7 @@
 
 Lightweight WordPress security plugin for small business and WooCommerce sites, by [AB Siddik Shakib](https://absiddikshakib.com/).
 
-> **Status: 2.4.3.** Tested on a local WordPress 7.2 install (including WooCommerce 11.3.2 and Elementor 4.4.3) and with the official Plugin Check tool. As with any security plugin, test on staging first and keep a current backup.
+> **Status: 2.4.4.** Tested on a local WordPress 7.2 install (including WooCommerce 11.3.2 and Elementor 4.4.3) and with the official Plugin Check tool. As with any security plugin, test on staging first and keep a current backup.
 
 ## Features
 
@@ -35,9 +35,9 @@ Lightweight WordPress security plugin for small business and WooCommerce sites, 
 - PHP 8.1+
 - Multisite: per-site settings/state, no network-admin UI; configure each site separately
 
-## Upgrade / rollback (2.4.3)
+## Upgrade / rollback (2.4.4)
 
-QA fixes (items 1-7): SQLite malware false positives removed, narrow WAF exclusions work for GET, WP-CLI/loopback rate-limit exemption, wizard title, consistent finding counts, bounded vulnerability-check latency, activation/deactivation logging, eight settings tabs in docs. No settings schema change. Rollback: restore the 2.4.2 plugin files; settings are read unchanged.
+Back/Undo release: wizard steps snapshot exact pre-step settings (signed, 7-day expiry, secrets excluded) with Undo/Back/Change after applying, on the step and in the finish summary; settings saves and reset record a signed one-hour undo snapshot offered on the settings screen; pending TOTP enrolment can be cancelled; an unenrolled administrator can turn the administrator 2FA requirement back off from the profile screen (current password + confirmation). New option `abss_settings_undo` (removed on uninstall); no settings schema change. Rollback: restore the 2.4.3 plugin files; settings are read unchanged.
 
 ## Installation
 

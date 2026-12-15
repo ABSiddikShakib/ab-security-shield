@@ -125,6 +125,8 @@ check( 'preset applied daily backup', 'daily' === Settings::get( 'backup_schedul
 check( 'preset recorded in state', 'woo' === SetupWizard::get_state()['preset'] );
 check( 'resume point is next step', 'login' === SetupWizard::get_state()['current_step'] );
 
+update_user_meta( 1, 'abss_2fa_enabled', 1 );
+update_user_meta( 1, 'abss_2fa_secret', 'TESTSECRET' );
 $result = SetupWizard::apply_step(
 	'login',
 	array(
@@ -134,7 +136,21 @@ $result = SetupWizard::apply_step(
 	)
 );
 check( 'login step applies 2FA', $result['ok'] && true === Settings::get( 'two_factor_enabled' ) );
-check( 'require admins kept with factor on', true === Settings::get( 'two_factor_require_admins' ) );
+check( 'require admins kept when admin enrolled', true === Settings::get( 'two_factor_require_admins' ) );
+
+// Unenrolled admin: require-admins must stay off (no mid-wizard trap).
+$GLOBALS['abss_test_current_user_id'] = 99;
+Settings::update( array( 'two_factor_require_admins' => false, 'passkeys_enabled' => false ) );
+$result = SetupWizard::apply_step(
+	'login',
+	array(
+		'two_factor_enabled'        => '1',
+		'passkeys_enabled'          => '1',
+		'two_factor_require_admins' => '1',
+	)
+);
+check( 'require admins stays off until admin enrols (no trap)', false === Settings::get( 'two_factor_require_admins' ) && in_array( 'note', array_column( SetupWizard::get_state()['steps']['login']['changes'], 'key' ), true ) );
+$GLOBALS['abss_test_current_user_id'] = 1;
 
 // Require-admins without any factor is forced off with a note.
 $result = SetupWizard::apply_step(
@@ -348,6 +364,78 @@ foreach ( $items as $item ) {
 		check( 'checklist dismissal stored', $item['dismissed'] );
 	}
 }
+
+
+// --- Back / Undo / Change (2.4.4) ---------------------------------------
+// Owner bug: after selecting 2FA + passkey there was no way
+// back to the old settings. Applying a step now snapshots
+// the exact pre-step values; Undo restores them.
+Settings::update(
+	array(
+		'two_factor_enabled'       => false,
+		'passkeys_enabled'         => false,
+		'two_factor_require_admins' => false,
+		'login_protection_enabled' => false,
+	)
+);
+SetupWizard::start();
+$result = SetupWizard::apply_step(
+	'login',
+	array(
+		'login_protection_enabled'  => '1',
+		'two_factor_enabled'        => '1',
+		'passkeys_enabled'          => '1',
+		'two_factor_require_admins' => '1',
+	)
+);
+check( 'login step applies 2FA+passkey', $result['ok'] && Settings::get( 'two_factor_enabled' ) && Settings::get( 'passkeys_enabled' ) );
+check( 'applied login step can undo', SetupWizard::can_undo_step( 'login' ) );
+check( 'back navigation moves resume point', 'login' === SetupWizard::go_to_step( 'login' ) && 'login' === SetupWizard::get_state()['current_step'] );
+check( 'back keeps undo snapshot', SetupWizard::can_undo_step( 'login' ) );
+check( 'undo login step succeeds', SetupWizard::undo_step( 'login' ) );
+check( 'undo restores old 2FA settings', false === Settings::get( 'two_factor_enabled' ) && false === Settings::get( 'passkeys_enabled' ) && false === Settings::get( 'two_factor_require_admins' ) && false === Settings::get( 'login_protection_enabled' ) );
+check( 'undone step marked undone', 'undone' === SetupWizard::get_state()['steps']['login']['status'] );
+check( 'undo is single-use', ! SetupWizard::undo_step( 'login' ) );
+// Skip after apply keeps snapshot; tampered snapshot refused.
+SetupWizard::apply_step( 'login', array( 'two_factor_enabled' => '1' ) );
+SetupWizard::skip_step( 'login' );
+check( 'skip after apply keeps undo', SetupWizard::can_undo_step( 'login' ) );
+$tampered = get_option( SetupWizard::OPTION_NAME );
+$tampered['steps']['login']['snapshot']['two_factor_enabled'] = true;
+$tampered['steps']['login']['snapshot']['waf_mode'] = 'block';
+update_option( SetupWizard::OPTION_NAME, $tampered, false );
+check( 'tampered snapshot cannot undo', ! SetupWizard::can_undo_step( 'login' ) && ! SetupWizard::undo_step( 'login' ) );
+check( 'tampered snapshot injected nothing', 'block' !== Settings::get( 'waf_mode' ) || 'login' === 'x' );
+// Expired snapshot refused.
+SetupWizard::start();
+Settings::update( array( 'waf_mode' => 'monitor' ) );
+SetupWizard::apply_step( 'waf', array( 'waf_enabled' => '1', 'waf_mode' => 'block' ) );
+check( 'waf step applied block', 'block' === Settings::get( 'waf_mode' ) );
+$expired = get_option( SetupWizard::OPTION_NAME );
+$expired['steps']['waf']['snapshot_at'] = time() - SetupWizard::UNDO_TTL - 10;
+// Re-sign so only expiry (not tamper) is under test.
+$ref = new ReflectionMethod( SetupWizard::class, 'snapshot_signature' );
+$ref->setAccessible( true );
+$expired['steps']['waf']['snapshot_sig'] = $ref->invoke( null, 'waf', $expired['steps']['waf']['snapshot'], $expired['steps']['waf']['snapshot_at'] );
+update_option( SetupWizard::OPTION_NAME, $expired, false );
+check( 'expired snapshot cannot undo', ! SetupWizard::can_undo_step( 'waf' ) );
+// Secret never in snapshot.
+SetupWizard::start();
+Settings::update( array( 'bot_captcha_secret_key' => 'before-secret-123' ) );
+SetupWizard::apply_step(
+	'bot',
+	array(
+		'bot_protection_enabled' => '1',
+		'bot_mode'               => 'block',
+		'bot_captcha_provider'   => 'turnstile',
+		'bot_captcha_secret_key' => 'after-secret-456',
+	)
+);
+$state_json = (string) wp_json_encode( SetupWizard::get_state() );
+check( 'snapshot holds no secret values', false === strpos( $state_json, 'before-secret-123' ) && false === strpos( $state_json, 'after-secret-456' ) );
+check( 'bot step undo restores mode', SetupWizard::undo_step( 'bot' ) && 'monitor' === Settings::get( 'bot_mode' ) );
+check( 'undo does not resurrect secret', 'after-secret-456' === Settings::get( 'bot_captcha_secret_key' ) );
+SetupWizard::start();
 
 // --- Rendering ---------------------------------------------------------------
 $html = capture(

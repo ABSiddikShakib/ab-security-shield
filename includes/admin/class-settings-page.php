@@ -30,6 +30,7 @@ use ABSecurityShield\IntegrityWatchdog;
 use ABSecurityShield\Hardening;
 use ABSecurityShield\BotProtection;
 use ABSecurityShield\License;
+use ABSecurityShield\SettingsUndo;
 
 defined( 'ABSPATH' ) || exit;
 
@@ -302,7 +303,109 @@ class SettingsPage {
 			}
 		}
 
-		return Settings::sanitize( $input );
+		$sanitized = Settings::sanitize( $input );
+		// Record a time-boxed undo snapshot of the exact
+		// pre-save values, so this save can be reverted
+		// from the settings screen (secrets excluded).
+		SettingsUndo::capture(
+			sprintf(
+				/* translators: %s: settings form scope (tab name). */
+				__( 'Settings save (%s)', 'ab-security-shield' ),
+				$scope
+			),
+			Settings::all(),
+			$sanitized
+		);
+		return $sanitized;
+	}
+
+	/**
+	 * Handle the settings Undo / Dismiss buttons.
+	 * Capability + nonce verified; the snapshot itself is
+	 * HMAC-signed and expires (see SettingsUndo).
+	 *
+	 * @return void
+	 */
+	public function handle_settings_undo() {
+		if ( ! current_user_can( AdminMenu::CAPABILITY ) ) {
+			wp_die( esc_html__( 'You do not have permission to do this.', 'ab-security-shield' ) );
+		}
+		check_admin_referer( 'abss_settings_undo' );
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- Nonce verified above.
+		$undo_action = isset( $_POST['undo_action'] ) ? sanitize_key( wp_unslash( $_POST['undo_action'] ) ) : '';
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- Nonce verified above; tab only selects the redirect target from an allowlist.
+		$tab = self::resolve_tab( isset( $_POST['undo_tab'] ) ? sanitize_key( wp_unslash( $_POST['undo_tab'] ) ) : '' );
+		if ( 'dismiss' === $undo_action ) {
+			SettingsUndo::dismiss();
+			$status = 'undo-dismissed';
+		} else {
+			$result = SettingsUndo::revert();
+			$status = $result['ok'] ? 'settings-undone' : 'undo-unavailable';
+		}
+		wp_safe_redirect(
+			add_query_arg(
+				array(
+					'page'        => AdminMenu::SETTINGS_SLUG,
+					'tab'         => $tab,
+					'abss-status' => $status,
+				),
+				admin_url( 'admin.php' )
+			)
+		);
+		exit;
+	}
+
+	/**
+	 * Undo notice for the latest settings change, shown
+	 * while its snapshot is usable.
+	 *
+	 * @param string $tab Current settings tab (redirect target).
+	 * @return void
+	 */
+	private function render_undo_notice( $tab ) {
+		$snapshot = SettingsUndo::current();
+		if ( null === $snapshot ) {
+			return;
+		}
+		$minutes = max( 1, (int) ceil( ( (int) $snapshot['expires_at'] - time() ) / 60 ) );
+		?>
+		<div class="notice notice-info">
+			<p>
+				<?php
+				echo esc_html(
+					sprintf(
+						/* translators: 1: change label, 2: number of settings, 3: minutes left to undo. */
+						__( 'Last change: %1$s (%2$d setting(s)). Undo restores the exact previous values. Available for about %3$d more minute(s).', 'ab-security-shield' ),
+						(string) $snapshot['label'],
+						count( $snapshot['values'] ),
+						$minutes
+					)
+				);
+				if ( ! empty( $snapshot['secrets_changed'] ) ) {
+					echo ' ' . esc_html__( 'A secret key was also changed in that save; undo does not restore secrets.', 'ab-security-shield' );
+				}
+				?>
+			</p>
+			<p>
+				<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="display:inline;">
+					<input type="hidden" name="action" value="abss_settings_undo" />
+					<input type="hidden" name="undo_action" value="revert" />
+					<input type="hidden" name="undo_tab" value="<?php echo esc_attr( $tab ); ?>" />
+					<?php wp_nonce_field( 'abss_settings_undo' ); ?>
+					<button type="submit" class="button abss-confirm" data-confirm="<?php echo esc_attr__( 'Undo the last settings change and restore the previous values?', 'ab-security-shield' ); ?>">
+						<?php echo esc_html__( 'Undo last change', 'ab-security-shield' ); ?>
+					</button>
+				</form>
+				<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="display:inline;">
+					<input type="hidden" name="action" value="abss_settings_undo" />
+					<input type="hidden" name="undo_action" value="dismiss" />
+					<input type="hidden" name="undo_tab" value="<?php echo esc_attr( $tab ); ?>" />
+					<?php wp_nonce_field( 'abss_settings_undo' ); ?>
+					<button type="submit" class="button"><?php echo esc_html__( 'Keep changes (dismiss undo)', 'ab-security-shield' ); ?></button>
+				</form>
+			</p>
+		</div>
+		<?php
 	}
 
 	/**
@@ -475,6 +578,9 @@ class SettingsPage {
 			'license-activated'       => array( 'success', __( 'License activated. The status panel below shows your tier and limits.', 'ab-security-shield' ) ),
 			'license-failed'          => array( 'error', __( 'That license key could not be verified. Check for typing errors, or contact support using the email in the license panel below.', 'ab-security-shield' ) ),
 			'license-deactivated'     => array( 'success', __( 'License deactivated. This site is back to Free limits; paired hub sites keep working.', 'ab-security-shield' ) ),
+			'settings-undone'         => array( 'success', __( 'Undone. Settings are back to their previous values.', 'ab-security-shield' ) ),
+			'undo-dismissed'          => array( 'success', __( 'Undo dismissed. Your changes stay as saved.', 'ab-security-shield' ) ),
+			'undo-unavailable'        => array( 'warning', __( 'That change can no longer be undone (the undo snapshot expired or was already used). Every value below can still be changed manually.', 'ab-security-shield' ) ),
 			'license-checked'         => array( 'success', __( 'Online license check completed.', 'ab-security-shield' ) ),
 			'license-check-failed'    => array( 'error', __( 'Online license check failed; the offline license status stays in force.', 'ab-security-shield' ) ),
 		);
@@ -563,6 +669,8 @@ class SettingsPage {
 					<p><?php echo esc_html( $notice['message'] ); ?></p>
 				</div>
 			<?php endif; ?>
+
+			<?php $this->render_undo_notice( $tab ); ?>
 
 			<?php
 			// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui::tabs() escapes labels and URLs.

@@ -187,6 +187,30 @@ class SetupWizardPage {
 			exit;
 		}
 
+		if ( 'back' === $action ) {
+			// Back / Change / Revisit: move the resume point
+			// without changing settings. Applied steps keep
+			// their undo snapshot.
+			$target = SetupWizard::go_to_step( $step );
+			wp_safe_redirect( self::url( '' === $target ? 'preset' : $target ) );
+			exit;
+		}
+
+		if ( 'undo_step' === $action ) {
+			$undone = SetupWizard::undo_step( $step );
+			wp_safe_redirect(
+				add_query_arg(
+					array(
+						'page'        => self::SLUG,
+						'abss-step'   => $step,
+						'abss-undone' => $undone ? '1' : '0',
+					),
+					admin_url( 'admin.php' )
+				)
+			);
+			exit;
+		}
+
 		if ( 'skip_step' === $action ) {
 			$next = SetupWizard::skip_step( $step );
 			wp_safe_redirect( '' === $next ? self::url( 'finish' ) : self::url( $next ) );
@@ -210,7 +234,16 @@ class SetupWizardPage {
 				);
 				exit;
 			}
-			wp_safe_redirect( '' === $result['next'] ? self::url( 'finish' ) : self::url( $result['next'] ) );
+			wp_safe_redirect(
+				add_query_arg(
+					array(
+						'page'         => self::SLUG,
+						'abss-step'    => '' === $result['next'] ? 'finish' : $result['next'],
+						'abss-applied' => $step,
+					),
+					admin_url( 'admin.php' )
+				)
+			);
 			exit;
 		}
 
@@ -298,6 +331,37 @@ class SetupWizardPage {
 				<div class="notice notice-error"><p><?php echo esc_html( $error ); ?></p></div>
 			<?php endif; ?>
 
+			<?php
+			// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only status flags after nonce-verified redirects; validated against known steps.
+			$applied_step = isset( $_GET['abss-applied'] ) ? sanitize_key( wp_unslash( $_GET['abss-applied'] ) ) : '';
+			// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only status flag.
+			$undone_flag = isset( $_GET['abss-undone'] ) ? sanitize_key( wp_unslash( $_GET['abss-undone'] ) ) : '';
+			?>
+			<?php if ( in_array( $applied_step, SetupWizard::step_keys(), true ) && 'finish' !== $applied_step ) : ?>
+				<div class="notice notice-success">
+					<p>
+						<?php
+						echo esc_html(
+							sprintf(
+								/* translators: %s: wizard step title. */
+								__( '"%s" applied. Changed your mind? Undo restores the exact settings from before that step, or go back and choose differently.', 'ab-security-shield' ),
+								$steps[ $applied_step ]
+							)
+						);
+						?>
+					</p>
+					<p>
+						<?php $this->render_undo_form( $applied_step, $state ); ?>
+						<a class="button" href="<?php echo esc_url( self::url( $applied_step ) ); ?>"><?php echo esc_html__( 'Back to that step (change)', 'ab-security-shield' ); ?></a>
+					</p>
+				</div>
+			<?php endif; ?>
+			<?php if ( '1' === $undone_flag ) : ?>
+				<div class="notice notice-success"><p><?php echo esc_html__( 'Undone. Settings are back to what they were before that step. Apply it differently, skip it, or leave it as it is.', 'ab-security-shield' ); ?></p></div>
+			<?php elseif ( '0' === $undone_flag ) : ?>
+				<div class="notice notice-warning"><p><?php echo esc_html__( 'That step could not be undone (its snapshot expired or was already used). You can still change every value below or under Security Shield > Settings.', 'ab-security-shield' ); ?></p></div>
+			<?php endif; ?>
+
 			<div class="abss-card abss-wizard-card">
 				<h2><?php echo esc_html( $steps[ $step ] ); ?></h2>
 				<?php $this->render_step( $step, $state ); ?>
@@ -315,6 +379,31 @@ class SetupWizardPage {
 	}
 
 	/**
+	 * Undo button for an applied step (only while its
+	 * snapshot is usable). Renders nothing otherwise.
+	 *
+	 * @param string              $step  Step key.
+	 * @param array<string,mixed> $state Wizard state.
+	 * @return void
+	 */
+	private function render_undo_form( $step, array $state ) {
+		if ( ! SetupWizard::can_undo_step( $step, $state ) ) {
+			return;
+		}
+		?>
+		<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="display:inline;">
+			<input type="hidden" name="action" value="abss_setup_wizard" />
+			<input type="hidden" name="wizard_action" value="undo_step" />
+			<input type="hidden" name="wizard_step" value="<?php echo esc_attr( $step ); ?>" />
+			<?php wp_nonce_field( 'abss_setup_wizard' ); ?>
+			<button type="submit" class="button abss-confirm" data-confirm="<?php echo esc_attr__( 'Undo this step? Settings go back to exactly what they were before it was applied.', 'ab-security-shield' ); ?>">
+				<?php echo esc_html__( 'Undo this step', 'ab-security-shield' ); ?>
+			</button>
+		</form>
+		<?php
+	}
+
+	/**
 	 * Render one step's explanation + form.
 	 *
 	 * @param string              $step  Step key.
@@ -323,6 +412,23 @@ class SetupWizardPage {
 	 */
 	private function render_step( $step, array $state ) {
 		$settings = Settings::all();
+		if ( 'finish' !== $step && isset( $state['steps'][ $step ] )
+			&& 'applied' === $state['steps'][ $step ]['status'] ) {
+			?>
+			<div class="notice notice-info inline">
+				<p><?php echo esc_html__( 'This step was already applied — the choices below show your current settings. Change them and Apply again, Undo to go back to the settings from before this step, or Skip to keep them as they are.', 'ab-security-shield' ); ?></p>
+				<p><?php $this->render_undo_form( $step, $state ); ?></p>
+			</div>
+			<?php
+		}
+		if ( 'finish' !== $step && isset( $state['steps'][ $step ] )
+			&& 'undone' === $state['steps'][ $step ]['status'] ) {
+			?>
+			<div class="notice notice-info inline">
+				<p><?php echo esc_html__( 'This step was undone — settings are back to what they were before. Apply it again with different choices, or Skip it.', 'ab-security-shield' ); ?></p>
+			</div>
+			<?php
+		}
 		switch ( $step ) {
 			case 'preset':
 				$this->render_preset_step( $settings );
@@ -744,6 +850,7 @@ class SetupWizardPage {
 				<th scope="col"><?php echo esc_html__( 'Step', 'ab-security-shield' ); ?></th>
 				<th scope="col"><?php echo esc_html__( 'Result', 'ab-security-shield' ); ?></th>
 				<th scope="col"><?php echo esc_html__( 'Changes', 'ab-security-shield' ); ?></th>
+				<th scope="col"><?php echo esc_html__( 'Actions', 'ab-security-shield' ); ?></th>
 			</tr></thead>
 			<tbody>
 			<?php foreach ( $steps as $key => $title ) : ?>
@@ -758,7 +865,9 @@ class SetupWizardPage {
 						echo esc_html(
 							'applied' === $status
 								? __( 'Applied', 'ab-security-shield' )
-								: ( 'skipped' === $status ? __( 'Skipped', 'ab-security-shield' ) : __( 'Not done yet', 'ab-security-shield' ) )
+								: ( 'skipped' === $status
+									? __( 'Skipped', 'ab-security-shield' )
+									: ( 'undone' === $status ? __( 'Undone', 'ab-security-shield' ) : __( 'Not done yet', 'ab-security-shield' ) ) )
 						);
 						?>
 					</td>
@@ -788,6 +897,18 @@ class SetupWizardPage {
 							<?php endforeach; ?>
 							</ul>
 						<?php endif; ?>
+					</td>
+					<td>
+						<?php $this->render_undo_form( $key, $state ); ?>
+						<a class="button button-small" href="<?php echo esc_url( self::url( $key ) ); ?>">
+							<?php
+							echo esc_html(
+								'applied' === $state['steps'][ $key ]['status']
+									? __( 'Change', 'ab-security-shield' )
+									: __( 'Revisit', 'ab-security-shield' )
+							);
+							?>
+						</a>
 					</td>
 				</tr>
 			<?php endforeach; ?>

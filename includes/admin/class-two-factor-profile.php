@@ -28,6 +28,7 @@
 namespace ABSecurityShield\Admin;
 
 use ABSecurityShield\ActivityLog;
+use ABSecurityShield\Settings;
 use ABSecurityShield\QrCode;
 use ABSecurityShield\TwoFactor;
 use ABSecurityShield\WebAuthn;
@@ -60,6 +61,8 @@ class TwoFactorProfile {
 		add_action( 'admin_post_abss_2fa_disable', array( $this, 'handle_disable' ) );
 		add_action( 'admin_post_abss_2fa_recovery', array( $this, 'handle_recovery' ) );
 		add_action( 'admin_post_abss_passkey_delete', array( $this, 'handle_passkey_delete' ) );
+		add_action( 'admin_post_abss_2fa_cancel_pending', array( $this, 'handle_cancel_pending' ) );
+		add_action( 'admin_post_abss_2fa_turn_off_requirement', array( $this, 'handle_turn_off_requirement' ) );
 	}
 
 	/**
@@ -145,14 +148,36 @@ class TwoFactorProfile {
 		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only status flags; values only compared, never output.
 		$flag = isset( $_GET['abss_2fa'] ) ? sanitize_key( wp_unslash( $_GET['abss_2fa'] ) ) : '';
 		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only status flag.
-		$required = isset( $_GET['abss_2fa_required'] );
+		$required = isset( $_GET['abss_2fa_required'] )
+			|| ( ! empty( Settings::get( 'two_factor_require_admins' ) ) && ! $has_factor
+				&& isset( $user->roles ) && is_array( $user->roles ) && in_array( 'administrator', $user->roles, true ) );
 		?>
 		<?php if ( $required && ! $has_factor ) : ?>
 			<div class="notice notice-warning inline">
 				<p><?php echo esc_html__( 'Your site requires administrators to enable two-factor authentication. Please enrol below to continue.', 'ab-security-shield' ); ?></p>
+				<p><?php echo esc_html__( 'Turned this on by mistake, or not ready to enrol? You are not trapped: turn the requirement back off below (your current password and the confirmation box are required), then re-enable it later under Security Shield > Settings > Two-Factor & Sessions.', 'ab-security-shield' ); ?></p>
+				<?php if ( $is_self && current_user_can( 'manage_options' ) ) : ?>
+					<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
+						<input type="hidden" name="action" value="abss_2fa_turn_off_requirement" />
+						<?php wp_nonce_field( 'abss_2fa_turn_off_requirement' ); ?>
+						<label>
+							<?php echo esc_html__( 'Current password:', 'ab-security-shield' ); ?>
+							<input type="password" name="abss_current_password" autocomplete="current-password" required />
+						</label>
+						<label>
+							<input type="checkbox" name="abss_confirm_turn_off" value="1" required />
+							<?php echo esc_html__( 'I understand administrators will no longer be required to enrol in two-factor authentication.', 'ab-security-shield' ); ?>
+						</label>
+						<?php submit_button( __( 'Turn off the administrator requirement (go back)', 'ab-security-shield' ), 'secondary', 'submit', false ); ?>
+					</form>
+				<?php endif; ?>
 			</div>
 		<?php endif; ?>
-		<?php if ( 'disabled' === $flag ) : ?>
+		<?php if ( 'pending_cancelled' === $flag ) : ?>
+			<div class="notice notice-success inline"><p><?php echo esc_html__( 'Two-factor setup cancelled. Nothing was enabled; you can start again any time.', 'ab-security-shield' ); ?></p></div>
+		<?php elseif ( 'requirement_off' === $flag ) : ?>
+			<div class="notice notice-success inline"><p><?php echo esc_html__( 'The administrator two-factor requirement is now off. You can use wp-admin again and re-enable it under Security Shield > Settings > Two-Factor & Sessions.', 'ab-security-shield' ); ?></p></div>
+		<?php elseif ( 'disabled' === $flag ) : ?>
 			<div class="notice notice-success inline"><p><?php echo esc_html__( 'Two-factor authentication disabled.', 'ab-security-shield' ); ?></p></div>
 		<?php elseif ( 'passkey_removed' === $flag ) : ?>
 			<div class="notice notice-success inline"><p><?php echo esc_html__( 'Passkey removed. Other sessions for this account were signed out.', 'ab-security-shield' ); ?></p></div>
@@ -198,7 +223,15 @@ class TwoFactorProfile {
 									<?php echo esc_html__( 'Enter a code to disable:', 'ab-security-shield' ); ?>
 									<input type="text" name="abss_2fa_code" autocomplete="one-time-code" />
 								</label>
-								<?php submit_button( __( 'Disable two-factor', 'ab-security-shield' ), 'secondary', 'submit', false ); ?>
+								<?php
+								submit_button(
+									__( 'Disable two-factor', 'ab-security-shield' ),
+									'secondary abss-confirm',
+									'submit',
+									false,
+									array( 'data-confirm' => __( 'Disable authenticator-app two-factor for this account? Your password alone will sign you in until you enrol again.', 'ab-security-shield' ) )
+								);
+								?>
 								<?php if ( ! empty( $credentials ) ) : ?>
 									<p class="description"><?php echo esc_html__( 'Your passkey(s) below will still be required at sign-in, and your recovery codes will be kept as their fallback.', 'ab-security-shield' ); ?></p>
 								<?php endif; ?>
@@ -253,6 +286,12 @@ class TwoFactorProfile {
 								<input type="text" name="abss_2fa_code" autocomplete="one-time-code" inputmode="numeric" required />
 							</label>
 							<?php submit_button( __( 'Confirm and enable', 'ab-security-shield' ), 'primary', 'submit', false ); ?>
+						</form>
+						<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
+							<input type="hidden" name="action" value="abss_2fa_cancel_pending" />
+							<?php wp_nonce_field( 'abss_2fa_cancel_pending' ); ?>
+							<?php submit_button( __( 'Cancel setup / go back (nothing is enabled)', 'ab-security-shield' ), 'secondary', 'submit', false ); ?>
+							<p class="description"><?php echo esc_html__( 'Cancelling deletes this setup key, so the QR code above can never be used later. You can start again any time.', 'ab-security-shield' ); ?></p>
 						</form>
 					<?php else : ?>
 						<p><?php echo esc_html__( 'Not enabled. Protect this account with a code from an authenticator app in addition to your password.', 'ab-security-shield' ); ?></p>
@@ -371,6 +410,67 @@ class TwoFactorProfile {
 		}
 
 		$this->render_recovery_codes( $codes );
+	}
+
+	/**
+	 * Cancel a pending (unconfirmed) enrolment — the
+	 * "go back" path from the scan-the-QR step. Deletes
+	 * the pending secret; enrolled factors untouched.
+	 *
+	 * @return void
+	 */
+	public function handle_cancel_pending() {
+		$this->require_login();
+		check_admin_referer( 'abss_2fa_cancel_pending' );
+		( new TwoFactor() )->cancel_pending_enrolment( get_current_user_id() );
+		$this->redirect_profile( 'pending_cancelled' );
+	}
+
+	/**
+	 * Escape hatch from forced enrolment: an administrator
+	 * who turned on "require two-factor for administrators"
+	 * before enrolling can turn the requirement back off
+	 * from the profile screen they are redirected to,
+	 * instead of being trapped outside Settings. Requires
+	 * manage_options, the current password (step-up,
+	 * rate-limited and failure-logged) and the explicit
+	 * confirmation box. Only the requirement is switched
+	 * off; TOTP/passkey features and enrolments stay.
+	 *
+	 * @return void
+	 */
+	public function handle_turn_off_requirement() {
+		$this->require_login();
+		check_admin_referer( 'abss_2fa_turn_off_requirement' );
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_die( esc_html__( 'You do not have permission to do this.', 'ab-security-shield' ) );
+		}
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- Nonce verified above.
+		$confirmed = isset( $_POST['abss_confirm_turn_off'] ) ? sanitize_key( wp_unslash( $_POST['abss_confirm_turn_off'] ) ) : '';
+		if ( '1' !== $confirmed || ! $this->verify_step_up( 'turn_off_requirement', false ) ) {
+			$this->redirect_profile( 'step_up_error' );
+		}
+		Settings::update( array( 'two_factor_require_admins' => false ) );
+		try {
+			$user  = get_userdata( get_current_user_id() );
+			$login = $user ? $user->user_login : (string) get_current_user_id();
+			( new ActivityLog() )->log(
+				'settings_changed',
+				sprintf(
+					/* translators: %s: administrator username. */
+					__( 'Administrator %s turned off the two-factor requirement for administrators from the profile screen.', 'ab-security-shield' ),
+					$login
+				),
+				array(
+					'user_id'    => get_current_user_id(),
+					'user_login' => $login,
+				)
+			);
+		} catch ( \Throwable $e ) {
+			// Logging must never block the escape hatch.
+			unset( $e );
+		}
+		$this->redirect_profile( 'requirement_off' );
 	}
 
 	/**
@@ -608,7 +708,15 @@ class TwoFactorProfile {
 										<?php else : ?>
 											<?php $this->render_cross_user_fields( __( 'I confirm I want to remove this user\'s passkey.', 'ab-security-shield' ) ); ?>
 										<?php endif; ?>
-										<?php submit_button( __( 'Remove passkey', 'ab-security-shield' ), 'secondary small', 'submit', false ); ?>
+										<?php
+										submit_button(
+											__( 'Remove passkey', 'ab-security-shield' ),
+											'secondary small abss-confirm',
+											'submit',
+											false,
+											array( 'data-confirm' => __( 'Remove this passkey? It will no longer work at sign-in.', 'ab-security-shield' ) )
+										);
+										?>
 									</form>
 								<?php endif; ?>
 							</td>

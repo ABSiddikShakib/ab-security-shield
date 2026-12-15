@@ -62,6 +62,7 @@ $abss_uninstall_options = array(
 	'abss_backup_state',
 	'abss_backup_lock',
 	'abss_setup_wizard',
+	'abss_settings_undo',
 	'abss_license',
 );
 

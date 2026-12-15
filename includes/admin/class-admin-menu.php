@@ -22,6 +22,7 @@
 namespace ABSecurityShield\Admin;
 
 use ABSecurityShield\Settings;
+use ABSecurityShield\SettingsUndo;
 
 defined( 'ABSPATH' ) || exit;
 
@@ -202,6 +203,7 @@ class AdminMenu {
 		add_action( 'admin_init', array( $this->settings_page, 'register_settings' ) );
 		add_action( 'admin_enqueue_scripts', array( $this, 'enqueue_assets' ) );
 		add_action( 'admin_post_abss_reset_settings', array( $this, 'handle_reset_settings' ) );
+		add_action( 'admin_post_abss_settings_undo', array( $this->settings_page, 'handle_settings_undo' ) );
 		add_action( 'admin_post_abss_unlock_login', array( $this->lockouts_page, 'handle_unlock' ) );
 		add_action( 'admin_post_abss_waf_add_exclusion', array( $this->settings_page, 'handle_add_exclusion' ) );
 		add_action( 'admin_post_abss_waf_remove_exclusion', array( $this->settings_page, 'handle_remove_exclusion' ) );
@@ -762,6 +764,13 @@ class AdminMenu {
 
 		check_admin_referer( 'abss_reset_settings' );
 
+		// Snapshot first so the reset itself can be undone
+		// (secret keys are excluded and stay cleared).
+		SettingsUndo::capture(
+			__( 'Reset to safe defaults', 'ab-security-shield' ),
+			Settings::all(),
+			Settings::defaults()
+		);
 		Settings::reset_defaults();
 
 		wp_safe_redirect(

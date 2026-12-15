@@ -4,7 +4,7 @@ Tags: security, firewall, waf, login protection, hardening
 Requires at least: 6.5
 Tested up to: 7.2
 Requires PHP: 8.1
-Stable tag: 2.4.3
+Stable tag: 2.4.4
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -169,6 +169,9 @@ Optional online license check (off by default; only if the owner enables it and 
 
 == Upgrade Notice ==
 
+= 2.4.4 =
+Back/Undo everywhere: wizard steps and settings saves can be undone to the exact previous values; pending 2FA setup can be cancelled; admins who enabled the 2FA requirement before enrolling can turn it back off from their profile (password + confirmation). Settings preserved.
+
 = 2.4.3 =
 QA fixes: no more malware false positives on SQLite installs; narrow WAF exclusions work for GET; WP-CLI/loopback no longer rate-limited; faster vulnerability checks; consistent finding counts. Settings preserved.
 
@@ -212,6 +215,11 @@ Adds bot protection / CAPTCHA for login, registration, lost-password, comment an
 Atomic rate limits, signed rule/threat feeds (off, no built-in endpoint), watchdog, TOTP replay table, passkeys as 2FA after password. Back up first; new tables are created automatically, settings preserved.
 
 == Changelog ==
+
+= 2.4.4 =
+* Fixed: no way back after selecting two-factor/passkeys. Every setup-wizard step now snapshots the exact pre-step settings: after applying you get Undo (restores those values) and Back/Change on the next step, on the step itself and in the finish summary; skipped steps can be revisited. Snapshots are signed, expire after 7 days and never contain secret keys.
+* Added: settings saves (and reset-to-defaults) record a signed, one-hour undo snapshot; the settings screen offers "Undo last change" restoring the exact previous values (secrets excluded and never resurrected).
+* Fixed: pending authenticator setup can be cancelled (setup key deleted); an administrator redirected to enrol can turn the administrator requirement back off from the profile screen with current password + confirmation instead of being trapped outside Settings. Disable/remove actions ask for confirmation.
 
 = 2.4.3 =
 * Fixed: malware scan no longer flags SQLite-integration files (database directory, upgrade/index.php) or Akismet/SQLite-driver code on clean installs; finding counts include checksum-modified files in every view, so hub health clears on a clean scan.
