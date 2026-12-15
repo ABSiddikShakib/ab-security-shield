@@ -43,8 +43,6 @@ class SessionsPage {
 		$status = isset( $_GET['abss-sessions-revoked'] ) ? 'revoked' : ( isset( $_GET['abss-device-trusted'] ) ? 'trusted' : ( isset( $_GET['abss-trusted-devices-revoked'] ) ? 'untrusted' : '' ) );
 
 		?>
-		<div class="wrap abss-wrap">
-			<h1><?php echo esc_html__( 'Sessions', 'ab-security-shield' ); ?></h1>
 			<p><?php echo esc_html__( 'Active login sessions (first 100 users with sessions). Force-logging out a user destroys all of their sessions on every device. Password resets, password changes and role changes already revoke other sessions automatically. Trusted devices only suppress suspicious-login alerts — they never bypass password or two-factor checks. Passkeys are managed from the profile screen of each user.', 'ab-security-shield' ); ?></p>
 
 			<?php if ( '' !== $status ) : ?>
@@ -61,7 +59,8 @@ class SessionsPage {
 				</p></div>
 			<?php endif; ?>
 
-			<h2><?php echo esc_html__( 'Your trusted devices', 'ab-security-shield' ); ?></h2>
+			<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui helpers return fully escaped markup. ?>
+			<?php echo Ui::card_open( __( 'Your trusted devices', 'ab-security-shield' ) ); ?>
 			<p>
 				<?php
 				/* translators: 1: trusted device count, 2: whether this browser is trusted. */
@@ -73,23 +72,27 @@ class SessionsPage {
 				<?php wp_nonce_field( 'abss_trust_device' ); ?>
 				<?php submit_button( __( 'Trust this browser', 'ab-security-shield' ), 'secondary', 'submit', false ); ?>
 			</form>
-			<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="display:inline-block;">
+			<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="display:inline-block;" onsubmit="return confirm('<?php echo esc_js( __( 'Revoke your trusted devices? Those browsers will trigger suspicious-login alerts again.', 'ab-security-shield' ) ); ?>');">
 				<input type="hidden" name="action" value="abss_revoke_trusted_devices" />
 				<input type="hidden" name="abss_user_id" value="<?php echo esc_attr( (string) $current ); ?>" />
 				<?php wp_nonce_field( 'abss_revoke_trusted_devices' ); ?>
 				<?php submit_button( __( 'Revoke my trusted devices', 'ab-security-shield' ), 'secondary', 'submit', false ); ?>
 			</form>
-			<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="display:inline-block;">
+			<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="display:inline-block;" onsubmit="return confirm('<?php echo esc_js( __( 'Log out your other devices? They will need to sign in again; this browser stays signed in.', 'ab-security-shield' ) ); ?>');">
 				<input type="hidden" name="action" value="abss_force_logout_own" />
 				<?php wp_nonce_field( 'abss_force_logout_own' ); ?>
 				<?php submit_button( __( 'Log out my other devices', 'ab-security-shield' ), 'secondary', 'submit', false ); ?>
 			</form>
 
-			<h2><?php echo esc_html__( 'All sessions', 'ab-security-shield' ); ?></h2>
+			<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Static markup. ?>
+			<?php echo Ui::card_close(); ?>
+			<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui helpers return fully escaped markup. ?>
+			<?php echo Ui::card_open( __( 'All sessions', 'ab-security-shield' ) ); ?>
 			<?php if ( empty( $visible ) ) : ?>
 				<p><?php echo esc_html__( 'No active sessions found.', 'ab-security-shield' ); ?></p>
 			<?php else : ?>
-				<table class="widefat striped">
+				<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui table wrapper is static markup. ?>
+				<?php echo Ui::table_open(); ?>
 					<thead><tr>
 						<th scope="col"><?php echo esc_html__( 'User', 'ab-security-shield' ); ?></th>
 						<th scope="col"><?php echo esc_html__( 'Session', 'ab-security-shield' ); ?></th>
@@ -107,7 +110,13 @@ class SessionsPage {
 						?>
 						<?php foreach ( $sessions as $session ) : ?>
 							<tr>
-								<td><?php echo esc_html( $login . ' (#' . (int) $user_id . ')' ); ?></td>
+								<td>
+									<?php echo esc_html( $login . ' (#' . (int) $user_id . ')' ); ?>
+									<?php if ( (int) $user_id === $current ) : ?>
+										<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui::pill() escapes its label. ?>
+										<?php echo Ui::pill( __( 'You', 'ab-security-shield' ), 'info' ); ?>
+									<?php endif; ?>
+								</td>
 								<td><code><?php echo esc_html( (string) $session['fingerprint'] ); ?></code></td>
 								<td><?php echo esc_html( $session['login'] ? $this->format_time( (int) $session['login'] ) : '—' ); ?></td>
 								<td><?php echo esc_html( $session['expiration'] ? $this->format_time( (int) $session['expiration'] ) : '—' ); ?></td>
@@ -120,7 +129,7 @@ class SessionsPage {
 										<?php wp_nonce_field( 'abss_force_logout_user' ); ?>
 										<?php submit_button( __( 'Force logout', 'ab-security-shield' ), 'secondary small', 'submit', false ); ?>
 									</form>
-									<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
+									<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" onsubmit="return confirm('<?php echo esc_js( __( 'Revoke this user’s trusted devices? Suspicious-login alerts resume immediately.', 'ab-security-shield' ) ); ?>');">
 										<input type="hidden" name="action" value="abss_revoke_trusted_devices" />
 										<input type="hidden" name="abss_user_id" value="<?php echo esc_attr( (string) (int) $user_id ); ?>" />
 										<?php wp_nonce_field( 'abss_revoke_trusted_devices' ); ?>
@@ -131,16 +140,21 @@ class SessionsPage {
 						<?php endforeach; ?>
 					<?php endforeach; ?>
 					</tbody>
-				</table>
+				<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui table wrapper is static markup. ?>
+				<?php echo Ui::table_close(); ?>
 			<?php endif; ?>
+			<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Static markup. ?>
+			<?php echo Ui::card_close(); ?>
 
-			<h2><?php echo esc_html__( 'Incident response', 'ab-security-shield' ); ?></h2>
+			<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui helpers return fully escaped markup. ?>
+			<?php echo Ui::card_open( __( 'Incident response', 'ab-security-shield' ) ); ?>
 			<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" onsubmit="return confirm('<?php echo esc_js( __( 'Force-logout EVERY user except your current session? Everyone else will need to sign in again.', 'ab-security-shield' ) ); ?>');">
 				<input type="hidden" name="action" value="abss_force_logout_all" />
 				<?php wp_nonce_field( 'abss_force_logout_all' ); ?>
 				<?php submit_button( __( 'Force-logout all users (keep my session)', 'ab-security-shield' ), 'delete', 'submit', false ); ?>
 			</form>
-		</div>
+			<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Static markup. ?>
+			<?php echo Ui::card_close(); ?>
 		<?php
 	}
 

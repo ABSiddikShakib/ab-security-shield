@@ -61,6 +61,7 @@ class TwoFactorProfile {
 		$passkeys_enabled = $two_factor->passkeys_enabled();
 		$credentials      = $passkeys_enabled ? ( new WebAuthn() )->credentials_for_user( $user->ID ) : array();
 		?>
+		<div class="abss-wrap abss-profile">
 		<h2><?php echo esc_html__( 'Two-Factor Authentication', 'ab-security-shield' ); ?></h2>
 
 		<?php
@@ -87,13 +88,19 @@ class TwoFactorProfile {
 		<?php endif; ?>
 
 		<?php if ( $two_factor->is_enabled() ) : ?>
+			<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui helpers return fully escaped markup. ?>
+			<?php echo Ui::card_open( __( 'Authenticator app (TOTP)', 'ab-security-shield' ), '', 3 ); ?>
+			<?php if ( $is_self ) : ?>
+				<?php $this->render_totp_wizard( $enrolled, $pending ); ?>
+			<?php endif; ?>
 		<table class="form-table" role="presentation">
 			<tr>
 				<th><?php echo esc_html__( 'Status', 'ab-security-shield' ); ?></th>
 				<td>
 					<?php if ( $enrolled ) : ?>
 						<p>
-							<strong><?php echo esc_html__( 'Enabled.', 'ab-security-shield' ); ?></strong>
+							<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui::pill() escapes its label. ?>
+							<?php echo Ui::pill( __( 'Enabled', 'ab-security-shield' ), 'ok' ); ?>
 							<?php
 							echo esc_html(
 								sprintf(
@@ -182,11 +189,47 @@ class TwoFactorProfile {
 				</td>
 			</tr>
 		</table>
+			<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Static markup. ?>
+			<?php echo Ui::card_close(); ?>
 		<?php endif; ?>
 		<?php
 		if ( $passkeys_enabled ) {
 			$this->render_passkey_section( $user, $is_self, $credentials );
 		}
+		?>
+		</div>
+		<?php
+	}
+
+	/**
+	 * TOTP enrolment wizard steps (presentation only; the
+	 * forms below keep their handlers and nonces).
+	 *
+	 * @param bool   $enrolled Already enrolled.
+	 * @param string $pending  Pending setup secret, if any.
+	 * @return void
+	 */
+	private function render_totp_wizard( $enrolled, $pending ) {
+		$steps = array(
+			array(
+				'label'  => __( 'Start with your current password', 'ab-security-shield' ),
+				'state'  => $enrolled || '' !== $pending ? 'done' : 'current',
+				'detail' => __( 'Step 1 of 3', 'ab-security-shield' ),
+			),
+			array(
+				'label'  => __( 'Scan the QR code or enter the setup key', 'ab-security-shield' ),
+				'state'  => $enrolled ? 'done' : ( '' !== $pending ? 'current' : 'pending' ),
+				'detail' => __( 'Step 2 of 3', 'ab-security-shield' ),
+			),
+			array(
+				'label'  => __( 'Confirm the code and save recovery codes', 'ab-security-shield' ),
+				'state'  => $enrolled ? 'done' : 'pending',
+				'detail' => $enrolled ? __( 'Enrolled', 'ab-security-shield' ) : __( 'Step 3 of 3', 'ab-security-shield' ),
+			),
+		);
+		$html  = Ui::steps( $steps, __( 'Two-factor setup progress', 'ab-security-shield' ) );
+		// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui::steps() escapes labels and details.
+		echo $html;
 	}
 
 	/**
@@ -312,7 +355,12 @@ class TwoFactorProfile {
 	private function render_passkey_section( $user, $is_self, array $credentials ) {
 		$webauthn = new WebAuthn();
 		?>
-		<h3><?php echo esc_html__( 'Passkeys', 'ab-security-shield' ); ?></h3>
+		<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui helpers return fully escaped markup. ?>
+		<?php echo Ui::card_open( __( 'Passkeys', 'ab-security-shield' ), '', 3 ); ?>
+		<p>
+			<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui::pill() escapes its label. ?>
+			<?php echo Ui::pill( sprintf( /* translators: %d: registered passkey count. */ __( '%d registered', 'ab-security-shield' ), count( $credentials ) ), empty( $credentials ) ? 'neutral' : 'ok' ); ?>
+		</p>
 		<p><?php echo esc_html__( 'A passkey satisfies the two-factor check after your password; it does not replace your password. Registering or removing a passkey signs out your other sessions.', 'ab-security-shield' ); ?></p>
 
 		<?php if ( ! $webauthn->is_secure_context() ) : ?>
@@ -324,7 +372,8 @@ class TwoFactorProfile {
 		<?php if ( empty( $credentials ) ) : ?>
 			<p><?php echo esc_html__( 'No passkeys registered for this account.', 'ab-security-shield' ); ?></p>
 		<?php else : ?>
-			<table class="widefat striped" style="max-width:760px;">
+			<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui table wrapper is static markup. ?>
+			<?php echo Ui::table_open(); ?>
 				<thead>
 					<tr>
 						<th scope="col"><?php echo esc_html__( 'Label', 'ab-security-shield' ); ?></th>
@@ -366,7 +415,8 @@ class TwoFactorProfile {
 						</tr>
 					<?php endforeach; ?>
 				</tbody>
-			</table>
+			<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui table wrapper is static markup. ?>
+			<?php echo Ui::table_close(); ?>
 		<?php endif; ?>
 
 		<?php if ( $is_self && $webauthn->is_secure_context() ) : ?>
@@ -430,6 +480,8 @@ class TwoFactorProfile {
 				<?php submit_button( __( 'Regenerate recovery codes', 'ab-security-shield' ), 'secondary', 'submit', false ); ?>
 			</form>
 		<?php endif; ?>
+		<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Static markup. ?>
+		<?php echo Ui::card_close(); ?>
 		<?php
 	}
 

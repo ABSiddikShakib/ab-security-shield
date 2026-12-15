@@ -811,21 +811,21 @@ class SetupWizard {
 					: __( 'Two-factor is off. Enable TOTP or passkeys in settings, then enrol on your profile.', 'ab-security-shield' ),
 				'url'         => ( $settings['two_factor_enabled'] || ! empty( $settings['passkeys_enabled'] ) )
 					? admin_url( 'profile.php' )
-					: add_query_arg( array( 'page' => 'ab-security-shield-settings' ), admin_url( 'admin.php' ) ) . '#abss-section-two_factor',
+					: Admin\SettingsPage::url_for_section( 'two_factor' ),
 				'done'        => $enrolled,
 			),
 			array(
 				'id'          => 'waf_block',
 				'label'       => __( 'Switch the WAF from monitor to block', 'ab-security-shield' ),
 				'description' => __( 'After a few days in monitor mode with no false positives in the activity log, block mode rejects attack patterns.', 'ab-security-shield' ),
-				'url'         => add_query_arg( array( 'page' => 'ab-security-shield-settings' ), admin_url( 'admin.php' ) ) . '#abss-section-waf',
+				'url'         => Admin\SettingsPage::url_for_section( 'waf' ),
 				'done'        => ! empty( $settings['waf_enabled'] ) && 'block' === $settings['waf_mode'],
 			),
 			array(
 				'id'          => 'bot_block',
 				'label'       => __( 'Switch bot protection from monitor to block', 'ab-security-shield' ),
 				'description' => __( 'Review bot counters for false positives first, especially checkout, then switch to block.', 'ab-security-shield' ),
-				'url'         => add_query_arg( array( 'page' => 'ab-security-shield-settings' ), admin_url( 'admin.php' ) ) . '#abss-section-bot',
+				'url'         => Admin\SettingsPage::url_for_section( 'bot' ),
 				'done'        => ! empty( $settings['bot_protection_enabled'] ) && 'block' === $settings['bot_mode'],
 			),
 			array(
@@ -846,7 +846,7 @@ class SetupWizard {
 				'id'          => 'backup_schedule',
 				'label'       => __( 'Schedule automatic backups', 'ab-security-shield' ),
 				'description' => __( 'Daily or weekly scheduled backups with retention, so a way back always exists.', 'ab-security-shield' ),
-				'url'         => add_query_arg( array( 'page' => 'ab-security-shield-settings' ), admin_url( 'admin.php' ) ) . '#abss-section-backup',
+				'url'         => Admin\SettingsPage::url_for_section( 'backup' ),
 				'done'        => 'off' !== $settings['backup_schedule'],
 			),
 		);

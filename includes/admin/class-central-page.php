@@ -480,22 +480,41 @@ class CentralPage {
 				</div>
 			<?php endif; ?>
 
-			<h2><?php echo esc_html__( 'Role on this site', 'ab-security-shield' ); ?></h2>
+			<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui helpers return fully escaped markup. ?>
+			<?php echo Ui::card_open( __( 'Role on this site', 'ab-security-shield' ) ); ?>
+			<div class="notice notice-warning inline abss-boundary-callout">
+				<p>
+					<strong><?php echo esc_html__( 'Trust boundary:', 'ab-security-shield' ); ?></strong>
+					<?php echo esc_html__( 'a paired hub is highly privileged — it can read status counts, push settings and trigger scans on agent sites. Secrets (API keys, CAPTCHA/feed secrets) and central-management settings are never pushed. Protect the hub site accordingly, use HTTPS everywhere, and revoke pairing on the agent if a hub is retired or compromised.', 'ab-security-shield' ); ?>
+				</p>
+			</div>
 			<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
 				<input type="hidden" name="action" value="abss_central_role" />
 				<?php wp_nonce_field( 'abss_central_role' ); ?>
+				<?php
+				$role_cards = Ui::radio_cards(
+					'central_role',
+					array(
+						'standalone' => array(
+							'label'       => __( 'Standalone (default)', 'ab-security-shield' ),
+							'description' => __( 'No central management. This site manages itself; nothing is shared.', 'ab-security-shield' ),
+						),
+						'agent'      => array(
+							'label'       => __( 'Agent', 'ab-security-shield' ),
+							'description' => __( 'Client site managed by a hub. Pair with a one-time code; revoke any time.', 'ab-security-shield' ),
+						),
+						'hub'        => array(
+							'label'       => __( 'Hub', 'ab-security-shield' ),
+							'description' => __( 'Dashboard for client sites. Highly privileged — protect this site.', 'ab-security-shield' ),
+						),
+					),
+					$role,
+					__( 'Central role', 'ab-security-shield' )
+				);
+				// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui::radio_cards() escapes labels and values.
+				echo $role_cards;
+				?>
 				<table class="form-table" role="presentation">
-					<tr>
-						<th scope="row"><label for="abss-central-role"><?php echo esc_html__( 'Central role', 'ab-security-shield' ); ?></label></th>
-						<td>
-							<select id="abss-central-role" name="central_role">
-								<option value="standalone" <?php selected( $role, 'standalone' ); ?>><?php echo esc_html__( 'Standalone (default)', 'ab-security-shield' ); ?></option>
-								<option value="agent" <?php selected( $role, 'agent' ); ?>><?php echo esc_html__( 'Agent (client site, managed by a hub)', 'ab-security-shield' ); ?></option>
-								<option value="hub" <?php selected( $role, 'hub' ); ?>><?php echo esc_html__( 'Hub (dashboard for client sites)', 'ab-security-shield' ); ?></option>
-							</select>
-							<p class="description"><?php echo esc_html__( 'Warning: a paired hub is highly privileged — it can push settings to agent sites. Protect the hub site accordingly, use HTTPS everywhere, and revoke pairing on the agent if a hub is retired or compromised.', 'ab-security-shield' ); ?></p>
-						</td>
-					</tr>
 					<tr>
 						<th scope="row"><?php echo esc_html__( 'Hub options', 'ab-security-shield' ); ?></th>
 						<td>
@@ -512,6 +531,8 @@ class CentralPage {
 				</table>
 				<?php submit_button( __( 'Save role', 'ab-security-shield' ) ); ?>
 			</form>
+			<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Static markup. ?>
+			<?php echo Ui::card_close(); ?>
 
 			<?php
 			if ( 'agent' === $role ) {
@@ -533,7 +554,25 @@ class CentralPage {
 		$state  = $this->central->agent_state();
 		$paired = $this->central->agent_is_paired();
 		?>
-		<h2><?php echo esc_html__( 'Agent (this client site)', 'ab-security-shield' ); ?></h2>
+		<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui helpers return fully escaped markup. ?>
+		<?php echo Ui::card_open( __( 'Agent (this client site)', 'ab-security-shield' ) ); ?>
+		<p>
+			<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui::pill() escapes its label. ?>
+			<?php echo Ui::pill( $paired ? __( 'Paired', 'ab-security-shield' ) : __( 'Not paired', 'ab-security-shield' ), $paired ? 'ok' : 'warn' ); ?>
+		</p>
+		<?php if ( isset( $state['pairing_expires_at'] ) && (int) $state['pairing_expires_at'] > time() ) : ?>
+			<p class="abss-countdown" data-abss-countdown data-expires="<?php echo esc_attr( (string) (int) $state['pairing_expires_at'] ); ?>">
+				<?php
+				echo esc_html(
+					sprintf(
+						/* translators: %s: human-readable duration. */
+						__( 'A pairing code is active and expires in %s. Add this site on the hub before it expires; the code itself is shown only once, when generated.', 'ab-security-shield' ),
+						human_time_diff( time(), (int) $state['pairing_expires_at'] )
+					)
+				);
+				?>
+			</p>
+		<?php endif; ?>
 		<?php if ( $paired ) : ?>
 			<p>
 				<?php
@@ -571,6 +610,8 @@ class CentralPage {
 				<?php submit_button( __( 'Revoke hub', 'ab-security-shield' ), 'secondary', 'submit', false ); ?>
 			</form>
 		<?php endif; ?>
+		<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Static markup. ?>
+		<?php echo Ui::card_close(); ?>
 		<?php
 	}
 
@@ -589,9 +630,8 @@ class CentralPage {
 		$detail_id = isset( $_GET['site'] ) ? (int) $_GET['site'] : 0;
 		$detail    = $detail_id > 0 ? $this->central->get_site( $detail_id ) : null;
 		?>
-		<h2><?php echo esc_html__( 'Hub (client sites)', 'ab-security-shield' ); ?></h2>
-
-		<h3><?php echo esc_html__( 'Add a client site', 'ab-security-shield' ); ?></h3>
+		<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui helpers return fully escaped markup. ?>
+		<?php echo Ui::card_open( __( 'Add a client site', 'ab-security-shield' ) ); ?>
 		<p><?php echo esc_html__( 'On the client site set the role to Agent and generate a pairing code, then enter its URL and the code here. Remote sites must be public HTTPS.', 'ab-security-shield' ); ?></p>
 		<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
 			<input type="hidden" name="action" value="abss_central_add_site" />
@@ -612,15 +652,19 @@ class CentralPage {
 			</table>
 			<?php submit_button( __( 'Pair and add site', 'ab-security-shield' ) ); ?>
 		</form>
+		<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Static markup. ?>
+		<?php echo Ui::card_close(); ?>
 
-		<h3><?php echo esc_html__( 'Client sites', 'ab-security-shield' ); ?></h3>
+		<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui helpers return fully escaped markup. ?>
+		<?php echo Ui::card_open( __( 'Client sites', 'ab-security-shield' ) ); ?>
 		<?php if ( empty( $sites ) ) : ?>
 			<p><?php echo esc_html__( 'No client sites yet.', 'ab-security-shield' ); ?></p>
 		<?php else : ?>
 			<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
 				<input type="hidden" name="action" value="abss_central_bulk" />
 				<?php wp_nonce_field( 'abss_central_bulk' ); ?>
-				<table class="widefat striped">
+				<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui table wrapper is static markup. ?>
+				<?php echo Ui::table_open(); ?>
 					<thead>
 						<tr>
 							<th scope="col"><?php echo esc_html__( 'Select', 'ab-security-shield' ); ?></th>
@@ -631,7 +675,7 @@ class CentralPage {
 							<th scope="col"><?php echo esc_html__( 'Vulnerable', 'ab-security-shield' ); ?></th>
 							<th scope="col"><?php echo esc_html__( 'Lockouts 24h', 'ab-security-shield' ); ?></th>
 							<th scope="col"><?php echo esc_html__( 'Last malware scan', 'ab-security-shield' ); ?></th>
-							<th scope="col"><?php echo esc_html__( 'Last seen', 'ab-security-shield' ); ?></th>
+							<th scope="col"><?php echo esc_html__( 'Last sync (seen)', 'ab-security-shield' ); ?></th>
 							<th scope="col"><?php echo esc_html__( 'Actions', 'ab-security-shield' ); ?></th>
 						</tr>
 					</thead>
@@ -656,7 +700,7 @@ class CentralPage {
 						);
 						?>
 						<tr>
-							<td><input type="checkbox" name="abss_site_ids[]" value="<?php echo esc_attr( (string) $site['id'] ); ?>" /></td>
+							<td><input type="checkbox" name="abss_site_ids[]" value="<?php echo esc_attr( (string) $site['id'] ); ?>" aria-label="<?php echo esc_attr( sprintf( /* translators: %s: site name. */ __( 'Select %s', 'ab-security-shield' ), $site['name'] ) ); ?>" /></td>
 							<td>
 								<strong><?php echo esc_html( $site['name'] ); ?></strong><br />
 								<a href="<?php echo esc_url( $site['site_url'] ); ?>"><?php echo esc_html( $site['site_url'] ); ?></a><br />
@@ -665,27 +709,51 @@ class CentralPage {
 									<br /><span class="description"><?php echo esc_html( sprintf( /* translators: %s: error code. */ __( 'Last error: %s', 'ab-security-shield' ), $site['last_error'] ) ); ?></span>
 								<?php endif; ?>
 							</td>
-							<td><strong><?php echo esc_html( $this->health_label( $site['health'] ) ); ?></strong></td>
+							<td>
+								<?php
+								$health_tones = array(
+									'ok'       => 'ok',
+									'warning'  => 'warn',
+									'critical' => 'danger',
+									'offline'  => 'danger',
+									'unknown'  => 'neutral',
+								);
+								// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui::pill() escapes its label.
+								echo Ui::pill( $this->health_label( $site['health'] ), isset( $health_tones[ $site['health'] ] ) ? $health_tones[ $site['health'] ] : 'neutral' );
+								?>
+							</td>
 							<td>
 								<?php echo esc_html( '' !== $site['plugin_version'] ? $site['plugin_version'] : '—' ); ?>
 								<?php if ( $outdated ) : ?>
-									<br /><span class="description"><?php echo esc_html__( 'outdated', 'ab-security-shield' ); ?></span>
+									<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui::pill() escapes its label. ?>
+									<?php echo Ui::pill( __( 'Outdated', 'ab-security-shield' ), 'warn' ); ?>
 								<?php endif; ?>
 							</td>
-							<td><?php echo esc_html( ( isset( $counts['critical'] ) ? (int) $counts['critical'] : 0 ) . ' / ' . ( isset( $counts['high'] ) ? (int) $counts['high'] : 0 ) ); ?></td>
-							<td><?php echo esc_html( (string) $vuln ); ?></td>
+							<td>
+								<?php
+								$crit = isset( $counts['critical'] ) ? (int) $counts['critical'] : 0;
+								$high = isset( $counts['high'] ) ? (int) $counts['high'] : 0;
+								// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui::pill() escapes its label.
+								echo Ui::pill( $crit . ' / ' . $high, $crit > 0 ? 'danger' : ( $high > 0 ? 'warn' : 'ok' ) );
+								?>
+							</td>
+							<td>
+								<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui::pill() escapes its label. ?>
+								<?php echo Ui::pill( (string) $vuln, $vuln > 0 ? 'danger' : 'ok' ); ?>
+							</td>
 							<td><?php echo esc_html( (string) ( isset( $status['lockouts_24h'] ) ? (int) $status['lockouts_24h'] : 0 ) ); ?></td>
 							<td><?php echo esc_html( $this->format_time( $scan_at ) ); ?></td>
 							<td><?php echo esc_html( $this->format_time( $site['last_seen_at'] ) ); ?></td>
 							<td>
 								<button type="submit" class="button button-small" name="abss_bulk_action" value="refresh:<?php echo esc_attr( (string) $site['id'] ); ?>"><?php echo esc_html__( 'Refresh', 'ab-security-shield' ); ?></button>
 								<button type="submit" class="button button-small" name="abss_bulk_action" value="scan:<?php echo esc_attr( (string) $site['id'] ); ?>"><?php echo esc_html__( 'Scan', 'ab-security-shield' ); ?></button>
-								<button type="submit" class="button button-small" name="abss_bulk_action" value="remove:<?php echo esc_attr( (string) $site['id'] ); ?>"><?php echo esc_html__( 'Remove', 'ab-security-shield' ); ?></button>
+								<button type="submit" class="button button-small abss-confirm" name="abss_bulk_action" value="remove:<?php echo esc_attr( (string) $site['id'] ); ?>" data-confirm="<?php echo esc_attr__( 'Remove this site from the hub? Tick Confirm removal below as well. The client site itself is not changed.', 'ab-security-shield' ); ?>"><?php echo esc_html__( 'Remove', 'ab-security-shield' ); ?></button>
 							</td>
 						</tr>
 					<?php endforeach; ?>
 					</tbody>
-				</table>
+				<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui table wrapper is static markup. ?>
+				<?php echo Ui::table_close(); ?>
 
 				<p>
 					<label for="abss-push-source"><?php echo esc_html__( 'Push settings from:', 'ab-security-shield' ); ?></label>
@@ -697,7 +765,7 @@ class CentralPage {
 							</option>
 						<?php endforeach; ?>
 					</select>
-					<button type="submit" class="button" name="abss_bulk_action" value="push"><?php echo esc_html__( 'Push to selected', 'ab-security-shield' ); ?></button>
+					<button type="submit" class="button abss-confirm" name="abss_bulk_action" value="push" data-confirm="<?php echo esc_attr__( 'Push these settings to every selected site? Their current settings will be replaced (secrets and central settings are never pushed).', 'ab-security-shield' ); ?>"><?php echo esc_html__( 'Push to selected', 'ab-security-shield' ); ?></button>
 				</p>
 				<p>
 					<label for="abss-scan-type"><?php echo esc_html__( 'Scan type:', 'ab-security-shield' ); ?></label>
@@ -705,7 +773,7 @@ class CentralPage {
 						<option value="malware"><?php echo esc_html__( 'Malware scan', 'ab-security-shield' ); ?></option>
 						<option value="integrity"><?php echo esc_html__( 'File integrity scan', 'ab-security-shield' ); ?></option>
 					</select>
-					<button type="submit" class="button" name="abss_bulk_action" value="scan"><?php echo esc_html__( 'Trigger scan on selected', 'ab-security-shield' ); ?></button>
+					<button type="submit" class="button abss-confirm" name="abss_bulk_action" value="scan" data-confirm="<?php echo esc_attr__( 'Trigger this scan on every selected site now?', 'ab-security-shield' ); ?>"><?php echo esc_html__( 'Trigger scan on selected', 'ab-security-shield' ); ?></button>
 					<button type="submit" class="button" name="abss_bulk_action" value="refresh_all"><?php echo esc_html__( 'Refresh all', 'ab-security-shield' ); ?></button>
 					<label style="margin-left:12px;">
 						<input type="checkbox" name="abss_confirm_remove" value="1" />
@@ -715,6 +783,8 @@ class CentralPage {
 				<p class="description"><?php echo esc_html__( 'Status refreshes hourly in the background. Pushing settings never sends secrets (API keys, CAPTCHA/feed secrets) or central-management settings; client sites keep their own.', 'ab-security-shield' ); ?></p>
 			</form>
 		<?php endif; ?>
+		<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Static markup. ?>
+		<?php echo Ui::card_close(); ?>
 
 		<?php if ( null !== $detail ) : ?>
 			<h3>
@@ -731,7 +801,8 @@ class CentralPage {
 			<?php $this->render_site_detail( $detail ); ?>
 		<?php endif; ?>
 
-		<h3><?php echo esc_html__( 'Settings profiles', 'ab-security-shield' ); ?></h3>
+		<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui helpers return fully escaped markup. ?>
+		<?php echo Ui::card_open( __( 'Settings profiles', 'ab-security-shield' ) ); ?>
 		<?php if ( empty( $profiles ) ) : ?>
 			<p><?php echo esc_html__( 'No profiles yet. Save the hub\'s current settings as a profile, then push it to selected sites above.', 'ab-security-shield' ); ?></p>
 		<?php else : ?>
@@ -758,7 +829,10 @@ class CentralPage {
 			<?php submit_button( __( 'Save current settings as profile', 'ab-security-shield' ), 'secondary', 'submit', false ); ?>
 		</form>
 
-		<h3><?php echo esc_html__( 'Recent hub actions', 'ab-security-shield' ); ?></h3>
+		<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Static markup. ?>
+		<?php echo Ui::card_close(); ?>
+		<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui helpers return fully escaped markup. ?>
+		<?php echo Ui::card_open( __( 'Recent hub actions', 'ab-security-shield' ) ); ?>
 		<?php
 		$events = ( new ActivityLog() )->get_events( 1, 10, 'central_hub_action' );
 		if ( empty( $events ) ) {
@@ -776,6 +850,8 @@ class CentralPage {
 			}
 			echo '</ul>';
 		}
+		// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Static markup.
+		echo Ui::card_close();
 	}
 
 	/**
@@ -812,12 +888,14 @@ class CentralPage {
 			__( 'Last checked', 'ab-security-shield' )     => $this->format_time( $site['last_checked_at'] ),
 			__( 'Last error', 'ab-security-shield' )       => $site['last_error'],
 		);
-		echo '<table class="widefat striped"><tbody>';
+		// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui table wrapper is static markup.
+		echo Ui::table_open() . '<tbody>';
 		foreach ( $rows as $label => $value ) {
 			echo '<tr><th scope="row">' . esc_html( $label ) . '</th><td>'
 				. esc_html( '' !== (string) $value ? (string) $value : '—' ) . '</td></tr>';
 		}
-		echo '</tbody></table>';
+		// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui table wrapper is static markup.
+		echo '</tbody>' . Ui::table_close();
 		echo '<p class="description">'
 			. esc_html__( 'Counts only: finding details, file paths and visitor IPs never leave the client site. Review findings on the client site itself.', 'ab-security-shield' )
 			. '</p>';

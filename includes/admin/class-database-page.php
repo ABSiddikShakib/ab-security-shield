@@ -56,8 +56,6 @@ class DatabasePage {
 		$import_changed = isset( $_GET['abss-changed'] ) ? (int) $_GET['abss-changed'] : 0;
 
 		?>
-		<div class="wrap abss-wrap">
-			<h1><?php echo esc_html__( 'Database', 'ab-security-shield' ); ?></h1>
 
 			<p><?php echo esc_html__( 'Read-only health checks plus conservative, manual cleanup of well-defined junk: expired transients, revisions, old auto-drafts, spam/trashed comments, orphaned meta rows and oEmbed cache. Cleanup never runs automatically.', 'ab-security-shield' ); ?></p>
 
@@ -91,25 +89,56 @@ class DatabasePage {
 				</p>
 			<?php endif; ?>
 
-			<table class="widefat striped">
+			<div class="abss-grid abss-health-grid">
+				<?php foreach ( $checks as $check ) : ?>
+					<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui helpers return fully escaped markup. ?>
+					<?php echo Ui::card_open( $check['label'], 'abss-health-card', 3 ); ?>
+					<p>
+						<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui::pill() escapes its label. ?>
+						<?php echo Ui::pill( $this->status_label( $check['status'] ), 'ok' === $check['status'] ? 'ok' : ( 'warning' === $check['status'] ? 'warn' : 'info' ) ); ?>
+						<strong><?php echo esc_html( $check['display'] ); ?></strong>
+					</p>
+					<p class="description"><?php echo esc_html( $check['explanation'] ); ?></p>
+					<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Static markup. ?>
+					<?php echo Ui::card_close(); ?>
+				<?php endforeach; ?>
+			</div>
+
+			<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui helpers return fully escaped markup. ?>
+			<?php echo Ui::card_open( __( 'Manual cleanup', 'ab-security-shield' ) ); ?>
+			<p class="description"><?php echo esc_html__( 'One category per click, in capped batches. Back up first — deletions cannot be undone, and cleanup never runs automatically.', 'ab-security-shield' ); ?></p>
+			<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui table wrapper is static markup. ?>
+			<?php echo Ui::table_open(); ?>
 				<thead>
 					<tr>
-						<th scope="col"><?php echo esc_html__( 'Check', 'ab-security-shield' ); ?></th>
-						<th scope="col"><?php echo esc_html__( 'Status', 'ab-security-shield' ); ?></th>
-						<th scope="col"><?php echo esc_html__( 'Count / size', 'ab-security-shield' ); ?></th>
-						<th scope="col"><?php echo esc_html__( 'What it means', 'ab-security-shield' ); ?></th>
+						<th scope="col"><?php echo esc_html__( 'Category', 'ab-security-shield' ); ?></th>
+						<th scope="col"><?php echo esc_html__( 'Count', 'ab-security-shield' ); ?></th>
+						<th scope="col"><?php echo esc_html__( 'Batch cap per click', 'ab-security-shield' ); ?></th>
 						<th scope="col"><?php echo esc_html__( 'Cleanup', 'ab-security-shield' ); ?></th>
 					</tr>
 				</thead>
 				<tbody>
 					<?php foreach ( $checks as $check ) : ?>
+						<?php if ( '' === $check['cleanup'] ) : ?>
+							<?php continue; ?>
+						<?php endif; ?>
 						<tr>
 							<th scope="row"><?php echo esc_html( $check['label'] ); ?></th>
-							<td><?php echo esc_html( $this->status_label( $check['status'] ) ); ?></td>
 							<td><?php echo esc_html( $check['display'] ); ?></td>
-							<td><?php echo esc_html( $check['explanation'] ); ?></td>
 							<td>
-								<?php if ( '' !== $check['cleanup'] && null !== $check['count'] && $check['count'] > 0 ) : ?>
+								<?php
+								$core_api = in_array( $check['cleanup'], array( 'revisions', 'auto_drafts', 'spam_comments', 'trashed_comments' ), true );
+								echo esc_html(
+									sprintf(
+										/* translators: %d: maximum rows deleted per click. */
+										__( 'Up to %d rows', 'ab-security-shield' ),
+										$core_api ? DatabaseCheck::CORE_API_BATCH_LIMIT : DatabaseCheck::BATCH_LIMIT
+									)
+								);
+								?>
+							</td>
+							<td>
+								<?php if ( null !== $check['count'] && $check['count'] > 0 ) : ?>
 									<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
 										<input type="hidden" name="action" value="abss_database_cleanup" />
 										<input type="hidden" name="abss_category" value="<?php echo esc_attr( $check['cleanup'] ); ?>" />
@@ -123,13 +152,17 @@ class DatabasePage {
 										</button>
 									</form>
 								<?php else : ?>
-									—
+									<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui::pill() escapes its label. ?>
+									<?php echo Ui::pill( __( 'Nothing to clean', 'ab-security-shield' ), 'ok' ); ?>
 								<?php endif; ?>
 							</td>
 						</tr>
 					<?php endforeach; ?>
 				</tbody>
-			</table>
+			<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui table wrapper is static markup. ?>
+			<?php echo Ui::table_close(); ?>
+			<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Static markup. ?>
+			<?php echo Ui::card_close(); ?>
 
 			<?php if ( $just_imported ) : ?>
 				<div class="notice notice-success is-dismissible">
@@ -142,9 +175,8 @@ class DatabasePage {
 				</div>
 			<?php endif; ?>
 
-			<hr />
-
-			<h2><?php echo esc_html__( 'Settings export / import (recovery)', 'ab-security-shield' ); ?></h2>
+			<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui helpers return fully escaped markup. ?>
+			<?php echo Ui::card_open( __( 'Settings export / import (recovery)', 'ab-security-shield' ) ); ?>
 			<p><?php echo esc_html__( 'Export downloads every Security Shield setting plus a summary of scan state (status, counts, baseline metadata) as JSON, for backup or moving to another site. Secrets are never exported: the vulnerability API key, two-factor secrets and recovery codes stay on this site. Import applies settings only — scan state in the file is ignored so a clean scan can never be faked — after strict validation and a preview/confirm step. Unknown settings or an API key in the file reject the whole import.', 'ab-security-shield' ); ?></p>
 
 			<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
@@ -168,7 +200,8 @@ class DatabasePage {
 			</form>
 
 			<p class="description"><?php echo esc_html__( 'Never offered here: changing the table prefix, deleting users, deleting options other than expired transients, truncating tables, or table optimize/repair (which can lock tables on shared hosting).', 'ab-security-shield' ); ?></p>
-		</div>
+			<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Static markup. ?>
+			<?php echo Ui::card_close(); ?>
 		<?php
 	}
 
@@ -339,12 +372,15 @@ class DatabasePage {
 				<?php if ( empty( $validated['changes'] ) ) : ?>
 					<p><?php echo esc_html__( 'The imported settings are already identical to the current settings. Confirming will change nothing.', 'ab-security-shield' ); ?></p>
 				<?php else : ?>
-					<table class="widefat striped">
+					<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui helpers return fully escaped markup. ?>
+					<?php echo Ui::card_open( __( 'What will change', 'ab-security-shield' ) ); ?>
+					<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui table wrapper is static markup. ?>
+					<?php echo Ui::table_open(); ?>
 						<thead>
 							<tr>
 								<th scope="col"><?php echo esc_html__( 'Setting', 'ab-security-shield' ); ?></th>
 								<th scope="col"><?php echo esc_html__( 'Current', 'ab-security-shield' ); ?></th>
-								<th scope="col"><?php echo esc_html__( 'Imported', 'ab-security-shield' ); ?></th>
+								<th scope="col"><?php echo esc_html__( 'Incoming', 'ab-security-shield' ); ?></th>
 							</tr>
 						</thead>
 						<tbody>
@@ -356,7 +392,10 @@ class DatabasePage {
 								</tr>
 							<?php endforeach; ?>
 						</tbody>
-					</table>
+					<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui table wrapper is static markup. ?>
+					<?php echo Ui::table_close(); ?>
+					<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Static markup. ?>
+					<?php echo Ui::card_close(); ?>
 				<?php endif; ?>
 
 				<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">

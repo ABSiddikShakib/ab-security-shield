@@ -1,13 +1,13 @@
 <?php
 /**
- * Dashboard page: honest protection checklist.
+ * Dashboard page: honest protection overview.
  *
- * Login protection, hardening, activity log and file integrity
- * are active;
- * every other module shows
- * its real configured state from Settings plus the phase it
- * arrives in. Nothing claims protection is active before it is
- * built, and there is deliberately no invented "security score".
+ * Emergency-bypass banner (only when a bypass constant is
+ * actually defined), a KPI strip and module posture grid built
+ * from real settings/counters/scan state, and an action-needed
+ * panel listing real issues only. There is deliberately no
+ * invented "security score": a module that has not run says
+ * "Not yet run", and stale data says so.
  *
  * @package ABSecurityShield
  */
@@ -15,23 +15,70 @@
 namespace ABSecurityShield\Admin;
 
 use ABSecurityShield\ActivityLog;
-use ABSecurityShield\FileIntegrity;
-use ABSecurityShield\MalwareScan;
-use ABSecurityShield\EmailAlerts;
-use ABSecurityShield\VulnerabilityCheck;
-use ABSecurityShield\LoginProtection;
-use ABSecurityShield\Settings;
-use ABSecurityShield\DatabaseCheck;
-use ABSecurityShield\WeeklyReport;
-use ABSecurityShield\Waf;
+use ABSecurityShield\BotProtection;
 use ABSecurityShield\CentralManagement;
+use ABSecurityShield\DatabaseCheck;
+use ABSecurityShield\FileIntegrity;
+use ABSecurityShield\Hardening;
+use ABSecurityShield\LoginProtection;
+use ABSecurityShield\MalwareScan;
+use ABSecurityShield\Settings;
+use ABSecurityShield\VulnerabilityCheck;
+use ABSecurityShield\Waf;
+use ABSecurityShield\WeeklyReport;
 
 defined( 'ABSPATH' ) || exit;
 
 /**
- * Renders the dashboard checklist.
+ * Renders the dashboard overview.
  */
 class DashboardPage {
+
+	/**
+	 * Emergency bypass constants currently defined, if any.
+	 *
+	 * @return array<int,array{constant:string,label:string}>
+	 */
+	public static function bypassed_modules() {
+		$checks = array(
+			array(
+				'constant' => 'ABSS_DISABLE_WAF',
+				'label'    => __( 'Web application firewall', 'ab-security-shield' ),
+				'active'   => Waf::is_bypassed(),
+			),
+			array(
+				'constant' => 'ABSS_DISABLE_LOGIN_PROTECTION',
+				'label'    => __( 'Login protection and IP/country blocking', 'ab-security-shield' ),
+				'active'   => LoginProtection::is_bypassed(),
+			),
+			array(
+				'constant' => 'ABSS_DISABLE_BOT_PROTECTION',
+				'label'    => __( 'Bot protection / CAPTCHA', 'ab-security-shield' ),
+				'active'   => BotProtection::is_bypassed(),
+			),
+			array(
+				'constant' => 'ABSS_DISABLE_CSP',
+				'label'    => __( 'Content Security Policy header', 'ab-security-shield' ),
+				'active'   => Hardening::csp_is_bypassed(),
+			),
+			array(
+				'constant' => 'ABSS_DISABLE_CENTRAL',
+				'label'    => __( 'Central management', 'ab-security-shield' ),
+				'active'   => CentralManagement::is_bypassed(),
+			),
+		);
+
+		$bypassed = array();
+		foreach ( $checks as $check ) {
+			if ( $check['active'] ) {
+				$bypassed[] = array(
+					'constant' => $check['constant'],
+					'label'    => $check['label'],
+				);
+			}
+		}
+		return $bypassed;
+	}
 
 	/**
 	 * Render the dashboard.
@@ -44,28 +91,96 @@ class DashboardPage {
 		}
 
 		$settings = Settings::all();
-		$items    = $this->checklist_items( $settings );
+		$bypassed = self::bypassed_modules();
+		$actions  = $this->action_items( $settings, $bypassed );
+		$posture  = $this->posture_items( $settings );
 
 		?>
 		<div class="wrap abss-wrap">
 			<h1><?php echo esc_html__( 'AB Security Shield', 'ab-security-shield' ); ?></h1>
+			<p class="abss-detail"><?php echo esc_html__( 'How this site is configured right now, module by module, from real counters and last scan results. Test changes on staging first and keep a current backup.', 'ab-security-shield' ); ?></p>
 
-			<div class="notice notice-info">
-				<p>
-					<strong><?php echo esc_html__( 'All modules: web application firewall, login protection, IP/country blocking, hardening, activity log, file integrity, malware scan, vulnerability check, email alerts, weekly security report, two-factor authentication, bot protection/CAPTCHA, central management and database check/cleanup.', 'ab-security-shield' ); ?></strong>
-					<?php echo esc_html__( 'This dashboard shows how the plugin is configured, module by module. As with any security plugin, test changes on staging first and keep a current backup.', 'ab-security-shield' ); ?>
-				</p>
-			</div>
-
-			<?php if ( ! empty( $settings['bot_protection_enabled'] ) && 'monitor' === ( $settings['bot_mode'] ?? 'monitor' ) ) : ?>
-				<div class="notice notice-warning">
-					<p>
-						<strong><?php echo esc_html__( 'Bot protection is in monitor mode.', 'ab-security-shield' ); ?></strong>
-						<?php echo esc_html__( 'Submissions are logged and counted but nothing is blocked yet — this is the safe fresh-install default so checkout cannot reject real customers. After a few days, review the bot counters and activity log for false positives, then switch to block mode.', 'ab-security-shield' ); ?>
-						<a href="<?php echo esc_url( $this->settings_url( 'bot' ) ); ?>"><?php echo esc_html__( 'Review bot protection settings', 'ab-security-shield' ); ?></a>
-					</p>
+			<?php if ( ! empty( $bypassed ) ) : ?>
+				<div class="abss-bypass-banner" role="alert">
+					<p><strong><?php echo esc_html__( 'Emergency bypass active — protection is switched off in wp-config.php.', 'ab-security-shield' ); ?></strong></p>
+					<?php foreach ( $bypassed as $module ) : ?>
+						<p>
+							<?php
+							// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui::pill() escapes its label.
+							echo Ui::pill( __( 'Bypassed', 'ab-security-shield' ), 'danger' );
+							echo esc_html(
+								sprintf(
+									/* translators: 1: module name, 2: wp-config.php constant name. */
+									__( '%1$s is bypassed by the %2$s constant. Remove that constant from wp-config.php to switch it back on.', 'ab-security-shield' ),
+									$module['label'],
+									$module['constant']
+								)
+							);
+							?>
+						</p>
+					<?php endforeach; ?>
 				</div>
 			<?php endif; ?>
+
+			<div class="abss-kpi-grid">
+				<?php foreach ( $this->kpi_items( $settings ) as $kpi ) : ?>
+					<div class="abss-card abss-kpi">
+						<p class="abss-kpi-label"><?php echo esc_html( $kpi['label'] ); ?></p>
+						<p class="abss-kpi-value"><?php echo esc_html( $kpi['value'] ); ?></p>
+						<p>
+							<?php
+							// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui::pill() escapes its label.
+							echo Ui::pill( $kpi['pill'], $kpi['tone'] );
+							?>
+						</p>
+						<p class="abss-kpi-detail"><?php echo esc_html( $kpi['detail'] ); ?></p>
+						<p><a href="<?php echo esc_url( $kpi['url'] ); ?>"><?php echo esc_html( $kpi['link'] ); ?></a></p>
+					</div>
+				<?php endforeach; ?>
+			</div>
+
+			<div class="abss-card abss-action-needed">
+				<h2><?php echo esc_html__( 'Action needed', 'ab-security-shield' ); ?></h2>
+				<?php if ( empty( $actions ) ) : ?>
+					<p class="abss-calm">
+						<?php
+						// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui::pill() escapes its label.
+						echo Ui::pill( __( 'Nothing pending', 'ab-security-shield' ), 'ok' );
+						echo esc_html__( 'No issues found in your current configuration or last scan results. That is not a guarantee the site is secure — keep WordPress, plugins and themes updated and keep a current backup.', 'ab-security-shield' );
+						?>
+					</p>
+				<?php else : ?>
+					<ul class="abss-action-list">
+						<?php foreach ( $actions as $action ) : ?>
+							<li>
+								<?php
+								// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui::pill() escapes its label.
+								echo Ui::pill( $action['pill'], $action['tone'] );
+								?>
+								<span><?php echo esc_html( $action['text'] ); ?></span>
+								<a href="<?php echo esc_url( $action['url'] ); ?>"><?php echo esc_html( $action['link'] ); ?></a>
+							</li>
+						<?php endforeach; ?>
+					</ul>
+				<?php endif; ?>
+			</div>
+
+			<h2><?php echo esc_html__( 'Module posture', 'ab-security-shield' ); ?></h2>
+			<div class="abss-posture-grid">
+				<?php foreach ( $posture as $item ) : ?>
+					<div class="abss-card">
+						<div class="abss-posture-head">
+							<h3><?php echo esc_html( $item['label'] ); ?></h3>
+							<?php
+							// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui::pill() escapes its label.
+							echo Ui::pill( $item['pill'], $item['tone'] );
+							?>
+						</div>
+						<p class="abss-detail"><?php echo esc_html( $item['detail'] ); ?></p>
+						<p><a href="<?php echo esc_url( $item['url'] ); ?>"><?php echo esc_html( $item['link'] ); ?></a></p>
+					</div>
+				<?php endforeach; ?>
+			</div>
 
 			<div class="abss-card abss-suggested-steps">
 				<h2><?php echo esc_html__( 'Suggested next steps', 'ab-security-shield' ); ?></h2>
@@ -77,38 +192,6 @@ class DashboardPage {
 					</a>
 					<span class="description"><?php echo esc_html__( 'Nine guided steps (site type, login/2FA, firewall, bot protection, scans, backup, email, central management) — every step can be skipped.', 'ab-security-shield' ); ?></span>
 				</p>
-			</div>
-
-			<div class="abss-grid">
-				<?php foreach ( $items as $item ) : ?>
-					<div class="abss-card">
-						<h2><?php echo esc_html( $item['label'] ); ?></h2>
-						<p class="abss-status">
-							<span class="abss-pill <?php echo ! empty( $item['warning'] ) ? 'abss-pill-off' : ( $item['configured'] ? 'abss-pill-on' : 'abss-pill-off' ); ?>">
-								<?php echo esc_html( ! empty( $item['status_label'] ) ? $item['status_label'] : ( $item['configured'] ? __( 'Configured on', 'ab-security-shield' ) : __( 'Configured off', 'ab-security-shield' ) ) ); ?>
-							</span>
-							<?php if ( ! empty( $item['active'] ) ) : ?>
-								<span class="abss-pill abss-pill-on">
-									<?php echo esc_html( $item['configured'] ? __( 'Active', 'ab-security-shield' ) : __( 'Switched off', 'ab-security-shield' ) ); ?>
-								</span>
-							<?php else : ?>
-								<span class="abss-pill abss-pill-phase">
-									<?php
-									/* translators: %d: build phase number. */
-									echo esc_html( sprintf( __( 'Coming in Phase %d', 'ab-security-shield' ), $item['phase'] ) );
-									?>
-								</span>
-							<?php endif; ?>
-						</p>
-						<p><?php echo esc_html( $item['description'] ); ?></p>
-						<p class="abss-detail"><?php echo esc_html( $item['detail'] ); ?></p>
-						<p>
-							<a href="<?php echo esc_url( ! empty( $item['url'] ) ? $item['url'] : $this->settings_url( $item['section'] ) ); ?>">
-								<?php echo esc_html__( 'Configure', 'ab-security-shield' ); ?>
-							</a>
-						</p>
-					</div>
-				<?php endforeach; ?>
 			</div>
 
 			<?php
@@ -162,13 +245,368 @@ class DashboardPage {
 	}
 
 	/**
-	 * Build the checklist from real settings values.
+	 * KPI strip: four cards from real counters and scan state.
 	 *
 	 * @param array<string,mixed> $settings Current settings.
-	 * @return array<int,array<string,mixed>>
+	 * @return array<int,array<string,string>>
 	 */
-	private function checklist_items( array $settings ) {
-		$hardening_keys = array(
+	private function kpi_items( array $settings ) {
+		$waf_counts = ( new Waf() )->counts_last_days( 7 );
+		$waf_mode   = isset( $settings['waf_mode'] ) ? (string) $settings['waf_mode'] : 'monitor';
+		if ( Waf::is_bypassed() ) {
+			$waf_pill = __( 'Bypassed', 'ab-security-shield' );
+			$waf_tone = 'danger';
+		} elseif ( empty( $settings['waf_enabled'] ) ) {
+			$waf_pill = __( 'Off', 'ab-security-shield' );
+			$waf_tone = 'neutral';
+		} else {
+			$waf_pill = 'block' === $waf_mode ? __( 'Block mode', 'ab-security-shield' ) : ( 'learning' === $waf_mode ? __( 'Learning mode', 'ab-security-shield' ) : __( 'Monitor mode', 'ab-security-shield' ) );
+			$waf_tone = 'block' === $waf_mode ? 'ok' : 'warn';
+		}
+
+		$lockouts_7d = ( new ActivityLog() )->count_by_type_since(
+			array( 'lockout_created' ),
+			time() - ( 7 * DAY_IN_SECONDS )
+		);
+		$bot_stats   = ( new BotProtection() )->stats_last_7_days();
+
+		$malware       = ( new MalwareScan() )->get_state();
+		$malware_value = __( 'Not yet run', 'ab-security-shield' );
+		$malware_pill  = __( 'Not yet run', 'ab-security-shield' );
+		$malware_tone  = 'warn';
+		$malware_note  = __( 'No malware scan has run yet, so there are no findings to report.', 'ab-security-shield' );
+		if ( 'complete' === $malware['status'] ) {
+			$counts        = MalwareScan::effective_counts( (array) $malware['counts'] );
+			$malware_value = $this->format_datetime( (int) $malware['finished_at'] );
+			$malware_pill  = (int) $counts['critical'] > 0
+				? __( 'Critical findings', 'ab-security-shield' )
+				: ( (int) $counts['high'] > 0 ? __( 'High findings', 'ab-security-shield' ) : __( 'No critical/high', 'ab-security-shield' ) );
+			$malware_tone  = (int) $counts['critical'] > 0 ? 'danger' : ( (int) $counts['high'] > 0 ? 'warn' : 'ok' );
+			$malware_note  = sprintf(
+				/* translators: 1: critical finding count, 2: high finding count. */
+				__( 'Last completed scan: %1$d critical, %2$d high findings.', 'ab-security-shield' ),
+				(int) $counts['critical'],
+				(int) $counts['high']
+			);
+		} elseif ( 'running' === $malware['status'] ) {
+			$malware_value = __( 'Running', 'ab-security-shield' );
+			$malware_pill  = __( 'In progress', 'ab-security-shield' );
+			$malware_tone  = 'info';
+			$malware_note  = __( 'A malware scan is in progress; findings appear when it finishes.', 'ab-security-shield' );
+		} elseif ( 'cancelled' === $malware['status'] ) {
+			$malware_value = __( 'Cancelled', 'ab-security-shield' );
+			$malware_pill  = __( 'Partial only', 'ab-security-shield' );
+			$malware_note  = __( 'The last scan was cancelled — partial findings only, site not fully checked.', 'ab-security-shield' );
+		} elseif ( 'error' === $malware['status'] ) {
+			$malware_value = __( 'Could not verify', 'ab-security-shield' );
+			$malware_pill  = __( 'Error', 'ab-security-shield' );
+			$malware_note  = __( 'The last scan could not verify the site. See the malware scan tab.', 'ab-security-shield' );
+		}
+
+		$vuln       = ( new VulnerabilityCheck() )->get_state();
+		$vuln_value = __( 'Not yet run', 'ab-security-shield' );
+		$vuln_pill  = __( 'Not yet run', 'ab-security-shield' );
+		$vuln_tone  = 'warn';
+		$vuln_note  = '' === ( $settings['vulnerability_api_key'] ?? '' )
+			? __( 'No WPScan API token saved yet, so nothing has been checked.', 'ab-security-shield' )
+			: __( 'No vulnerability check has run yet.', 'ab-security-shield' );
+		if ( (int) $vuln['last_run'] > 0 ) {
+			$fresh      = ( time() - (int) $vuln['last_run'] ) <= VulnerabilityCheck::CACHE_TTL;
+			$vuln_value = sprintf(
+				/* translators: %d: vulnerable component count. */
+				_n( '%d vulnerable', '%d vulnerable', (int) $vuln['counts']['vulnerable'], 'ab-security-shield' ),
+				(int) $vuln['counts']['vulnerable']
+			);
+			$vuln_pill = $fresh ? __( 'Fresh', 'ab-security-shield' ) : __( 'Expired', 'ab-security-shield' );
+			$vuln_tone = $fresh ? ( (int) $vuln['counts']['vulnerable'] > 0 ? 'danger' : 'ok' ) : 'warn';
+			$vuln_note = sprintf(
+				/* translators: 1: last check date/time, 2: not-checked count. */
+				__( 'Last check %1$s; %2$d component(s) not checked. Details expire after 24 hours.', 'ab-security-shield' ),
+				$this->format_datetime( (int) $vuln['last_run'] ),
+				(int) $vuln['counts']['unknown'] + (int) $vuln['counts']['deferred']
+			);
+		}
+
+		return array(
+			array(
+				'label'  => __( 'Firewall (7 days)', 'ab-security-shield' ),
+				'value'  => sprintf(
+					/* translators: 1: matched requests, 2: blocked requests. */
+					__( '%1$d matched · %2$d blocked', 'ab-security-shield' ),
+					(int) $waf_counts['monitored'] + (int) $waf_counts['blocked'],
+					(int) $waf_counts['blocked']
+				),
+				'pill'   => $waf_pill,
+				'tone'   => $waf_tone,
+				'detail' => __( 'Matched requests in the last 7 days. Monitor and learning modes block nothing.', 'ab-security-shield' ),
+				'url'    => AdminMenu::tab_url( 'firewall', 'waf' ),
+				'link'   => __( 'Firewall & Bots', 'ab-security-shield' ),
+			),
+			array(
+				'label'  => __( 'Lockouts & bots (7 days)', 'ab-security-shield' ),
+				'value'  => sprintf(
+					/* translators: 1: lockouts created, 2: bot submissions blocked. */
+					__( '%1$d lockouts · %2$d bots blocked', 'ab-security-shield' ),
+					(int) ( $lockouts_7d['lockout_created'] ?? 0 ),
+					(int) $bot_stats['blocked']
+				),
+				'pill'   => LoginProtection::is_bypassed()
+					? __( 'Login bypassed', 'ab-security-shield' )
+					: sprintf(
+						/* translators: %d: currently locked out count. */
+						__( '%d currently locked out', 'ab-security-shield' ),
+						( new LoginProtection() )->count_current_lockouts()
+					),
+				'tone'   => LoginProtection::is_bypassed() ? 'danger' : 'info',
+				'detail' => empty( $settings['activity_log_enabled'] )
+					? __( 'Activity log is off, so lockouts are not recorded; the bot counter still runs.', 'ab-security-shield' )
+					: __( 'Lockouts created and bot submissions blocked in the last 7 days.', 'ab-security-shield' ),
+				'url'    => AdminMenu::tab_url( 'access', 'lockouts' ),
+				'link'   => __( 'Access & Auth', 'ab-security-shield' ),
+			),
+			array(
+				'label'  => __( 'Malware scan', 'ab-security-shield' ),
+				'value'  => $malware_value,
+				'pill'   => $malware_pill,
+				'tone'   => $malware_tone,
+				'detail' => $malware_note,
+				'url'    => AdminMenu::tab_url( 'scans', 'malware' ),
+				'link'   => __( 'Scans & Integrity', 'ab-security-shield' ),
+			),
+			array(
+				'label'  => __( 'Vulnerabilities', 'ab-security-shield' ),
+				'value'  => $vuln_value,
+				'pill'   => $vuln_pill,
+				'tone'   => $vuln_tone,
+				'detail' => $vuln_note,
+				'url'    => AdminMenu::tab_url( 'scans', 'vulnerabilities' ),
+				'link'   => __( 'Scans & Integrity', 'ab-security-shield' ),
+			),
+		);
+	}
+
+	/**
+	 * Real issues only, from configuration and last results.
+	 * An empty array renders the calm empty state.
+	 *
+	 * @param array<string,mixed>                            $settings Current settings.
+	 * @param array<int,array{constant:string,label:string}> $bypassed Bypassed modules.
+	 * @return array<int,array<string,string>>
+	 */
+	private function action_items( array $settings, array $bypassed ) {
+		$items = array();
+
+		foreach ( $bypassed as $module ) {
+			$items[] = array(
+				'pill' => __( 'Bypassed', 'ab-security-shield' ),
+				'tone' => 'danger',
+				'text' => sprintf(
+					/* translators: 1: module name, 2: wp-config.php constant name. */
+					__( '%1$s is off via %2$s in wp-config.php.', 'ab-security-shield' ),
+					$module['label'],
+					$module['constant']
+				),
+				'url'  => AdminMenu::tab_url( 'firewall', 'waf' ),
+				'link' => __( 'Review', 'ab-security-shield' ),
+			);
+		}
+
+		if ( ! Waf::is_bypassed() && empty( $settings['waf_enabled'] ) ) {
+			$items[] = array(
+				'pill' => __( 'Off', 'ab-security-shield' ),
+				'tone' => 'warn',
+				'text' => __( 'The web application firewall is switched off.', 'ab-security-shield' ),
+				'url'  => AdminMenu::tab_url( 'firewall', 'waf' ),
+				'link' => __( 'Review firewall', 'ab-security-shield' ),
+			);
+		} elseif ( ! Waf::is_bypassed() && 'block' !== ( $settings['waf_mode'] ?? 'monitor' ) ) {
+			$items[] = array(
+				'pill' => __( 'Not blocking', 'ab-security-shield' ),
+				'tone' => 'info',
+				'text' => __( 'The firewall is in monitor/learning mode: matches are logged, nothing is blocked. Review the activity log for false positives, then switch to block mode.', 'ab-security-shield' ),
+				'url'  => AdminMenu::tab_url( 'firewall', 'waf' ),
+				'link' => __( 'Review firewall', 'ab-security-shield' ),
+			);
+		}
+
+		if ( ! LoginProtection::is_bypassed() && empty( $settings['login_protection_enabled'] ) ) {
+			$items[] = array(
+				'pill' => __( 'Off', 'ab-security-shield' ),
+				'tone' => 'warn',
+				'text' => __( 'Login protection is switched off, so failed logins are not limited.', 'ab-security-shield' ),
+				'url'  => $this->settings_url( 'login' ),
+				'link' => __( 'Review login settings', 'ab-security-shield' ),
+			);
+		}
+
+		if ( ! BotProtection::is_bypassed() && empty( $settings['bot_protection_enabled'] ) ) {
+			$items[] = array(
+				'pill' => __( 'Off', 'ab-security-shield' ),
+				'tone' => 'warn',
+				'text' => __( 'Bot protection is switched off, so covered forms get no honeypot, timing or CAPTCHA checks.', 'ab-security-shield' ),
+				'url'  => AdminMenu::tab_url( 'firewall', 'bots' ),
+				'link' => __( 'Review bot protection', 'ab-security-shield' ),
+			);
+		} elseif ( ! BotProtection::is_bypassed() && 'monitor' === ( $settings['bot_mode'] ?? 'monitor' ) ) {
+			$items[] = array(
+				'pill' => __( 'Not blocking', 'ab-security-shield' ),
+				'tone' => 'info',
+				'text' => __( 'Bot protection is in monitor mode: submissions are logged and counted but nothing is blocked yet. After a few days, review the counters for false positives, then switch to block mode.', 'ab-security-shield' ),
+				'url'  => AdminMenu::tab_url( 'firewall', 'bots' ),
+				'link' => __( 'Review bot protection', 'ab-security-shield' ),
+			);
+		}
+
+		$malware = ( new MalwareScan() )->get_state();
+		if ( 'complete' === $malware['status'] ) {
+			$counts = MalwareScan::effective_counts( (array) $malware['counts'] );
+			if ( (int) $counts['critical'] > 0 || (int) $counts['high'] > 0 ) {
+				$items[] = array(
+					'pill' => (int) $counts['critical'] > 0 ? __( 'Critical', 'ab-security-shield' ) : __( 'High', 'ab-security-shield' ),
+					'tone' => (int) $counts['critical'] > 0 ? 'danger' : 'warn',
+					'text' => sprintf(
+						/* translators: 1: critical finding count, 2: high finding count. */
+						__( 'Last malware scan found %1$d critical and %2$d high findings.', 'ab-security-shield' ),
+						(int) $counts['critical'],
+						(int) $counts['high']
+					),
+					'url'  => AdminMenu::tab_url( 'scans', 'malware' ),
+					'link' => __( 'Review findings', 'ab-security-shield' ),
+				);
+			}
+		} elseif ( 'cancelled' === $malware['status'] || 'error' === $malware['status'] ) {
+			$items[] = array(
+				'pill' => __( 'Incomplete', 'ab-security-shield' ),
+				'tone' => 'warn',
+				'text' => __( 'The last malware scan did not complete, so the site was not fully checked.', 'ab-security-shield' ),
+				'url'  => AdminMenu::tab_url( 'scans', 'malware' ),
+				'link' => __( 'Run it again', 'ab-security-shield' ),
+			);
+		} elseif ( 'running' !== $malware['status'] ) {
+			$items[] = array(
+				'pill' => __( 'Not yet run', 'ab-security-shield' ),
+				'tone' => 'info',
+				'text' => __( 'No malware scan has run yet.', 'ab-security-shield' ),
+				'url'  => AdminMenu::tab_url( 'scans', 'malware' ),
+				'link' => __( 'Run a scan', 'ab-security-shield' ),
+			);
+		}
+
+		$integrity = ( new FileIntegrity() )->get_state();
+		if ( 'complete' === $integrity['status'] ) {
+			$issues = (int) $integrity['counts']['modified'] + (int) $integrity['counts']['missing'] + (int) $integrity['counts']['unexpected'];
+			if ( $issues > 0 ) {
+				$items[] = array(
+					'pill' => __( 'Changed files', 'ab-security-shield' ),
+					'tone' => 'warn',
+					'text' => sprintf(
+						/* translators: %d: changed/missing/unexpected core file count. */
+						_n( 'File integrity found %d changed, missing or unexpected core file.', 'File integrity found %d changed, missing or unexpected core files.', $issues, 'ab-security-shield' ),
+						$issues
+					),
+					'url'  => AdminMenu::tab_url( 'scans', 'file-integrity' ),
+					'link' => __( 'Review files', 'ab-security-shield' ),
+				);
+			}
+		} elseif ( 'error' === $integrity['status'] ) {
+			$items[] = array(
+				'pill' => __( 'Could not verify', 'ab-security-shield' ),
+				'tone' => 'warn',
+				'text' => __( 'The last file-integrity scan could not download official checksums, so core files were not verified.', 'ab-security-shield' ),
+				'url'  => AdminMenu::tab_url( 'scans', 'file-integrity' ),
+				'link' => __( 'Review file integrity', 'ab-security-shield' ),
+			);
+		}
+
+		$vuln = ( new VulnerabilityCheck() )->get_state();
+		if ( (int) $vuln['last_run'] > 0 && (int) $vuln['counts']['vulnerable'] > 0 ) {
+			$items[] = array(
+				'pill' => __( 'Vulnerable', 'ab-security-shield' ),
+				'tone' => 'danger',
+				'text' => sprintf(
+					/* translators: %d: vulnerable component count. */
+					_n( '%d component has a known vulnerability.', '%d components have known vulnerabilities.', (int) $vuln['counts']['vulnerable'], 'ab-security-shield' ),
+					(int) $vuln['counts']['vulnerable']
+				),
+				'url'  => AdminMenu::tab_url( 'scans', 'vulnerabilities' ),
+				'link' => __( 'Review vulnerabilities', 'ab-security-shield' ),
+			);
+		} elseif ( (int) $vuln['last_run'] > 0 && ( time() - (int) $vuln['last_run'] ) > VulnerabilityCheck::CACHE_TTL ) {
+			$items[] = array(
+				'pill' => __( 'Expired', 'ab-security-shield' ),
+				'tone' => 'warn',
+				'text' => __( 'Vulnerability results are older than 24 hours and have expired; components are not currently verified.', 'ab-security-shield' ),
+				'url'  => AdminMenu::tab_url( 'scans', 'vulnerabilities' ),
+				'link' => __( 'Run a new check', 'ab-security-shield' ),
+			);
+		} elseif ( '' === ( $settings['vulnerability_api_key'] ?? '' ) ) {
+			$items[] = array(
+				'pill' => __( 'Not checked', 'ab-security-shield' ),
+				'tone' => 'info',
+				'text' => __( 'No WPScan API token is saved, so known vulnerabilities are not being checked.', 'ab-security-shield' ),
+				'url'  => AdminMenu::tab_url( 'scans', 'vulnerabilities' ),
+				'link' => __( 'Set up the check', 'ab-security-shield' ),
+			);
+		}
+
+		if ( empty( $settings['two_factor_enabled'] ) && empty( $settings['passkeys_enabled'] ) ) {
+			$items[] = array(
+				'pill' => __( 'Off', 'ab-security-shield' ),
+				'tone' => 'info',
+				'text' => __( 'Two-factor authentication and passkeys are both off, so a stolen admin password is enough to sign in.', 'ab-security-shield' ),
+				'url'  => AdminMenu::tab_url( 'access', 'two-factor' ),
+				'link' => __( 'Review two-factor', 'ab-security-shield' ),
+			);
+		}
+
+		if ( empty( $settings['activity_log_enabled'] ) ) {
+			$items[] = array(
+				'pill' => __( 'Off', 'ab-security-shield' ),
+				'tone' => 'warn',
+				'text' => __( 'The activity log is off, so logins, lockouts and changes are not being recorded.', 'ab-security-shield' ),
+				'url'  => $this->settings_url( 'log' ),
+				'link' => __( 'Review log settings', 'ab-security-shield' ),
+			);
+		}
+
+		$summary = DatabaseCheck::last_summary();
+		if ( null !== $summary && (int) $summary['warnings'] > 0 ) {
+			$items[] = array(
+				'pill' => __( 'Warnings', 'ab-security-shield' ),
+				'tone' => 'warn',
+				'text' => sprintf(
+					/* translators: %d: database warning count. */
+					_n( 'The last database check found %d warning.', 'The last database check found %d warnings.', (int) $summary['warnings'], 'ab-security-shield' ),
+					(int) $summary['warnings']
+				),
+				'url'  => AdminMenu::tab_url( 'database', 'database' ),
+				'link' => __( 'Review database', 'ab-security-shield' ),
+			);
+		}
+
+		if ( 'agent' === ( $settings['central_role'] ?? 'standalone' )
+			&& ! CentralManagement::is_bypassed()
+			&& ! ( new CentralManagement() )->agent_is_paired() ) {
+			$items[] = array(
+				'pill' => __( 'Not paired', 'ab-security-shield' ),
+				'tone' => 'warn',
+				'text' => __( 'This site is a central-management agent but no hub is paired yet.', 'ab-security-shield' ),
+				'url'  => add_query_arg( array( 'page' => CentralPage::SLUG ), admin_url( 'admin.php' ) ),
+				'link' => __( 'Open Central', 'ab-security-shield' ),
+			);
+		}
+
+		return $items;
+	}
+
+	/**
+	 * Module posture: pill plus one honest state line each.
+	 *
+	 * @param array<string,mixed> $settings Current settings.
+	 * @return array<int,array<string,string>>
+	 */
+	private function posture_items( array $settings ) {
+		$hardening_keys     = array(
 			'hardening_hide_wp_version',
 			'hardening_block_author_enumeration',
 			'hardening_restrict_rest_users',
@@ -178,15 +616,12 @@ class DashboardPage {
 			'hardening_disable_file_editor',
 			'hardening_disable_app_passwords',
 		);
-
 		$hardening_selected = 0;
 		foreach ( $hardening_keys as $key ) {
 			if ( ! empty( $settings[ $key ] ) ) {
 				++$hardening_selected;
 			}
 		}
-		// Enumerated header options count as selected when
-		// they send a header / policy.
 		$hardening_total = count( $hardening_keys ) + 3;
 		if ( isset( $settings['hardening_permissions_policy'] ) && 'off' !== $settings['hardening_permissions_policy'] ) {
 			++$hardening_selected;
@@ -198,193 +633,164 @@ class DashboardPage {
 			++$hardening_selected;
 		}
 
-		$alerts_email = '' !== $settings['alerts_email']
-			? $settings['alerts_email']
+		$alerts_email = '' !== ( $settings['alerts_email'] ?? '' )
+			? (string) $settings['alerts_email']
 			: (string) get_option( 'admin_email', '' );
+
+		$waf_mode = isset( $settings['waf_mode'] ) ? (string) $settings['waf_mode'] : 'monitor';
+		$bot_mode = isset( $settings['bot_mode'] ) ? (string) $settings['bot_mode'] : 'monitor';
 
 		return array(
 			array(
-				'label'       => __( 'Login protection', 'ab-security-shield' ),
-				'configured'  => (bool) $settings['login_protection_enabled'] && ! LoginProtection::is_bypassed(),
-				'active'      => true,
-				'phase'       => 2,
-				'section'     => 'login',
-				'description' => __( 'Limits failed logins and locks out attackers, with an IP allowlist for trusted admins.', 'ab-security-shield' ),
-				'detail'      => LoginProtection::is_bypassed()
+				'label'  => __( 'Web application firewall (WAF)', 'ab-security-shield' ),
+				'pill'   => Waf::is_bypassed() ? __( 'Bypassed', 'ab-security-shield' ) : ( empty( $settings['waf_enabled'] ) ? __( 'Off', 'ab-security-shield' ) : ( 'block' === $waf_mode ? __( 'Block mode', 'ab-security-shield' ) : __( 'Not blocking', 'ab-security-shield' ) ) ),
+				'tone'   => Waf::is_bypassed() ? 'danger' : ( empty( $settings['waf_enabled'] ) ? 'neutral' : ( 'block' === $waf_mode ? 'ok' : 'warn' ) ),
+				'detail' => $this->waf_detail( $settings ),
+				'url'    => AdminMenu::tab_url( 'firewall', 'waf' ),
+				'link'   => __( 'Firewall settings', 'ab-security-shield' ),
+			),
+			array(
+				'label'  => __( 'Login protection', 'ab-security-shield' ),
+				'pill'   => LoginProtection::is_bypassed() ? __( 'Bypassed', 'ab-security-shield' ) : ( empty( $settings['login_protection_enabled'] ) ? __( 'Off', 'ab-security-shield' ) : __( 'On', 'ab-security-shield' ) ),
+				'tone'   => LoginProtection::is_bypassed() ? 'danger' : ( empty( $settings['login_protection_enabled'] ) ? 'neutral' : 'ok' ),
+				'detail' => LoginProtection::is_bypassed()
 					? __( 'Bypassed by the ABSS_DISABLE_LOGIN_PROTECTION constant in wp-config.php.', 'ab-security-shield' )
 					: sprintf(
 						/* translators: 1: maximum failed attempts, 2: lockout minutes, 3: current lockouts. */
 						__( 'Lockout after %1$d failed attempts for %2$d minutes. Current lockouts: %3$d.', 'ab-security-shield' ),
-						$settings['login_max_attempts'],
-						$settings['login_lockout_minutes'],
+						(int) $settings['login_max_attempts'],
+						(int) $settings['login_lockout_minutes'],
 						( new LoginProtection() )->count_current_lockouts()
 					),
+				'url'    => $this->settings_url( 'login' ),
+				'link'   => __( 'Login settings', 'ab-security-shield' ),
 			),
 			array(
-				'label'       => __( 'Login IP & country blocking', 'ab-security-shield' ),
-				'configured'  => ! LoginProtection::is_bypassed()
-					&& ( ! empty( $settings['ip_blocklist'] )
-						|| ( (bool) $settings['country_block_enabled'] && ! empty( $settings['blocked_countries'] ) ) ),
-				'active'      => true,
-				'phase'       => 10,
-				'section'     => 'ip_blocking',
-				'description' => __( 'Rejects login attempts from blocklisted IPs/CIDR ranges or blocked countries. Browsing and WooCommerce checkout are never blocked.', 'ab-security-shield' ),
-				'detail'      => $this->ip_blocking_detail( $settings ),
+				'label'  => __( 'Bot protection / CAPTCHA', 'ab-security-shield' ),
+				'pill'   => BotProtection::is_bypassed() ? __( 'Bypassed', 'ab-security-shield' ) : ( empty( $settings['bot_protection_enabled'] ) ? __( 'Off', 'ab-security-shield' ) : ( 'block' === $bot_mode ? __( 'Block mode', 'ab-security-shield' ) : __( 'Not blocking', 'ab-security-shield' ) ) ),
+				'tone'   => BotProtection::is_bypassed() ? 'danger' : ( empty( $settings['bot_protection_enabled'] ) ? 'neutral' : ( 'block' === $bot_mode ? 'ok' : 'warn' ) ),
+				'detail' => $this->bot_detail( $settings ),
+				'url'    => AdminMenu::tab_url( 'firewall', 'bots' ),
+				'link'   => __( 'Bot protection', 'ab-security-shield' ),
 			),
 			array(
-				'label'       => __( 'Web application firewall (WAF)', 'ab-security-shield' ),
-				'configured'  => (bool) $settings['waf_enabled'] && ! Waf::is_bypassed(),
-				'active'      => true,
-				'phase'       => 16,
-				'section'     => 'waf',
-				'description' => __( 'Inspects requests for known attack patterns. Monitor mode counts and logs only; block mode rejects matches. Not a server-level firewall.', 'ab-security-shield' ),
-				'detail'      => $this->waf_detail( $settings ),
-			),
-			array(
-				'label'       => __( 'Hardening', 'ab-security-shield' ),
-				'configured'  => $hardening_selected > 0,
-				'active'      => true,
-				'phase'       => 3,
-				'section'     => 'hardening',
-				'description' => __( 'Safe, reversible site hardening. Risky options stay off until you turn them on.', 'ab-security-shield' ),
-				'detail'      => sprintf(
+				'label'  => __( 'Hardening', 'ab-security-shield' ),
+				'pill'   => $hardening_selected > 0 ? __( 'On', 'ab-security-shield' ) : __( 'Off', 'ab-security-shield' ),
+				'tone'   => $hardening_selected > 0 ? 'ok' : 'neutral',
+				'detail' => sprintf(
 					/* translators: 1: selected options, 2: total options. */
-					__( '%1$d of %2$d hardening options selected.', 'ab-security-shield' ),
+					__( '%1$d of %2$d hardening options selected. Risky options stay off until you turn them on.', 'ab-security-shield' ),
 					$hardening_selected,
 					$hardening_total
 				),
+				'url'    => $this->settings_url( 'hardening' ),
+				'link'   => __( 'Hardening settings', 'ab-security-shield' ),
 			),
 			array(
-				'label'       => __( 'File integrity', 'ab-security-shield' ),
-				'configured'  => (bool) $settings['file_integrity_enabled'],
-				'active'      => true,
-				'phase'       => 5,
-				'section'     => 'scans',
-				'description' => __( 'Checks WordPress core files against official checksums and reports changed files.', 'ab-security-shield' ),
-				'detail'      => $this->file_integrity_detail( $settings ),
+				'label'  => __( 'Two-factor & passkeys', 'ab-security-shield' ),
+				'pill'   => ( ! empty( $settings['two_factor_enabled'] ) || ! empty( $settings['passkeys_enabled'] ) ) ? __( 'On', 'ab-security-shield' ) : __( 'Off', 'ab-security-shield' ),
+				'tone'   => ( ! empty( $settings['two_factor_enabled'] ) || ! empty( $settings['passkeys_enabled'] ) ) ? 'ok' : 'neutral',
+				'detail' => ( ! empty( $settings['two_factor_enabled'] ) || ! empty( $settings['passkeys_enabled'] ) )
+					? ( ! empty( $settings['two_factor_require_admins'] )
+						? __( 'Required for administrators (authenticator app or passkey). Enrol from your profile screen.', 'ab-security-shield' )
+						: __( 'Optional per user. Enrol from your profile screen.', 'ab-security-shield' ) )
+					: __( 'Switched off. Enable it, then enrol from your profile screen.', 'ab-security-shield' ),
+				'url'    => AdminMenu::tab_url( 'access', 'two-factor' ),
+				'link'   => __( 'Two-factor', 'ab-security-shield' ),
 			),
 			array(
-				'label'        => __( 'Malware scan', 'ab-security-shield' ),
-				'configured'   => 'off' !== $settings['malware_scan_schedule'],
-				'warning'      => 'cancelled' === ( new MalwareScan() )->get_state()['status'],
-				'status_label' => 'cancelled' === ( new MalwareScan() )->get_state()['status'] ? __( 'Scan cancelled — partial', 'ab-security-shield' ) : '',
-				'active'       => true,
-				'phase'        => 19,
-				'section'      => 'scans',
-				'url'          => add_query_arg( array( 'page' => MalwareScanPage::SLUG ), admin_url( 'admin.php' ) ),
-				'description'  => __( 'Plugin files checked against official WordPress.org checksums, plus signature scanning of PHP files for webshell patterns. Report only — nothing is deleted automatically.', 'ab-security-shield' ),
-				'detail'       => $this->malware_detail( $settings ),
+				'label'  => __( 'File integrity', 'ab-security-shield' ),
+				'pill'   => empty( $settings['file_integrity_enabled'] ) ? __( 'Off', 'ab-security-shield' ) : __( 'On', 'ab-security-shield' ),
+				'tone'   => empty( $settings['file_integrity_enabled'] ) ? 'neutral' : 'ok',
+				'detail' => $this->file_integrity_detail( $settings ),
+				'url'    => AdminMenu::tab_url( 'scans', 'file-integrity' ),
+				'link'   => __( 'File integrity', 'ab-security-shield' ),
 			),
 			array(
-				'label'       => __( 'Vulnerability check', 'ab-security-shield' ),
-				'configured'  => (bool) $settings['vulnerability_check_enabled'] && '' !== $settings['vulnerability_api_key'],
-				'active'      => true,
-				'phase'       => 6,
-				'section'     => 'scans',
-				'description' => __( 'Warns about known vulnerable plugins and themes. Needs your own API key.', 'ab-security-shield' ),
-				'detail'      => $this->vulnerability_detail( $settings ),
+				'label'  => __( 'Malware scan', 'ab-security-shield' ),
+				'pill'   => 'cancelled' === ( new MalwareScan() )->get_state()['status']
+					? __( 'Scan cancelled — partial', 'ab-security-shield' )
+					: ( 'off' === ( $settings['malware_scan_schedule'] ?? 'weekly' ) ? __( 'Manual only', 'ab-security-shield' ) : __( 'Scheduled', 'ab-security-shield' ) ),
+				'tone'   => 'cancelled' === ( new MalwareScan() )->get_state()['status'] ? 'warn' : ( 'off' === ( $settings['malware_scan_schedule'] ?? 'weekly' ) ? 'neutral' : 'ok' ),
+				'detail' => $this->malware_detail( $settings ),
+				'url'    => AdminMenu::tab_url( 'scans', 'malware' ),
+				'link'   => __( 'Malware scan', 'ab-security-shield' ),
 			),
 			array(
-				'label'       => __( 'Activity log', 'ab-security-shield' ),
-				'configured'  => (bool) $settings['activity_log_enabled'],
-				'active'      => true,
-				'phase'       => 4,
-				'section'     => 'log',
-				'description' => __( 'Records logins, user changes, plugin changes and other security events, and correlates suspicious combinations into alerts.', 'ab-security-shield' ),
-				'detail'      => sprintf(
+				'label'  => __( 'Vulnerability check', 'ab-security-shield' ),
+				'pill'   => ( ! empty( $settings['vulnerability_check_enabled'] ) && '' !== ( $settings['vulnerability_api_key'] ?? '' ) ) ? __( 'On', 'ab-security-shield' ) : __( 'Not checking', 'ab-security-shield' ),
+				'tone'   => ( ! empty( $settings['vulnerability_check_enabled'] ) && '' !== ( $settings['vulnerability_api_key'] ?? '' ) ) ? 'ok' : 'neutral',
+				'detail' => $this->vulnerability_detail( $settings ),
+				'url'    => AdminMenu::tab_url( 'scans', 'vulnerabilities' ),
+				'link'   => __( 'Vulnerabilities', 'ab-security-shield' ),
+			),
+			array(
+				'label'  => __( 'Activity log', 'ab-security-shield' ),
+				'pill'   => empty( $settings['activity_log_enabled'] ) ? __( 'Off', 'ab-security-shield' ) : __( 'On', 'ab-security-shield' ),
+				'tone'   => empty( $settings['activity_log_enabled'] ) ? 'neutral' : 'ok',
+				'detail' => sprintf(
 					/* translators: 1: days log entries are kept, 2: total recorded events. */
 					__( 'Entries kept for %1$d days. Events recorded: %2$d.', 'ab-security-shield' ),
-					$settings['activity_log_retention_days'],
+					(int) $settings['activity_log_retention_days'],
 					( new ActivityLog() )->count_events()
 				),
+				'url'    => add_query_arg( array( 'page' => ActivityLogPage::SLUG ), admin_url( 'admin.php' ) ),
+				'link'   => __( 'Activity log', 'ab-security-shield' ),
 			),
 			array(
-				'label'       => __( 'Email alerts', 'ab-security-shield' ),
-				'configured'  => (bool) $settings['alerts_enabled'],
-				'active'      => true,
-				'phase'       => 7,
-				'section'     => 'alerts',
-				'description' => __( 'Emails you about serious events only, throttled so an attack cannot flood your inbox.', 'ab-security-shield' ),
-				'detail'      => sprintf(
-					/* translators: 1: alert recipient, 2: throttle minutes. */
-					__( 'Alerts go to %1$s, at most one per type every %2$d minutes, capped daily.', 'ab-security-shield' ),
-					$alerts_email,
-					(int) $settings['alerts_throttle_minutes']
+				'label'  => __( 'Weekly security report', 'ab-security-shield' ),
+				'pill'   => empty( $settings['weekly_report_enabled'] ) ? __( 'Off', 'ab-security-shield' ) : __( 'On', 'ab-security-shield' ),
+				'tone'   => empty( $settings['weekly_report_enabled'] ) ? 'neutral' : 'ok',
+				'detail' => $this->weekly_report_detail( $settings ) . ' ' . sprintf(
+					/* translators: %s: alert/report recipient email. */
+					__( 'Alerts go to %s.', 'ab-security-shield' ),
+					$alerts_email
 				),
-			),
-			array(
-				'label'       => __( 'Weekly security report', 'ab-security-shield' ),
-				'configured'  => (bool) $settings['weekly_report_enabled'],
-				'active'      => true,
-				'phase'       => 13,
-				'section'     => 'alerts',
-				'description' => __( 'A plain-text summary of the last 7 days, built from data already stored on this site. No scans are triggered and no external service is contacted.', 'ab-security-shield' ),
-				'detail'      => $this->weekly_report_detail( $settings ),
-			),
-			array(
-				'label'       => __( 'Two-factor authentication', 'ab-security-shield' ),
-				'configured'  => (bool) $settings['two_factor_enabled'] || ! empty( $settings['passkeys_enabled'] ),
-				'active'      => true,
-				'phase'       => 9,
-				'section'     => 'two_factor',
-				'description' => __( 'Authenticator-app codes and passkeys for enrolled users, used with the password on the login form. Enrol from your profile screen.', 'ab-security-shield' ),
-				'detail'      => ( $settings['two_factor_enabled'] || ! empty( $settings['passkeys_enabled'] ) )
-					? ( $settings['two_factor_require_admins']
-						? __( 'Required for administrators (authenticator app or passkey).', 'ab-security-shield' )
-						: __( 'Optional per user.', 'ab-security-shield' ) )
-					: __( 'Switched off. Enable it in settings, then enrol from your profile.', 'ab-security-shield' ),
-			),
-			array(
-				'label'       => __( 'Central management', 'ab-security-shield' ),
-				'configured'  => 'standalone' !== $settings['central_role'] && ! CentralManagement::is_bypassed(),
-				'active'      => true,
-				'phase'       => 25,
-				'section'     => 'central',
-				'url'         => add_query_arg( array( 'page' => CentralPage::SLUG ), admin_url( 'admin.php' ) ),
-				'description' => __( 'Manage many client sites from one hub dashboard: health/counts, settings profiles, scan triggers and alerts. Standalone by default.', 'ab-security-shield' ),
-				'detail'      => $this->central_detail( $settings ),
-			),
-			array(
-				'label'       => __( 'Database check & cleanup', 'ab-security-shield' ),
-				'configured'  => true,
-				'active'      => true,
-				'phase'       => 11,
-				'section'     => 'database',
-				'url'         => add_query_arg( array( 'page' => DatabasePage::SLUG ), admin_url( 'admin.php' ) ),
-				'description' => __( 'Read-only database health checks (including duplicate user emails, administrators, serialized-object options, unknown cron hooks and tables without a primary key), conservative manual cleanup, and settings export/import for recovery. Cleanup never automatic.', 'ab-security-shield' ),
-				'detail'      => $this->database_detail(),
+				'url'    => $this->settings_url( 'alerts' ),
+				'link'   => __( 'Alert settings', 'ab-security-shield' ),
 			),
 		);
 	}
 
 	/**
-	 * Central management card detail: role and pairing/site count.
+	 * Bot posture detail: mode plus 7-day counters.
 	 *
 	 * @param array<string,mixed> $settings Current settings.
 	 * @return string
 	 */
-	private function central_detail( array $settings ) {
-		if ( CentralManagement::is_bypassed() ) {
-			return __( 'Bypassed by the ABSS_DISABLE_CENTRAL constant in wp-config.php.', 'ab-security-shield' );
+	private function bot_detail( array $settings ) {
+		if ( BotProtection::is_bypassed() ) {
+			return __( 'Bypassed by the ABSS_DISABLE_BOT_PROTECTION constant in wp-config.php.', 'ab-security-shield' );
 		}
-		$central = new CentralManagement();
-		if ( 'agent' === $settings['central_role'] ) {
-			return $central->agent_is_paired()
-				? __( 'Agent role: paired with a hub. Manage or revoke under Security Shield > Central.', 'ab-security-shield' )
-				: __( 'Agent role: no hub paired yet. Generate a pairing code under Security Shield > Central.', 'ab-security-shield' );
+		if ( empty( $settings['bot_protection_enabled'] ) ) {
+			return __( 'Switched off. Covered forms get no honeypot, timing or CAPTCHA checks.', 'ab-security-shield' );
 		}
-		if ( 'hub' === $settings['central_role'] ) {
-			return sprintf(
-				/* translators: %d: paired client site count. */
-				__( 'Hub role: %d client site(s) paired. Open Security Shield > Central for the dashboard.', 'ab-security-shield' ),
-				count( $central->list_sites() )
-			);
-		}
-		return __( 'Standalone. Choose hub or agent under Security Shield > Central to manage client sites centrally.', 'ab-security-shield' );
+		$stats = ( new BotProtection() )->stats_last_7_days();
+		return sprintf(
+			/* translators: 1: mode, 2: blocked in 7 days, 3: monitored in 7 days. */
+			__( 'Mode: %1$s. Last 7 days: %2$d blocked, %3$d monitored.', 'ab-security-shield' ),
+			'block' === ( $settings['bot_mode'] ?? 'monitor' ) ? __( 'block', 'ab-security-shield' ) : __( 'monitor (nothing blocked)', 'ab-security-shield' ),
+			(int) $stats['blocked'],
+			(int) $stats['monitored']
+		);
 	}
 
 	/**
-	 * WAF card detail: mode plus today's counters.
+	 * Format a timestamp in the site date/time format.
+	 *
+	 * @param int $timestamp Unix timestamp.
+	 * @return string Formatted date/time, or empty for 0.
+	 */
+	private function format_datetime( $timestamp ) {
+		if ( (int) $timestamp <= 0 ) {
+			return '';
+		}
+		$format = get_option( 'date_format', 'Y-m-d' ) . ' ' . get_option( 'time_format', 'H:i' );
+		return (string) wp_date( $format, (int) $timestamp );
+	}
+
+	/**
+	 * WAF posture detail: mode plus today's counters.
 	 *
 	 * @param array<string,mixed> $settings Current settings.
 	 * @return string
@@ -414,7 +820,7 @@ class DashboardPage {
 	}
 
 	/**
-	 * Weekly report card detail: schedule and last sent.
+	 * Weekly report posture detail: schedule and last sent.
 	 *
 	 * @param array<string,mixed> $settings Current settings.
 	 * @return string
@@ -438,51 +844,7 @@ class DashboardPage {
 	}
 
 	/**
-	 * Database card detail from the last stored check summary.
-	 *
-	 * @return string
-	 */
-	private function database_detail() {
-		$summary = DatabaseCheck::last_summary();
-		if ( null === $summary ) {
-			return __( 'No check has run yet. Open the Database page to run one.', 'ab-security-shield' );
-		}
-		return sprintf(
-			/* translators: %d: number of warnings in the last check. */
-			_n( 'Last check found %d warning.', 'Last check found %d warnings.', $summary['warnings'], 'ab-security-shield' ),
-			$summary['warnings']
-		);
-	}
-
-	/**
-	 * IP/country blocking card detail.
-	 *
-	 * @param array<string,mixed> $settings Current settings.
-	 * @return string
-	 */
-	private function ip_blocking_detail( array $settings ) {
-		if ( LoginProtection::is_bypassed() ) {
-			return __( 'Bypassed by the ABSS_DISABLE_LOGIN_PROTECTION constant in wp-config.php.', 'ab-security-shield' );
-		}
-
-		$ip_rules  = count( (array) $settings['ip_blocklist'] );
-		$countries = count( (array) $settings['blocked_countries'] );
-
-		if ( 0 === $ip_rules && ! $settings['country_block_enabled'] ) {
-			return __( 'Off: no IP rules and country blocking is disabled.', 'ab-security-shield' );
-		}
-
-		return sprintf(
-			/* translators: 1: IP rule count, 2: country blocking on/off, 3: blocked country count. */
-			__( '%1$d IP/CIDR rule(s). Country blocking %2$s (%3$d countr(ies) listed). Allowlisted IPs are exempt.', 'ab-security-shield' ),
-			$ip_rules,
-			$settings['country_block_enabled'] ? __( 'on', 'ab-security-shield' ) : __( 'off', 'ab-security-shield' ),
-			$countries
-		);
-	}
-
-	/**
-	 * File integrity card detail: schedule plus last result.
+	 * File integrity posture detail: schedule plus last result.
 	 *
 	 * @param array<string,mixed> $settings Current settings.
 	 * @return string
@@ -509,7 +871,7 @@ class DashboardPage {
 					);
 				}
 			}
-			return $detail . ' ' . __( 'See File Integrity page.', 'ab-security-shield' );
+			return $detail . ' ' . __( 'See the file integrity tab.', 'ab-security-shield' );
 		}
 
 		if ( 'error' === $state['status'] ) {
@@ -517,7 +879,7 @@ class DashboardPage {
 		}
 
 		if ( 'running' === $state['status'] ) {
-			return __( 'Scan in progress. See File Integrity page.', 'ab-security-shield' );
+			return __( 'Scan in progress. See the file integrity tab.', 'ab-security-shield' );
 		}
 
 		return sprintf(
@@ -528,7 +890,7 @@ class DashboardPage {
 	}
 
 	/**
-	 * Malware scan card detail: schedule plus last result.
+	 * Malware scan posture detail: schedule plus last result.
 	 *
 	 * @param array<string,mixed> $settings Current settings.
 	 * @return string
@@ -540,7 +902,7 @@ class DashboardPage {
 			$counts = MalwareScan::effective_counts( (array) $state['counts'] );
 			return sprintf(
 				/* translators: 1: scan schedule, 2: critical count, 3: high count, 4: could-not-verify count. */
-				__( 'Scheduled: %1$s. Last scan: %2$d critical, %3$d high findings; %4$d components could not be checksum-verified. See Malware Scan page.', 'ab-security-shield' ),
+				__( 'Scheduled: %1$s. Last scan: %2$d critical, %3$d high findings; %4$d components could not be checksum-verified. See the malware scan tab.', 'ab-security-shield' ),
 				$settings['malware_scan_schedule'],
 				(int) $counts['critical'],
 				(int) $counts['high'],
@@ -549,26 +911,26 @@ class DashboardPage {
 		}
 
 		if ( 'running' === $state['status'] ) {
-			return __( 'Scan in progress. See Malware Scan page.', 'ab-security-shield' );
+			return __( 'Scan in progress. See the malware scan tab.', 'ab-security-shield' );
 		}
 
 		if ( 'cancelled' === $state['status'] ) {
-			return __( 'Last scan was cancelled — partial findings only, site not fully checked. Run it again from the Malware Scan page.', 'ab-security-shield' );
+			return __( 'Last scan was cancelled — partial findings only, site not fully checked. Run it again from the malware scan tab.', 'ab-security-shield' );
 		}
 
 		if ( 'error' === $state['status'] ) {
-			return __( 'Last scan could not verify. See Malware Scan page.', 'ab-security-shield' );
+			return __( 'Last scan could not verify. See the malware scan tab.', 'ab-security-shield' );
 		}
 
 		return sprintf(
 			/* translators: %s: scan schedule, e.g. weekly. */
-			__( 'Scheduled: %s. No scan has run yet. See Malware Scan page.', 'ab-security-shield' ),
+			__( 'Scheduled: %s. No scan has run yet. See the malware scan tab.', 'ab-security-shield' ),
 			$settings['malware_scan_schedule']
 		);
 	}
 
 	/**
-	 * Vulnerability card detail from the last check state.
+	 * Vulnerability posture detail from the last check state.
 	 *
 	 * @param array<string,mixed> $settings Current settings.
 	 * @return string
@@ -585,12 +947,12 @@ class DashboardPage {
 		$state = ( new VulnerabilityCheck() )->get_state();
 
 		if ( 'never' === $state['status'] || 0 === (int) $state['last_run'] ) {
-			return __( 'No check has run yet. See Vulnerabilities page.', 'ab-security-shield' );
+			return __( 'No check has run yet. See the vulnerabilities tab.', 'ab-security-shield' );
 		}
 
 		return sprintf(
 			/* translators: 1: vulnerable count, 2: not-checked count. */
-			__( 'Last check: %1$d vulnerable, %2$d not checked. See Vulnerabilities page.', 'ab-security-shield' ),
+			__( 'Last check: %1$d vulnerable, %2$d not checked. See the vulnerabilities tab.', 'ab-security-shield' ),
 			(int) $state['counts']['vulnerable'],
 			(int) $state['counts']['unknown'] + (int) $state['counts']['deferred']
 		);
@@ -603,9 +965,6 @@ class DashboardPage {
 	 * @return string
 	 */
 	private function settings_url( $section ) {
-		return add_query_arg(
-			array( 'page' => AdminMenu::SETTINGS_SLUG ),
-			admin_url( 'admin.php' )
-		) . '#abss-section-' . $section;
+		return SettingsPage::url_for_section( $section );
 	}
 }

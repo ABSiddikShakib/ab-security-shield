@@ -208,8 +208,9 @@ class LoginProtection {
 		add_filter( 'authenticate', array( $this, 'check_authentication' ), 30, 3 );
 		add_action( 'wp_login_failed', array( $this, 'record_failure' ), 10, 2 );
 		add_action( 'wp_login', array( $this, 'record_success' ), 10, 2 );
-		add_action( 'login_form', array( $this, 'render_captcha_field' ) );
-		add_action( 'woocommerce_login_form', array( $this, 'render_captcha_field' ) );
+		// CAPTCHA last: after 2FA (10), passkey (20), bot fields (30).
+		add_action( 'login_form', array( $this, 'render_captcha_field' ), 40 );
+		add_action( 'woocommerce_login_form', array( $this, 'render_captcha_field' ), 40 );
 
 		// Session invalidation / trusted-device handlers are
 		// registered here so they are live even before the

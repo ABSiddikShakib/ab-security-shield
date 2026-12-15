@@ -392,7 +392,7 @@ class SetupWizardPage {
 	 * @return string
 	 */
 	private function settings_url( $section ) {
-		return add_query_arg( array( 'page' => AdminMenu::SETTINGS_SLUG ), admin_url( 'admin.php' ) ) . '#abss-section-' . $section;
+		return SettingsPage::url_for_section( $section );
 	}
 
 	/**

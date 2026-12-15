@@ -180,8 +180,9 @@ class WebAuthn {
 		add_action( 'wp_ajax_nopriv_abss_passkey_assert_verify', array( $this, 'ajax_assert_verify' ) );
 
 		add_action( 'deleted_user', array( $this, 'cleanup_deleted_user' ) );
-		add_action( 'login_form', array( $this, 'render_login_button' ) );
-		add_action( 'woocommerce_login_form', array( $this, 'render_login_button' ) );
+		// After the 2FA field (10), before CAPTCHA layers (30/40).
+		add_action( 'login_form', array( $this, 'render_login_button' ), 20 );
+		add_action( 'woocommerce_login_form', array( $this, 'render_login_button' ), 20 );
 		add_action( 'login_enqueue_scripts', array( $this, 'enqueue_script' ) );
 		add_action( 'wp_enqueue_scripts', array( $this, 'maybe_enqueue_frontend_script' ) );
 		add_action( 'admin_enqueue_scripts', array( $this, 'maybe_enqueue_profile_script' ) );

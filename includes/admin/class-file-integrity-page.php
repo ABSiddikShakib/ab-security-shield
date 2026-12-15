@@ -43,8 +43,6 @@ class FileIntegrityPage {
 		$just_ran = isset( $_GET['abss-scanned'] ) && '1' === sanitize_text_field( wp_unslash( $_GET['abss-scanned'] ) );
 
 		?>
-		<div class="wrap abss-wrap">
-			<h1><?php echo esc_html__( 'File Integrity', 'ab-security-shield' ); ?></h1>
 
 			<p><?php echo esc_html__( 'Compares WordPress core files against the official checksums published by WordPress.org for your exact version and locale. Only your WordPress version and locale are sent to WordPress.org. wp-content is not checked. This plugin reports findings only — it never repairs or deletes core files automatically. For a changed core file, reinstall WordPress from Dashboard > Updates or restore from a known-clean backup; quarantine (Malware Scan page) is for non-core files and refuses core-critical files and wp-config.php.', 'ab-security-shield' ); ?></p>
 
@@ -84,10 +82,20 @@ class FileIntegrityPage {
 				</div>
 			<?php endif; ?>
 
-			<table class="widefat striped" style="max-width:720px;">
+			<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui helpers return fully escaped markup. ?>
+			<?php echo Ui::card_open( __( 'Core checksums', 'ab-security-shield' ) ); ?>
+			<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui table wrapper is static markup. ?>
+			<?php echo Ui::table_open(); ?>
 				<tbody>
 					<tr>
 						<th scope="row"><?php echo esc_html__( 'Status', 'ab-security-shield' ); ?></th>
+						<td>
+							<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui::pill() escapes its label. ?>
+							<?php echo Ui::pill( $this->status_label( $state['status'] ), 'complete' === $state['status'] && 0 === $issues ? 'ok' : ( 'error' === $state['status'] || $issues > 0 ? 'danger' : 'warn' ) ); ?>
+						</td>
+					</tr>
+					<tr>
+						<th scope="row"><?php echo esc_html__( 'Scan state', 'ab-security-shield' ); ?></th>
 						<td><?php echo esc_html( $this->status_label( $state['status'] ) ); ?></td>
 					</tr>
 					<tr>
@@ -111,7 +119,10 @@ class FileIntegrityPage {
 						<td><?php echo esc_html( (string) (int) $counts['unverifiable'] ); ?></td>
 					</tr>
 				</tbody>
-			</table>
+			<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui table wrapper is static markup. ?>
+			<?php echo Ui::table_close(); ?>
+			<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Static markup. ?>
+			<?php echo Ui::card_close(); ?>
 
 			<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="margin-top:16px;">
 				<input type="hidden" name="action" value="abss_run_file_scan" />
@@ -146,7 +157,6 @@ class FileIntegrityPage {
 
 			<?php $this->render_watchdog(); ?>
 			<?php $this->render_baseline( $integrity, $state ); ?>
-		</div>
 		<?php
 	}
 
@@ -162,9 +172,18 @@ class FileIntegrityPage {
 		$counts  = isset( $summary['counts'] ) && is_array( $summary['counts'] ) ? $summary['counts'] : array();
 		$changes = isset( $summary['changes'] ) && is_array( $summary['changes'] ) ? $summary['changes'] : array();
 		?>
-		<h2><?php echo esc_html__( 'Near-real-time integrity watchdog', 'ab-security-shield' ); ?></h2>
+		<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui helpers return fully escaped markup. ?>
+		<?php echo Ui::card_open( __( 'Near-real-time integrity watchdog', 'ab-security-shield' ) ); ?>
+		<?php if ( ! empty( $summary['partial'] ) || ! empty( $summary['truncated'] ) ) : ?>
+			<p>
+				<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui::pill() escapes its label. ?>
+				<?php echo Ui::pill( __( 'Partial coverage', 'ab-security-shield' ), 'warn' ); ?>
+				<?php echo esc_html__( 'The monitored set was truncated or the last run stopped at its budget, so not every file is watched.', 'ab-security-shield' ); ?>
+			</p>
+		<?php endif; ?>
 		<p><?php echo esc_html__( 'Optional 5-minute check (enable in Settings > Scans) over core critical files, wp-config.php (mtime/size/permissions only — its hash is never stored), .htaccess/.user.ini/web.config, PHP files in uploads and baseline files. Files are stat-checked first and hashed only when changed. The first run seeds silently; later changes alert once and stay listed here. WordPress cron runs when the site gets visits, so low-traffic sites may check less often. The watchdog never repairs, deletes or downloads anything.', 'ab-security-shield' ); ?></p>
-		<table class="widefat striped" style="max-width:760px;">
+		<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui table wrapper is static markup. ?>
+		<?php echo Ui::table_open(); ?>
 			<tbody>
 				<tr>
 					<th scope="row"><?php echo esc_html__( 'Status', 'ab-security-shield' ); ?></th>
@@ -187,7 +206,8 @@ class FileIntegrityPage {
 					<td><?php echo esc_html( 'invalid' === ( $summary['baseline_hmac'] ?? '' ) ? __( 'Baseline signature INVALID — baseline files are not watched until it is recreated.', 'ab-security-shield' ) : ( 'none' === ( $summary['baseline_hmac'] ?? 'none' ) ? __( 'No baseline; create one below to extend watchdog coverage to plugin/theme files.', 'ab-security-shield' ) : __( 'Baseline files included.', 'ab-security-shield' ) ) ); ?></td>
 				</tr>
 			</tbody>
-		</table>
+		<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui table wrapper is static markup. ?>
+		<?php echo Ui::table_close(); ?>
 		<?php if ( ! empty( $summary['last_change_at'] ) ) : ?>
 			<p><?php echo esc_html( sprintf( /* translators: %s: last change date/time. */ __( 'Last detected change: %s. Updates legitimately change files; review anything you cannot explain.', 'ab-security-shield' ), $this->format_time( (int) $summary['last_change_at'] ) ) ); ?></p>
 			<?php
@@ -210,6 +230,8 @@ class FileIntegrityPage {
 			<?php endforeach; ?>
 		<?php endif; ?>
 		<p class="description"><?php echo esc_html__( 'Trusted restoration only: restore a changed file from quarantine (hash-verified), an official WordPress/plugin/theme release, or a known-good backup — never from an unofficial source, and never let a tool auto-download a replacement. wp-config.php is watched by mtime/size/permissions only, so an attacker preserving those exactly could evade that one file; the malware signature scan still pattern-scans it.', 'ab-security-shield' ); ?></p>
+		<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Static markup. ?>
+		<?php echo Ui::card_close(); ?>
 		<?php
 	}
 
@@ -224,13 +246,27 @@ class FileIntegrityPage {
 		$summary = $integrity->baseline()->summary();
 		$result  = isset( $state['baseline'] ) && is_array( $state['baseline'] ) ? $state['baseline'] : null;
 		?>
-		<h2><?php echo esc_html__( 'Plugin/theme integrity baseline', 'ab-security-shield' ); ?></h2>
+		<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui helpers return fully escaped markup. ?>
+		<?php echo Ui::card_open( __( 'Plugin/theme integrity baseline', 'ab-security-shield' ) ); ?>
+		<?php if ( null !== $summary ) : ?>
+			<p>
+				<?php
+				$hmac_badge = isset( $summary['hmac_status'] ) ? (string) $summary['hmac_status'] : 'unsigned-legacy';
+				$badge_html = Ui::pill(
+					'valid' === $hmac_badge ? __( 'Signed baseline — signature valid', 'ab-security-shield' ) : ( 'invalid' === $hmac_badge ? __( 'Baseline signature INVALID', 'ab-security-shield' ) : __( 'Unsigned baseline (legacy)', 'ab-security-shield' ) ),
+					'valid' === $hmac_badge ? 'ok' : ( 'invalid' === $hmac_badge ? 'danger' : 'warn' )
+				);
+				// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui::pill() escapes its label.
+				echo $badge_html;
+				?>
+			</p>
+		<?php endif; ?>
 		<p><?php echo esc_html__( 'A baseline is a hash snapshot of your plugin and theme files that you create yourself. Later comparisons report which files changed, appeared or disappeared since that snapshot — including after updates, which legitimately change files. A baseline is change detection only, NOT proof of cleanliness: if the site was already infected when you created it, the baseline simply records the infected files as normal. Create or replace it only when you believe the site is clean, ideally right after a verified-clean update or restore.', 'ab-security-shield' ); ?></p>
 
 		<?php if ( null === $summary ) : ?>
 			<div class="notice notice-info"><p><?php echo esc_html__( 'No baseline exists yet. Scheduled integrity scans will include a baseline comparison once you create one.', 'ab-security-shield' ); ?></p></div>
 		<?php else : ?>
-			<table class="widefat striped" style="max-width:720px;">
+			<?php echo Ui::table_open(); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui table wrapper is static markup. ?>
 				<tbody>
 					<tr>
 						<th scope="row"><?php echo esc_html__( 'Baseline created', 'ab-security-shield' ); ?></th>
@@ -261,8 +297,8 @@ class FileIntegrityPage {
 						</td>
 					</tr>
 				</tbody>
-			</table>
-			<table class="widefat striped" style="max-width:900px;margin-top:12px;">
+			<?php echo Ui::table_close(); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui table wrapper is static markup. ?>
+			<?php echo Ui::table_open(); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui table wrapper is static markup. ?>
 				<thead><tr>
 					<th scope="col"><?php echo esc_html__( 'Component', 'ab-security-shield' ); ?></th>
 					<th scope="col"><?php echo esc_html__( 'Type', 'ab-security-shield' ); ?></th>
@@ -281,8 +317,8 @@ class FileIntegrityPage {
 					</tr>
 				<?php endforeach; ?>
 				</tbody>
-			</table>
-			<table class="widefat striped" style="max-width:720px;margin-top:12px;">
+			<?php echo Ui::table_close(); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui table wrapper is static markup. ?>
+			<?php echo Ui::table_open(); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui table wrapper is static markup. ?>
 				<tbody>
 					<tr>
 						<th scope="row"><?php echo esc_html__( 'Baseline signature (HMAC)', 'ab-security-shield' ); ?></th>
@@ -324,7 +360,7 @@ class FileIntegrityPage {
 						</tr>
 					<?php endif; ?>
 				</tbody>
-			</table>
+			<?php echo Ui::table_close(); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui table wrapper is static markup. ?>
 
 			<?php if ( null !== $result && ! empty( $result['custom_rejected'] ) ) : ?>
 				<div class="notice notice-warning"><p>
@@ -335,7 +371,7 @@ class FileIntegrityPage {
 				</p></div>
 			<?php endif; ?>
 			<?php if ( null !== $result && ( $result['counts']['changed'] + $result['counts']['new'] + $result['counts']['missing'] + ( isset( $result['counts']['permission_changed'] ) ? $result['counts']['permission_changed'] : 0 ) ) > 0 ) : ?>
-				<table class="widefat striped" style="max-width:900px;margin-top:12px;">
+				<?php echo Ui::table_open(); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui table wrapper is static markup. ?>
 					<thead>
 						<tr>
 							<th scope="col"><?php echo esc_html__( 'Component', 'ab-security-shield' ); ?></th>
@@ -355,7 +391,7 @@ class FileIntegrityPage {
 							</tr>
 						<?php endforeach; ?>
 					</tbody>
-				</table>
+				<?php echo Ui::table_close(); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui table wrapper is static markup. ?>
 				<?php
 				$this->render_findings( __( 'Changed since baseline', 'ab-security-shield' ), $result['findings']['changed'], (int) $result['counts']['changed'] );
 				$this->render_findings( __( 'New since baseline', 'ab-security-shield' ), $result['findings']['new'], (int) $result['counts']['new'] );
@@ -387,6 +423,8 @@ class FileIntegrityPage {
 				<?php submit_button( __( 'Delete baseline', 'ab-security-shield' ), 'delete', 'submit', false ); ?>
 			</form>
 		<?php endif; ?>
+		<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Static markup. ?>
+		<?php echo Ui::card_close(); ?>
 		<?php
 	}
 
@@ -481,25 +519,39 @@ class FileIntegrityPage {
 	}
 
 	/**
-	 * Render one findings list, capped with an exact total.
+	 * Render one findings list as a table, capped with an
+	 * exact total.
 	 *
-	 * @param string   $title    Section title.
-	 * @param string[] $paths    Stored finding paths.
-	 * @param int      $total    Exact total count.
+	 * @param string   $title Section title.
+	 * @param string[] $paths Stored finding paths.
+	 * @param int      $total Exact total count.
 	 * @return void
 	 */
 	private function render_findings( $title, array $paths, $total ) {
 		if ( 0 === $total ) {
 			return;
 		}
-
 		?>
-		<h2><?php echo esc_html( $title ); ?> (<?php echo esc_html( (string) $total ); ?>)</h2>
-		<ul class="abss-findings">
-			<?php foreach ( array_slice( $paths, 0, 100 ) as $path ) : ?>
-				<li><code><?php echo esc_html( $path ); ?></code></li>
-			<?php endforeach; ?>
-		</ul>
+		<h3><?php echo esc_html( $title ); ?> (<?php echo esc_html( (string) $total ); ?>)</h3>
+		<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui table wrapper is static markup. ?>
+		<?php echo Ui::table_open(); ?>
+		<thead><tr>
+			<th scope="col"><?php echo esc_html__( 'Path', 'ab-security-shield' ); ?></th>
+			<th scope="col"><?php echo esc_html__( 'Result', 'ab-security-shield' ); ?></th>
+		</tr></thead>
+		<tbody>
+		<?php foreach ( array_slice( $paths, 0, 100 ) as $path ) : ?>
+			<tr>
+				<td><code><?php echo esc_html( $path ); ?></code></td>
+				<td>
+					<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui::pill() escapes its label. ?>
+					<?php echo Ui::pill( $title, 'warn' ); ?>
+				</td>
+			</tr>
+		<?php endforeach; ?>
+		</tbody>
+		<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui table wrapper is static markup. ?>
+		<?php echo Ui::table_close(); ?>
 		<?php if ( $total > 100 ) : ?>
 			<p class="description">
 				<?php

@@ -288,6 +288,26 @@ class ABSS_Fake_WPDB {
 			);
 		}
 
+		$activity = $this->activity_filter( $query, $table );
+		if ( null !== $activity && false === strpos( $query, 'GROUP BY' ) ) {
+			$rows = $activity;
+			if ( false !== strpos( $query, 'ORDER BY created_at DESC' ) ) {
+				usort(
+					$rows,
+					static function ( $a, $b ) {
+						$by_time = strcmp( $b->created_at, $a->created_at );
+						return 0 !== $by_time ? $by_time : $b->id - $a->id;
+					}
+				);
+			}
+			if ( preg_match( '/LIMIT (\d+) OFFSET (\d+)/', $query, $limit ) ) {
+				$rows = array_slice( $rows, (int) $limit[2], (int) $limit[1] );
+			} elseif ( preg_match( '/LIMIT (\d+)/', $query, $limit ) ) {
+				$rows = array_slice( $rows, 0, (int) $limit[1] );
+			}
+			return $rows;
+		}
+
 		if ( false !== strpos( $query, 'GROUP BY event_type' )
 			&& preg_match( "/event_type IN \(([^)]*)\) AND created_at >= '([^']*)'/", $query, $m ) ) {
 			preg_match_all( "/'([^']*)'/", $m[1], $type_matches );
@@ -457,6 +477,11 @@ class ABSS_Fake_WPDB {
 				$total += strlen( (string) $row->option_value );
 			}
 			return (string) $total;
+		}
+
+		$activity = $this->activity_filter( $query, $table );
+		if ( null !== $activity ) {
+			return (string) count( $activity );
 		}
 
 		$core = $this->core_filter( $query, $table );
@@ -882,6 +907,67 @@ class ABSS_Fake_WPDB {
 	 * Evaluate the plugin's core-table query shapes against seeded
 	 * rows. Returns filtered rows, or null if not a core shape.
 	 */
+	// Activity-log predicates: event_type IN/=, ip_address =,
+	// user_login LIKE, created_at >=/<=. Returns filtered rows
+	// or null when the query is not an activity-log query.
+	private function activity_filter( $query, $table ) {
+		if ( false === strpos( (string) $table, 'abss_activity_log' ) ) {
+			return null;
+		}
+		$rows = $this->rows( $table );
+		if ( preg_match( "/event_type IN \(([^)]*)\)/", $query, $m ) ) {
+			preg_match_all( "/'([^']*)'/", $m[1], $type_matches );
+			$wanted = $type_matches[1];
+			$rows   = array_filter(
+				$rows,
+				static function ( $row ) use ( $wanted ) {
+					return isset( $row->event_type ) && in_array( $row->event_type, $wanted, true );
+				}
+			);
+		} elseif ( preg_match( "/event_type = '([^']*)'/", $query, $m ) ) {
+			$rows = array_filter(
+				$rows,
+				static function ( $row ) use ( $m ) {
+					return isset( $row->event_type ) && $row->event_type === $m[1];
+				}
+			);
+		}
+		if ( preg_match( "/ip_address = '([^']*)'/", $query, $m ) ) {
+			$rows = array_filter(
+				$rows,
+				static function ( $row ) use ( $m ) {
+					return isset( $row->ip_address ) && $row->ip_address === $m[1];
+				}
+			);
+		}
+		if ( preg_match( "/user_login LIKE '([^']*)'/", $query, $m ) ) {
+			$pattern = $m[1];
+			$rows    = array_filter(
+				$rows,
+				function ( $row ) use ( $pattern ) {
+					return isset( $row->user_login ) && $this->like_match( $pattern, $row->user_login );
+				}
+			);
+		}
+		if ( preg_match( "/created_at >= '([^']*)'/", $query, $m ) ) {
+			$rows = array_filter(
+				$rows,
+				static function ( $row ) use ( $m ) {
+					return isset( $row->created_at ) && $row->created_at >= $m[1];
+				}
+			);
+		}
+		if ( preg_match( "/created_at <= '([^']*)'/", $query, $m ) ) {
+			$rows = array_filter(
+				$rows,
+				static function ( $row ) use ( $m ) {
+					return isset( $row->created_at ) && $row->created_at <= $m[1];
+				}
+			);
+		}
+		return array_values( $rows );
+	}
+
 	private function core_filter( $query, $table ) {
 		$rows = $this->rows( $table );
 

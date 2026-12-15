@@ -172,8 +172,9 @@ class TwoFactor {
 		add_filter( 'authenticate', array( $this, 'verify_login' ), 50, 3 );
 		add_action( 'deleted_user', array( $this, 'cleanup_deleted_user' ) );
 		add_action( 'application_password_did_authenticate', array( $this, 'note_app_password_auth' ) );
-		add_action( 'login_form', array( $this, 'render_login_field' ) );
-		add_action( 'woocommerce_login_form', array( $this, 'render_woocommerce_login_field' ) );
+		// Login-form order: username/password (core), then 2FA (10), passkey (20), CAPTCHA layers (30/40).
+		add_action( 'login_form', array( $this, 'render_login_field' ), 10 );
+		add_action( 'woocommerce_login_form', array( $this, 'render_woocommerce_login_field' ), 10 );
 		add_action( 'admin_init', array( $this, 'enforce_admin_enrolment' ) );
 		add_filter( 'rest_pre_dispatch', array( $this, 'enforce_admin_enrolment_rest' ), 10, 3 );
 	}

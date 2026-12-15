@@ -190,3 +190,17 @@ if ( ! class_exists( 'WP_User' ) ) {
 	}
 }
 
+
+function human_time_diff( $from, $to = 0 ) {
+	$diff = abs( (int) $to - (int) $from );
+	if ( $diff < 60 ) {
+		return $diff . ' secs';
+	}
+	if ( $diff < 3600 ) {
+		return round( $diff / 60 ) . ' mins';
+	}
+	if ( $diff < 86400 ) {
+		return round( $diff / 3600 ) . ' hours';
+	}
+	return round( $diff / 86400 ) . ' days';
+}

@@ -2,7 +2,7 @@
 
 Lightweight WordPress security plugin for small business and WooCommerce sites, by [AB Siddik Shakib](https://absiddikshakib.com/).
 
-> **Status: 2.3.9.** Tested on a local WordPress 7.2 install (including WooCommerce 11.3.2 and Elementor 4.4.3) and with the official Plugin Check tool. As with any security plugin, test on staging first and keep a current backup.
+> **Status: 2.4.0.** Tested on a local WordPress 7.2 install (including WooCommerce 11.3.2 and Elementor 4.4.3) and with the official Plugin Check tool. As with any security plugin, test on staging first and keep a current backup.
 
 ## Features
 
@@ -25,6 +25,7 @@ Lightweight WordPress security plugin for small business and WooCommerce sites, 
 - **Opt-in auto-update of vulnerable plugins** (off by default) — WordPress.org fixing packages only, gated (exclude list, delay, major-jump/themes opt-in, maintenance hour), logged and emailed, no automatic rollback.
 - **Backup / restore** — manual + scheduled (daily/weekly, off by default) database/files/full backups (wp-content plugins/themes/uploads/mu-plugins; caches/symlinks/over-cap files skipped and reported) as hash-manifested zips in protected `wp-content/abss-backups/` storage, retention (default newest 5), optional passphrase encryption for manual backups (AES-256-GCM + PBKDF2; passphrase never stored, lost = unrecoverable), hash-verified download, verified import, and typed-confirmation restore with full archive/SQL validation, pre-restore safety backup and maintenance mode. Pre-auto-update backup on by default (update skipped if it fails). Limits: PHP time/memory/disk on large sites, same table prefix required, file restore never deletes newer files, wp-config/core not included, on-server storage is not off-site backup — download copies and keep host-level backups.
 - **Guided setup wizard + suggested next steps** — nine steps (site-type presets Blog/WooCommerce/Agency/Custom with exact change preview, login/2FA, WAF monitor-first, bot/CAPTCHA provider, malware scan + first scan, backup schedule/retention, email alerts + test, central role, finish summary); fresh installs open it after activation, existing installs get a dismissible banner once (never forced), every step skippable, progress resumes, re-runnable from the dashboard, changes via the validated settings path and activity-logged, secrets never in wizard state/logs. Dashboard checklist tracks enrol-2FA, monitor→block switches, first scan/backup and backup schedule with direct links and dismiss.
+- **Redesigned admin (2.4.0)** — eight menus (Dashboard, Firewall & Bots, Scans & Integrity, Access & Auth, Activity Log, Database & Recovery, Central, Settings) with in-page tabs; Settings split into seven tabs (WAF & Rate Limiting, Login & IP/Country, Bot & CAPTCHA, Hardening & Headers with safe/risky toggles separated, Scans & Auto-Update, Two-Factor & Sessions, Alerts / Feeds / Logs), each saving without disturbing the others (hidden carry of all other settings; secrets masked behind a Replace toggle, never echoed; WAF exclusions preserved). Sticky unsaved-changes save bar, drawers and filter pills are progressive enhancement — every flow works without JavaScript. Old page slugs and settings-section links redirect to the new page/tab; handler redirects land on the relevant tab with a visible notice.
 - **Honest dashboard** — real configured state per module, no invented security score.
 
 ## Requirements
@@ -33,9 +34,9 @@ Lightweight WordPress security plugin for small business and WooCommerce sites, 
 - PHP 8.1+
 - Multisite: per-site settings/state, no network-admin UI; configure each site separately
 
-## Upgrade / rollback (2.3.9)
+## Upgrade / rollback (2.4.0)
 
-Adds the guided setup wizard and dashboard suggested-next-steps checklist. Updating preserves settings and needs no migration; existing installs see a dismissible setup banner once, fresh installs open the wizard after activation (Skip setup always available). Rollback: restore the 2.3.8 plugin files (wizard progress state is ignored by the older version).
+Admin redesign only (eight menus with tabs; Settings in seven tabs). Updating preserves settings, handlers and defaults and needs no migration; old bookmarks redirect to the new page/tab. Rollback: restore the 2.3.9 plugin files; settings are read unchanged.
 
 ## Installation
 

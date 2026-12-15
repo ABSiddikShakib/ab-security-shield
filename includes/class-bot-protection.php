@@ -214,8 +214,9 @@ class BotProtection {
 		}
 
 		// Login (core + WooCommerce my-account / checkout login).
-		add_action( 'login_form', array( $this, 'render_login_fields' ) );
-		add_action( 'woocommerce_login_form', array( $this, 'render_login_fields' ) );
+		// CAPTCHA layer: after 2FA (10) and passkey (20).
+		add_action( 'login_form', array( $this, 'render_login_fields' ), 30 );
+		add_action( 'woocommerce_login_form', array( $this, 'render_login_fields' ), 30 );
 		// Priority 29: after IP blocking (25), before login
 		// lockout counting (30) and two-factor (50). A bot
 		// block is not a countable credential failure.

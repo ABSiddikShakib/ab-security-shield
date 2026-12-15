@@ -38,8 +38,6 @@ class LockoutsPage {
 		$just_unlocked = isset( $_GET['abss-unlocked'] ) && '1' === sanitize_text_field( wp_unslash( $_GET['abss-unlocked'] ) );
 
 		?>
-		<div class="wrap abss-wrap">
-			<h1><?php echo esc_html__( 'Login Lockouts', 'ab-security-shield' ); ?></h1>
 
 			<?php if ( $just_unlocked ) : ?>
 				<div class="notice notice-success is-dismissible">
@@ -58,13 +56,17 @@ class LockoutsPage {
 			<?php if ( empty( $lockouts ) ) : ?>
 				<p><strong><?php echo esc_html__( 'No active lockouts.', 'ab-security-shield' ); ?></strong></p>
 			<?php else : ?>
-				<table class="widefat striped">
+				<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui helpers return fully escaped markup. ?>
+				<?php echo Ui::card_open( __( 'Currently locked out', 'ab-security-shield' ) ); ?>
+				<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui table wrapper is static markup. ?>
+				<?php echo Ui::table_open(); ?>
 					<thead>
 						<tr>
 							<th scope="col"><?php echo esc_html__( 'IP address', 'ab-security-shield' ); ?></th>
 							<th scope="col"><?php echo esc_html__( 'Username', 'ab-security-shield' ); ?></th>
-							<th scope="col"><?php echo esc_html__( 'Failed attempts', 'ab-security-shield' ); ?></th>
+							<th scope="col"><?php echo esc_html__( 'Failures', 'ab-security-shield' ); ?></th>
 							<th scope="col"><?php echo esc_html__( 'Locked until', 'ab-security-shield' ); ?></th>
+							<th scope="col"><?php echo esc_html__( 'Time left (TTL)', 'ab-security-shield' ); ?></th>
 							<th scope="col"><?php echo esc_html__( 'Action', 'ab-security-shield' ); ?></th>
 						</tr>
 					</thead>
@@ -73,8 +75,12 @@ class LockoutsPage {
 							<tr>
 								<td><code><?php echo esc_html( $lockout->ip_address ); ?></code></td>
 								<td><?php echo esc_html( LoginProtection::IP_LIMIT_USERNAME === $lockout->username ? __( '(all usernames from this IP)', 'ab-security-shield' ) : $lockout->username ); ?></td>
-								<td><?php echo esc_html( (string) (int) $lockout->attempts ); ?></td>
+								<td>
+									<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui::pill() escapes its label. ?>
+									<?php echo Ui::pill( (string) (int) $lockout->attempts, (int) $lockout->attempts >= 10 ? 'danger' : 'warn' ); ?>
+								</td>
 								<td><?php echo esc_html( $this->format_time( $lockout->locked_until ) ); ?></td>
+								<td><?php echo esc_html( $this->ttl_label( (string) $lockout->locked_until ) ); ?></td>
 								<td>
 									<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
 										<input type="hidden" name="action" value="abss_unlock_login" />
@@ -87,10 +93,31 @@ class LockoutsPage {
 							</tr>
 						<?php endforeach; ?>
 					</tbody>
-				</table>
+				<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui table wrapper is static markup. ?>
+				<?php echo Ui::table_close(); ?>
+				<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Static markup. ?>
+				<?php echo Ui::card_close(); ?>
 			<?php endif; ?>
-		</div>
 		<?php
+	}
+
+	/**
+	 * Human time left on a lockout (TTL).
+	 *
+	 * @param string $locked_until Stored lock expiry (UTC).
+	 * @return string
+	 */
+	private function ttl_label( $locked_until ) {
+		$expiry = strtotime( $locked_until . ' UTC' );
+		if ( false === $expiry ) {
+			return '—';
+		}
+		$remaining = $expiry - time();
+		if ( $remaining <= 0 ) {
+			return __( 'Expired', 'ab-security-shield' );
+		}
+		/* translators: %s: human-readable duration. */
+		return sprintf( __( '%s left', 'ab-security-shield' ), human_time_diff( 0, $remaining ) );
 	}
 
 	/**

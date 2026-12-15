@@ -1290,10 +1290,10 @@ $dashboard_html          = capture(
 check( 'dashboard shows WAF coverage counters', false !== strpos( $dashboard_html, 'Coverage today:' ) && false !== strpos( $dashboard_html, 'inspected' ) && false !== strpos( $dashboard_html, 'oversized' ) );
 $malware_html = capture(
 	static function () {
-		( new MalwareScanPage() )->render();
+		( new MalwareScanPage() )->render_quarantine_tab();
 	}
 );
-check( 'malware page shows quarantine protection + nginx snippet', false !== strpos( $malware_html, 'Quarantine directory' ) && false !== strpos( $malware_html, 'location ^~ /wp-content/abss-quarantine/' ) && false !== strpos( $malware_html, 'deny all;' ) );
+check( 'quarantine tab shows protection + nginx snippet', false !== strpos( $malware_html, 'Quarantine directory' ) && false !== strpos( $malware_html, 'location ^~ /wp-content/abss-quarantine/' ) && false !== strpos( $malware_html, 'deny all;' ) );
 
 remove_tree( rtrim( $base, '/' ) );
 delete_option( Quarantine::ITEMS_OPTION );

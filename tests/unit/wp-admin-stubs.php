@@ -55,8 +55,16 @@ function esc_attr__( $text, $domain = 'default' ) {
 	return esc_attr( $text );
 }
 
+function esc_html_e( $text, $domain = 'default' ) {
+	echo esc_html( $text );
+}
+
+function esc_attr_e( $text, $domain = 'default' ) {
+	echo esc_attr( $text );
+}
+
 function checked( $checked, $current = true, $echo = true ) {
-	$result = (bool) $checked === (bool) $current ? " checked='checked'" : '';
+	$result = ( is_bool( $checked ) || is_bool( $current ) ? (bool) $checked === (bool) $current : (string) $checked === (string) $current ) ? " checked='checked'" : '';
 	if ( $echo ) {
 		echo $result;
 	}

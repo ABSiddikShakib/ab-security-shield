@@ -1004,6 +1004,91 @@ class ActivityLog {
 	}
 
 	/**
+	 * Query events with presentation filters (read-only).
+	 *
+	 * @param array<string,mixed> $filters {
+	 *     Optional filters.
+	 *
+	 *     @type string[]|null $event_types Known types to include;
+	 *                                      null = all, empty = none.
+	 *     @type string        $ip          Exact IP address.
+	 *     @type string        $user        Username substring.
+	 *     @type string        $date_from   Y-m-d lower bound (UTC).
+	 *     @type string        $date_to     Y-m-d upper bound (UTC).
+	 * }
+	 * @param int                 $page     Page number.
+	 * @param int                 $per_page Rows per page.
+	 * @return array{rows:array<int,object>,total:int}
+	 */
+	public function query_events( array $filters, $page = 1, $per_page = 20 ) {
+		global $wpdb;
+
+		$page     = max( 1, (int) $page );
+		$per_page = max( 1, min( 100, (int) $per_page ) );
+		$offset   = ( $page - 1 ) * $per_page;
+
+		$where = array();
+		$args  = array( self::table_name() );
+
+		if ( isset( $filters['event_types'] ) && is_array( $filters['event_types'] ) ) {
+			$known = self::event_types();
+			$types = array_values(
+				array_filter(
+					array_unique( array_map( 'strval', $filters['event_types'] ) ),
+					static function ( $type ) use ( $known ) {
+						return isset( $known[ $type ] );
+					}
+				)
+			);
+			if ( empty( $types ) ) {
+				return array(
+					'rows'  => array(),
+					'total' => 0,
+				);
+			}
+			$where[] = 'event_type IN (' . implode( ', ', array_fill( 0, count( $types ), '%s' ) ) . ')';
+			$args    = array_merge( $args, $types );
+		}
+		if ( ! empty( $filters['ip'] ) ) {
+			$where[] = 'ip_address = %s';
+			$args[]  = (string) $filters['ip'];
+		}
+		if ( ! empty( $filters['user'] ) ) {
+			$where[] = 'user_login LIKE %s';
+			$args[]  = '%' . $wpdb->esc_like( (string) $filters['user'] ) . '%';
+		}
+		if ( ! empty( $filters['date_from'] )
+			&& preg_match( '/^\d{4}-\d{2}-\d{2}$/', (string) $filters['date_from'] ) ) {
+			$where[] = 'created_at >= %s';
+			$args[]  = (string) $filters['date_from'] . ' 00:00:00';
+		}
+		if ( ! empty( $filters['date_to'] )
+			&& preg_match( '/^\d{4}-\d{2}-\d{2}$/', (string) $filters['date_to'] ) ) {
+			$where[] = 'created_at <= %s';
+			$args[]  = (string) $filters['date_to'] . ' 23:59:59';
+		}
+
+		$where_sql = empty( $where ) ? '' : ' WHERE ' . implode( ' AND ', $where );
+
+		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- Custom plugin table; $where_sql contains only fixed fragments and generated %s placeholders, every value goes through prepare().
+		$total = (int) $wpdb->get_var(
+			$wpdb->prepare( "SELECT COUNT(*) FROM %i{$where_sql}", $args )
+		);
+		$rows  = $wpdb->get_results(
+			$wpdb->prepare(
+				"SELECT id, event_type, user_id, user_login, ip_address, description, created_at, prev_hash, row_hash FROM %i{$where_sql} ORDER BY created_at DESC, id DESC LIMIT %d OFFSET %d",
+				array_merge( $args, array( $per_page, $offset ) )
+			)
+		);
+		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber
+
+		return array(
+			'rows'  => is_array( $rows ) ? $rows : array(),
+			'total' => $total,
+		);
+	}
+
+	/**
 	 * Count events by type since a timestamp (UTC storage).
 	 * Unknown types are ignored; every requested known type is
 	 * present in the result, zero-filled. One bounded,

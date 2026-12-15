@@ -1,4 +1,55 @@
-/* AB Security Shield admin styles. Native wp-admin look, minimal additions. */
+/* AB Security Shield admin styles — v2.4.0 design system.
+   Native wp-admin look; tokens scoped to .abss-wrap so nothing
+   leaks into the rest of wp-admin. Existing class names keep
+   working (settings, wizard and module pages use them). */
+
+.abss-wrap {
+	--abss-bg: #f0f0f1;
+	--abss-surface: #fff;
+	--abss-border: #c3c4c7;
+	--abss-text: #1d2327;
+	--abss-muted: #50575e;
+	--abss-ok: #007017;
+	--abss-ok-bg: #edfaef;
+	--abss-ok-border: #68de7c;
+	--abss-warn: #996800;
+	--abss-warn-bg: #fcf9e8;
+	--abss-warn-border: #f0c33c;
+	--abss-danger: #b32d2e;
+	--abss-danger-bg: #fcf0f1;
+	--abss-danger-border: #d63638;
+	--abss-info: #0a4b78;
+	--abss-info-bg: #f0f6fc;
+	--abss-info-border: #72aee6;
+	--abss-radius: 6px;
+	--abss-shadow: 0 1px 1px rgba(0, 0, 0, 0.04);
+	max-width: 1320px;
+	padding: 20px 24px;
+	color: var(--abss-text);
+}
+
+/* Tab-group pages nest an existing page renderer's own wrap;
+   the outer wrap owns width/padding, the inner one is inert. */
+.abss-wrap .abss-wrap {
+	max-width: none;
+	padding: 0;
+	margin: 0;
+}
+
+/* Cards and grids */
+
+.abss-wrap .abss-card {
+	background: var(--abss-surface);
+	border: 1px solid var(--abss-border);
+	border-radius: var(--abss-radius);
+	padding: 20px;
+	box-shadow: var(--abss-shadow);
+}
+
+.abss-wrap .abss-card h2,
+.abss-wrap .abss-card h3 {
+	margin-top: 0;
+}
 
 .abss-wrap .abss-grid {
 	display: grid;
@@ -7,56 +58,297 @@
 	margin: 16px 0;
 }
 
-.abss-wrap .abss-card {
-	background: #fff;
-	border: 1px solid #c3c4c7;
-	border-radius: 4px;
-	padding: 16px 20px;
+.abss-wrap .abss-kpi-grid {
+	display: grid;
+	grid-template-columns: repeat(4, 1fr);
+	gap: 16px;
+	margin: 16px 0;
 }
 
-.abss-wrap .abss-card h2 {
-	margin-top: 0;
+.abss-wrap .abss-kpi-label {
+	margin: 0 0 4px;
+	color: var(--abss-muted);
+	font-size: 12px;
+	font-weight: 600;
+	text-transform: uppercase;
+	letter-spacing: 0.04em;
+}
+
+.abss-wrap .abss-kpi-value {
+	margin: 0 0 4px;
+	font-size: 24px;
+	font-weight: 600;
+	line-height: 1.2;
+}
+
+.abss-wrap .abss-kpi-detail {
+	margin: 0;
+	color: var(--abss-muted);
+}
+
+.abss-wrap .abss-posture-grid {
+	display: grid;
+	grid-template-columns: 1fr 1fr;
+	gap: 16px;
+	margin: 16px 0;
+}
+
+.abss-wrap .abss-posture-head {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+}
+
+.abss-wrap .abss-posture-head h3 {
+	margin: 0;
 }
 
 .abss-wrap .abss-status {
 	margin: 8px 0;
 }
 
+.abss-wrap .abss-detail {
+	color: var(--abss-muted);
+}
+
+.abss-wrap .abss-meta {
+	color: var(--abss-muted);
+}
+
+/* Status pills: icon + label, never colour-only */
+
 .abss-wrap .abss-pill {
-	display: inline-block;
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
 	padding: 2px 10px;
+	border: 1px solid var(--abss-border);
 	border-radius: 999px;
+	background: var(--abss-bg);
+	color: var(--abss-muted);
 	font-size: 12px;
 	font-weight: 600;
 	line-height: 1.8;
 	margin-right: 6px;
+	vertical-align: middle;
 }
 
+.abss-wrap .abss-pill .dashicons {
+	width: 14px;
+	height: 14px;
+	font-size: 14px;
+	line-height: 1.4;
+}
+
+.abss-wrap .abss-pill-ok,
 .abss-wrap .abss-pill-on {
-	background: #edfaef;
-	color: #007017;
-	border: 1px solid #68de7c;
+	background: var(--abss-ok-bg);
+	color: var(--abss-ok);
+	border-color: var(--abss-ok-border);
 }
 
-.abss-wrap .abss-pill-off {
-	background: #f6f7f7;
-	color: #50575e;
-	border: 1px solid #c3c4c7;
-}
-
+.abss-wrap .abss-pill-warn,
 .abss-wrap .abss-pill-phase {
-	background: #fcf9e8;
-	color: #996800;
-	border: 1px solid #f0c33c;
+	background: var(--abss-warn-bg);
+	color: var(--abss-warn);
+	border-color: var(--abss-warn-border);
 }
 
-.abss-wrap .abss-detail {
-	color: #50575e;
+.abss-wrap .abss-pill-danger {
+	background: var(--abss-danger-bg);
+	color: var(--abss-danger);
+	border-color: var(--abss-danger-border);
 }
 
-.abss-wrap .abss-meta {
-	color: #646970;
+.abss-wrap .abss-pill-info {
+	background: var(--abss-info-bg);
+	color: var(--abss-info);
+	border-color: var(--abss-info-border);
 }
+
+.abss-wrap .abss-pill-neutral,
+.abss-wrap .abss-pill-off {
+	background: var(--abss-bg);
+	color: var(--abss-muted);
+	border-color: var(--abss-border);
+}
+
+/* Emergency bypass banner */
+
+.abss-wrap .abss-bypass-banner {
+	background: var(--abss-danger-bg);
+	border: 1px solid var(--abss-danger-border);
+	border-left-width: 4px;
+	border-radius: var(--abss-radius);
+	padding: 12px 16px;
+	margin: 16px 0;
+}
+
+.abss-wrap .abss-bypass-banner p {
+	margin: 4px 0;
+}
+
+/* Action-needed panel */
+
+.abss-wrap .abss-action-list {
+	margin: 0;
+	padding: 0;
+	list-style: none;
+}
+
+.abss-wrap .abss-action-list li {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 8px;
+	padding: 8px 0;
+	border-top: 1px solid var(--abss-border);
+}
+
+.abss-wrap .abss-action-list li:first-child {
+	border-top: 0;
+}
+
+.abss-wrap .abss-calm {
+	color: var(--abss-muted);
+	margin: 0;
+}
+
+/* Tabs (plain links; core nav-tab styling does the rest) */
+
+.abss-wrap .abss-tabs {
+	margin: 12px 0 16px;
+}
+
+/* Tables scroll horizontally instead of breaking the layout */
+
+.abss-wrap .abss-table-wrap {
+	overflow-x: auto;
+	margin: 12px 0;
+}
+
+.abss-wrap .abss-table-wrap > table {
+	margin: 0;
+}
+
+/* Segmented control (real radios, JS-free) */
+
+.abss-wrap .abss-segmented {
+	display: inline-flex;
+	flex-wrap: wrap;
+	border: 1px solid var(--abss-border);
+	border-radius: var(--abss-radius);
+	padding: 2px;
+	margin: 0;
+	background: var(--abss-bg);
+}
+
+.abss-wrap .abss-segmented-option {
+	margin: 0;
+	cursor: pointer;
+}
+
+.abss-wrap .abss-segmented-option input {
+	position: absolute;
+	opacity: 0;
+}
+
+.abss-wrap .abss-segmented-option span {
+	display: inline-block;
+	padding: 4px 12px;
+	border-radius: 4px;
+	color: var(--abss-muted);
+	font-weight: 600;
+}
+
+.abss-wrap .abss-segmented-option input:checked + span {
+	background: var(--abss-surface);
+	color: var(--abss-text);
+	box-shadow: var(--abss-shadow);
+}
+
+.abss-wrap .abss-segmented-option input:focus-visible + span {
+	outline: 2px solid var(--abss-info-border);
+	outline-offset: 1px;
+}
+
+/* Drawer (slide-over; opened by JS only) */
+
+.abss-wrap .abss-drawer-backdrop {
+	position: fixed;
+	inset: 0;
+	background: rgba(29, 35, 39, 0.5);
+	z-index: 100000;
+}
+
+.abss-wrap .abss-drawer {
+	position: fixed;
+	top: 0;
+	right: 0;
+	bottom: 0;
+	width: 480px;
+	max-width: 100vw;
+	background: var(--abss-surface);
+	border-left: 1px solid var(--abss-border);
+	box-shadow: -2px 0 8px rgba(0, 0, 0, 0.15);
+	z-index: 100001;
+	overflow-y: auto;
+	padding: 20px 24px;
+	box-sizing: border-box;
+}
+
+.abss-wrap .abss-drawer[hidden],
+.abss-wrap .abss-drawer-backdrop[hidden] {
+	display: none;
+}
+
+.abss-wrap .abss-drawer-head {
+	display: flex;
+	align-items: flex-start;
+	justify-content: space-between;
+	gap: 12px;
+}
+
+.abss-wrap .abss-drawer-head h2 {
+	margin-top: 0;
+}
+
+.abss-wrap .abss-drawer-close {
+	color: var(--abss-muted);
+	padding: 4px;
+}
+
+/* Sticky save bar (revealed by JS when a form is dirty) */
+
+.abss-wrap .abss-save-bar {
+	position: sticky;
+	bottom: 0;
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 12px;
+	background: var(--abss-surface);
+	border: 1px solid var(--abss-border);
+	border-radius: var(--abss-radius) var(--abss-radius) 0 0;
+	box-shadow: 0 -2px 8px rgba(0, 0, 0, 0.08);
+	padding: 12px 20px;
+	margin-top: 16px;
+	z-index: 10;
+}
+
+.abss-wrap .abss-save-bar[hidden] {
+	display: none;
+}
+
+.abss-wrap .abss-save-bar-note {
+	color: var(--abss-warn);
+	font-weight: 600;
+}
+
+/* Settings section nav (existing markup) */
 
 .abss-wrap .abss-section-nav {
 	display: flex;
@@ -76,15 +368,11 @@
 }
 
 .abss-wrap .abss-warning {
-	color: #996800;
+	color: var(--abss-warn);
 	max-width: 640px;
 }
 
-@media (max-width: 782px) {
-	.abss-wrap .abss-grid {
-		grid-template-columns: 1fr;
-	}
-}
+/* Suggested steps / wizard (existing markup) */
 
 .abss-suggested-steps {
 	margin: 16px 0;
@@ -151,4 +439,369 @@
 
 .abss-wizard-skipall {
 	margin-top: 16px;
+}
+
+
+/* Filter pills (plain GET links) */
+
+.abss-wrap .abss-filter-pills {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 6px;
+	margin: 0 0 12px;
+}
+
+.abss-wrap .abss-filter-pill {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	padding: 3px 12px;
+	border: 1px solid var(--abss-border);
+	border-radius: 999px;
+	background: var(--abss-surface);
+	color: var(--abss-muted);
+	font-weight: 600;
+	text-decoration: none;
+}
+
+.abss-wrap .abss-filter-pill:hover,
+.abss-wrap .abss-filter-pill:focus-visible {
+	color: var(--abss-text);
+	border-color: var(--abss-info-border);
+}
+
+.abss-wrap .abss-filter-pill-active {
+	background: var(--abss-info-bg);
+	border-color: var(--abss-info-border);
+	color: var(--abss-info);
+}
+
+.abss-wrap .abss-filter-count {
+	font-weight: 400;
+}
+
+/* Coverage bar (stacked, non-overlapping segments only) */
+
+.abss-wrap .abss-coverage-bar {
+	display: flex;
+	height: 14px;
+	border: 1px solid var(--abss-border);
+	border-radius: 999px;
+	overflow: hidden;
+	background: var(--abss-bg);
+	margin: 6px 0;
+}
+
+.abss-wrap .abss-coverage-seg {
+	display: block;
+	height: 100%;
+	min-width: 0;
+}
+
+.abss-wrap .abss-coverage-ok {
+	background: var(--abss-ok-border);
+}
+
+.abss-wrap .abss-coverage-warn {
+	background: var(--abss-warn-border);
+}
+
+.abss-wrap .abss-coverage-danger {
+	background: var(--abss-danger-border);
+}
+
+.abss-wrap .abss-coverage-info {
+	background: var(--abss-info-border);
+}
+
+.abss-wrap .abss-coverage-neutral {
+	background: var(--abss-border);
+}
+
+.abss-wrap .abss-coverage-legend {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 4px 16px;
+	margin: 0 0 8px;
+	padding: 0;
+	list-style: none;
+	color: var(--abss-muted);
+}
+
+.abss-wrap .abss-coverage-swatch {
+	display: inline-block;
+	width: 10px;
+	height: 10px;
+	border: 1px solid var(--abss-border);
+	border-radius: 2px;
+	margin-right: 6px;
+}
+
+/* Steps (scan progress, enrolment wizard) */
+
+.abss-wrap .abss-steps {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 8px 20px;
+	margin: 0 0 12px;
+	padding: 0;
+	list-style: none;
+}
+
+.abss-wrap .abss-step {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	margin: 0;
+	color: var(--abss-muted);
+}
+
+.abss-wrap .abss-step .dashicons {
+	font-size: 18px;
+	width: 18px;
+	height: 18px;
+}
+
+.abss-wrap .abss-step-done {
+	color: var(--abss-ok);
+}
+
+.abss-wrap .abss-step-current {
+	color: var(--abss-text);
+	font-weight: 700;
+}
+
+.abss-wrap .abss-step-skipped {
+	text-decoration: line-through;
+}
+
+.abss-wrap .abss-step-detail {
+	color: var(--abss-muted);
+	font-weight: 400;
+	font-size: 12px;
+}
+
+/* Progress bar */
+
+.abss-wrap .abss-progress {
+	height: 10px;
+	border: 1px solid var(--abss-border);
+	border-radius: 999px;
+	overflow: hidden;
+	background: var(--abss-bg);
+	margin: 6px 0 10px;
+}
+
+.abss-wrap .abss-progress > span {
+	display: block;
+	height: 100%;
+	background: var(--abss-info-border);
+}
+
+/* Radio cards (role picker) */
+
+.abss-wrap .abss-radio-cards {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+	gap: 12px;
+	border: 0;
+	margin: 0 0 16px;
+	padding: 0;
+}
+
+.abss-wrap .abss-radio-card {
+	display: block;
+	border: 1px solid var(--abss-border);
+	border-radius: var(--abss-radius);
+	padding: 14px 16px;
+	background: var(--abss-surface);
+	cursor: pointer;
+}
+
+.abss-wrap .abss-radio-card:has(input:checked) {
+	border-color: var(--abss-info-border);
+	background: var(--abss-info-bg);
+	box-shadow: var(--abss-shadow);
+}
+
+.abss-wrap .abss-radio-card:has(input:focus-visible) {
+	outline: 2px solid var(--abss-info-border);
+	outline-offset: 1px;
+}
+
+.abss-wrap .abss-radio-card-label {
+	display: block;
+	font-weight: 700;
+	margin: 4px 0;
+}
+
+.abss-wrap .abss-radio-card-desc {
+	display: block;
+	color: var(--abss-muted);
+}
+
+/* Bot pipeline layers */
+
+.abss-wrap .abss-pipeline {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+	gap: 12px;
+	margin: 0 0 12px;
+	padding: 0;
+	list-style: none;
+	counter-reset: abss-layer;
+}
+
+.abss-wrap .abss-pipeline-layer {
+	border: 1px solid var(--abss-border);
+	border-radius: var(--abss-radius);
+	padding: 12px 14px;
+	margin: 0;
+	background: var(--abss-bg);
+}
+
+.abss-wrap .abss-pipeline-layer h3 {
+	margin-top: 0;
+}
+
+/* Stacked forms, rule rows, inspect details, filters */
+
+.abss-wrap .abss-stacked-form label {
+	display: block;
+	margin: 0 0 10px;
+	font-weight: 600;
+}
+
+.abss-wrap .abss-stacked-form input[type="text"],
+.abss-wrap .abss-stacked-form input[type="password"],
+.abss-wrap .abss-stacked-form select,
+.abss-wrap .abss-stacked-form textarea {
+	display: block;
+	margin-top: 4px;
+	max-width: 100%;
+}
+
+.abss-wrap .abss-rule-row {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 8px;
+	align-items: center;
+	margin: 0 0 8px;
+}
+
+.abss-wrap .abss-inspect dt {
+	font-weight: 700;
+	margin-top: 10px;
+}
+
+.abss-wrap .abss-inspect dd {
+	margin: 2px 0 0;
+	overflow-wrap: anywhere;
+}
+
+.abss-wrap .abss-filter-form label {
+	font-weight: 600;
+	margin-right: 4px;
+}
+
+.abss-wrap .abss-filter-form input,
+.abss-wrap .abss-filter-form select {
+	margin-right: 12px;
+}
+
+.abss-wrap .abss-health-grid .abss-card,
+.abss-wrap .abss-incidents .abss-card {
+	margin: 0;
+}
+
+.abss-wrap .abss-countdown {
+	font-weight: 600;
+	color: var(--abss-warn);
+}
+
+.abss-wrap .abss-boundary-callout {
+	margin: 0 0 16px;
+}
+
+.abss-wrap td .button {
+	margin: 2px 4px 2px 0;
+}
+
+.abss-wrap details {
+	margin: 6px 0;
+}
+
+.abss-wrap details summary {
+	cursor: pointer;
+	font-weight: 600;
+}
+
+/* Profile screen: same tokens, constrained to the profile column */
+
+.abss-wrap.abss-profile {
+	max-width: 860px;
+	padding: 0;
+	background: transparent;
+}
+
+/* Small screens: single column, tighter padding */
+
+@media (max-width: 782px) {
+	.abss-wrap {
+		padding: 12px;
+	}
+
+	.abss-wrap .abss-grid,
+	.abss-wrap .abss-kpi-grid,
+	.abss-wrap .abss-posture-grid {
+		grid-template-columns: 1fr;
+	}
+
+	.abss-wrap .abss-card {
+		padding: 16px;
+	}
+
+	.abss-wrap .abss-drawer {
+		width: 100vw;
+		padding: 16px;
+	}
+
+	.abss-wrap .abss-steps,
+	.abss-wrap .abss-pipeline,
+	.abss-wrap .abss-radio-cards {
+		grid-template-columns: 1fr;
+		flex-direction: column;
+	}
+
+	.abss-wrap .abss-filter-form input,
+	.abss-wrap .abss-filter-form select {
+		margin: 0 0 8px;
+		max-width: 100%;
+	}
+}
+
+/* Settings tabs (v2.4.0): safe vs risky hardening, secrets */
+
+.abss-wrap .abss-hardening-safe,
+.abss-wrap .abss-hardening-risky {
+	border: 1px solid var(--abss-border);
+	border-radius: var(--abss-radius);
+	background: var(--abss-surface);
+	padding: 4px 20px 12px;
+	margin: 16px 0;
+}
+
+.abss-wrap .abss-hardening-risky {
+	border-color: var(--abss-danger-border);
+}
+
+.abss-wrap .abss-secret-saved {
+	font-weight: 600;
+	margin: 0 0 4px;
+}
+
+.abss-wrap .abss-secret-replace summary {
+	cursor: pointer;
+	color: var(--abss-accent, #2271b1);
+	margin-bottom: 6px;
 }

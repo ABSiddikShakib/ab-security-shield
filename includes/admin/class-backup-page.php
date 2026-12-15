@@ -288,8 +288,6 @@ class BackupPage {
 		$schedule = (string) Settings::get( 'backup_schedule', 'off' );
 		$next     = $this->backups->next_scheduled();
 		?>
-		<div class="wrap abss-wrap">
-			<h1><?php esc_html_e( 'Backup / restore', 'ab-security-shield' ); ?></h1>
 			<?php if ( null !== $flash ) : ?>
 				<div class="notice notice-<?php echo esc_attr( $flash['type'] ); ?> is-dismissible">
 					<p><?php echo esc_html( $flash['message'] ); ?></p>
@@ -309,7 +307,8 @@ class BackupPage {
 				</div>
 			<?php endif; ?>
 
-			<h2><?php esc_html_e( 'Create a backup now', 'ab-security-shield' ); ?></h2>
+			<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui helpers return fully escaped markup. ?>
+			<?php echo Ui::card_open( __( 'Create a backup now', 'ab-security-shield' ) ); ?>
 			<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
 				<input type="hidden" name="action" value="abss_backup_create" />
 				<?php wp_nonce_field( 'abss_backup_create' ); ?>
@@ -340,7 +339,14 @@ class BackupPage {
 				<?php submit_button( __( 'Create backup', 'ab-security-shield' ) ); ?>
 			</form>
 
-			<h2><?php esc_html_e( 'Schedule', 'ab-security-shield' ); ?></h2>
+			<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Static markup. ?>
+			<?php echo Ui::card_close(); ?>
+			<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui helpers return fully escaped markup. ?>
+			<?php echo Ui::card_open( __( 'Schedule', 'ab-security-shield' ) ); ?>
+			<p>
+				<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui::pill() escapes its label. ?>
+				<?php echo Ui::pill( 'off' === $schedule ? __( 'Schedule off', 'ab-security-shield' ) : $schedule, 'off' === $schedule ? 'neutral' : 'ok' ); ?>
+			</p>
 			<p>
 				<?php
 				if ( 'off' === $schedule ) {
@@ -360,11 +366,15 @@ class BackupPage {
 				?>
 			</p>
 
-			<h2><?php esc_html_e( 'Stored backups', 'ab-security-shield' ); ?></h2>
+			<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Static markup. ?>
+			<?php echo Ui::card_close(); ?>
+			<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui helpers return fully escaped markup. ?>
+			<?php echo Ui::card_open( __( 'Stored backups', 'ab-security-shield' ) ); ?>
 			<?php if ( array() === $backups ) : ?>
 				<p><?php esc_html_e( 'No backups yet. Create one above.', 'ab-security-shield' ); ?></p>
 			<?php else : ?>
-				<table class="widefat striped">
+				<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui table wrapper is static markup. ?>
+				<?php echo Ui::table_open(); ?>
 					<thead>
 						<tr>
 							<th><?php esc_html_e( 'Created', 'ab-security-shield' ); ?></th>
@@ -385,10 +395,15 @@ class BackupPage {
 									<?php endif; ?>
 								</td>
 								<td>
-									<?php echo esc_html( (string) $backup['type'] ); ?>
-									<br /><?php echo esc_html( isset( $backup['trigger'] ) ? (string) $backup['trigger'] : '' ); ?>
+									<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui::pill() escapes its label. ?>
+									<?php echo Ui::pill( (string) $backup['type'], 'info' ); ?>
+									<?php if ( isset( $backup['trigger'] ) && '' !== (string) $backup['trigger'] ) : ?>
+										<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui::pill() escapes its label. ?>
+										<?php echo Ui::pill( (string) $backup['trigger'], 'neutral' ); ?>
+									<?php endif; ?>
 									<?php if ( ! empty( $backup['encrypted'] ) ) : ?>
-										<br /><strong><?php esc_html_e( 'Encrypted', 'ab-security-shield' ); ?></strong>
+										<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui::pill() escapes its label. ?>
+										<?php echo Ui::pill( __( 'Encrypted', 'ab-security-shield' ), 'ok' ); ?>
 									<?php endif; ?>
 								</td>
 								<td><?php echo esc_html( size_format( (int) ( isset( $backup['archive_bytes'] ) ? $backup['archive_bytes'] : 0 ) ) ); ?></td>
@@ -437,10 +452,14 @@ class BackupPage {
 							</tr>
 						<?php endforeach; ?>
 					</tbody>
-				</table>
+				<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui table wrapper is static markup. ?>
+				<?php echo Ui::table_close(); ?>
 			<?php endif; ?>
 
-			<h2><?php esc_html_e( 'Import a backup', 'ab-security-shield' ); ?></h2>
+			<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Static markup. ?>
+			<?php echo Ui::card_close(); ?>
+			<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui helpers return fully escaped markup. ?>
+			<?php echo Ui::card_open( __( 'Import a backup', 'ab-security-shield' ) ); ?>
 			<p class="description"><?php esc_html_e( 'Upload a backup archive created by AB Security Shield (for example downloaded from another site). It is fully verified — manifest, hashes and database statements — before it is stored, and importing never restores it. Database restore still requires the same table prefix as this site.', 'ab-security-shield' ); ?></p>
 			<form method="post" enctype="multipart/form-data" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
 				<input type="hidden" name="action" value="abss_backup_import" />
@@ -450,12 +469,16 @@ class BackupPage {
 				<?php submit_button( __( 'Import and verify', 'ab-security-shield' ), 'secondary' ); ?>
 			</form>
 
-			<h2><?php esc_html_e( 'Storage protection', 'ab-security-shield' ); ?></h2>
+			<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Static markup. ?>
+			<?php echo Ui::card_close(); ?>
+			<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui helpers return fully escaped markup. ?>
+			<?php echo Ui::card_open( __( 'Storage protection', 'ab-security-shield' ) ); ?>
 			<p class="description">
 				<?php esc_html_e( 'Archives live in wp-content/abss-backups/ with deny-all rules for Apache/IIS and random directory names. On nginx those rules do not apply: add this to your server block (the plugin never edits server configuration):', 'ab-security-shield' ); ?>
 			</p>
 			<pre><?php echo esc_html( BackupManager::nginx_snippet() ); ?></pre>
-		</div>
+			<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Static markup. ?>
+			<?php echo Ui::card_close(); ?>
 		<?php
 	}
 }

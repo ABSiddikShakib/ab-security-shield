@@ -1,6 +1,10 @@
 <?php
 /**
- * Settings page, built on the WordPress Settings API.
+ * Settings page (v2.4.0: seven tabs), built on the
+ * WordPress Settings API. Each tab form carries every
+ * other setting hidden (SettingsForm), so saving one tab
+ * preserves the rest; handlers, settings and nonces are
+ * unchanged from the single-scroll page.
  *
  * Saving goes through options.php, which verifies the nonce and
  * capability, then calls sanitize_settings() below. That wrapper
@@ -214,7 +218,207 @@ class SettingsPage {
 	}
 
 	/**
-	 * Render the settings page.
+	 * Settings tabs (v2.4.0): tab key => label. Seven tabs
+	 * replace the single scroll; each tab is its own form that
+	 * carries every other setting hidden (SettingsForm), so
+	 * saving one tab cannot lose another tab's settings.
+	 *
+	 * @return array<string,string>
+	 */
+	public static function tabs() {
+		return array(
+			'waf'        => __( 'WAF & Rate Limiting', 'ab-security-shield' ),
+			'login-ip'   => __( 'Login & IP/Country', 'ab-security-shield' ),
+			'bot'        => __( 'Bot & CAPTCHA', 'ab-security-shield' ),
+			'hardening'  => __( 'Hardening & Headers', 'ab-security-shield' ),
+			'scans'      => __( 'Scans & Auto-Update', 'ab-security-shield' ),
+			'two-factor' => __( 'Two-Factor & Sessions', 'ab-security-shield' ),
+			'alerts'     => __( 'Alerts / Feeds / Logs', 'ab-security-shield' ),
+		);
+	}
+
+	/**
+	 * Pre-2.4.0 section key => settings tab, so old
+	 * #abss-section-* links land on the tab that now holds
+	 * that section (anchor kept on the section heading).
+	 *
+	 * @return array<string,string>
+	 */
+	public static function section_tab_map() {
+		return array(
+			'waf'         => 'waf',
+			'login'       => 'login-ip',
+			'ip_blocking' => 'login-ip',
+			'bot'         => 'bot',
+			'hardening'   => 'hardening',
+			'scans'       => 'scans',
+			'backup'      => 'scans',
+			'two_factor'  => 'two-factor',
+			'alerts'      => 'alerts',
+			'log'         => 'alerts',
+		);
+	}
+
+	/**
+	 * Resolve a requested tab; unknown falls back to WAF.
+	 *
+	 * @param string $requested Requested tab key.
+	 * @return string Valid tab key.
+	 */
+	public static function resolve_tab( $requested ) {
+		$tabs = self::tabs();
+		return isset( $tabs[ $requested ] ) ? (string) $requested : 'waf';
+	}
+
+	/**
+	 * URL of a settings tab.
+	 *
+	 * @param string $tab Tab key.
+	 * @return string Admin URL.
+	 */
+	public static function tab_url( $tab ) {
+		return add_query_arg(
+			array(
+				'page' => AdminMenu::SETTINGS_SLUG,
+				'tab'  => self::resolve_tab( $tab ),
+			),
+			admin_url( 'admin.php' )
+		);
+	}
+
+	/**
+	 * URL of a pre-2.4.0 settings section: its new tab plus
+	 * the original anchor.
+	 *
+	 * @param string $section Section key.
+	 * @return string Admin URL.
+	 */
+	public static function url_for_section( $section ) {
+		$map = self::section_tab_map();
+		$tab = isset( $map[ $section ] ) ? $map[ $section ] : 'waf';
+		return self::tab_url( $tab ) . '#abss-section-' . $section;
+	}
+
+	/**
+	 * Tab a field belongs to. Signed-feed fields live on the
+	 * Alerts / Feeds / Logs tab even though they were
+	 * registered under the WAF/Scans sections.
+	 *
+	 * @param array<string,mixed> $field Field definition.
+	 * @return string Tab key.
+	 */
+	private function field_tab( $field ) {
+		$key = (string) $field['key'];
+		if ( 0 === strpos( $key, 'waf_rule_feed_' ) || 0 === strpos( $key, 'threat_' ) ) {
+			return 'alerts';
+		}
+		$map = self::section_tab_map();
+		return isset( $map[ $field['section'] ] ) ? $map[ $field['section'] ] : 'waf';
+	}
+
+	/**
+	 * Fields shown on one tab, in definition order.
+	 *
+	 * @param string $tab Tab key.
+	 * @return array<int,array<string,mixed>>
+	 */
+	private function tab_fields( $tab ) {
+		$fields = array();
+		foreach ( $this->fields() as $field ) {
+			if ( $tab === $this->field_tab( $field ) ) {
+				$fields[] = $field;
+			}
+		}
+		return $fields;
+	}
+
+	/**
+	 * Hardening field keys that can break integrations or
+	 * lock the owner out; shown in the separated risky group
+	 * with their confirm warnings. Any other hardening field
+	 * carrying a warning is risky too.
+	 *
+	 * @return string[]
+	 */
+	private function risky_hardening_keys() {
+		return array(
+			'hardening_coop',
+			'xmlrpc_mode',
+			'hsts_enabled',
+			'hsts_include_subdomains',
+			'hsts_preload',
+			'hardening_disable_file_editor',
+			'hardening_disable_app_passwords',
+			'hardening_csp_mode',
+			'hardening_csp_policy',
+			'hardening_csp_enforce_admin',
+		);
+	}
+
+	/**
+	 * Visible notice for an abss-status redirect flag, so a
+	 * handler redirect never lands silently. Unknown flags
+	 * render nothing (the value is never output).
+	 *
+	 * @param string $status Status flag value.
+	 * @return array{type:string,message:string}|null
+	 */
+	private function status_notice( $status ) {
+		$notices = array(
+			'exclusion-added'         => array( 'success', __( 'WAF exclusion added. It applies only when every non-empty field matches.', 'ab-security-shield' ) ),
+			'exclusion-removed'       => array( 'success', __( 'WAF exclusion removed.', 'ab-security-shield' ) ),
+			'exclusion-failed'        => array( 'error', __( 'The WAF exclusion could not be saved. Check the path, parameter and rule, then try again.', 'ab-security-shield' ) ),
+			'learning-cleared'        => array( 'success', __( 'WAF learning entries cleared.', 'ab-security-shield' ) ),
+			'cf-refreshed'            => array( 'success', __( 'Cloudflare ranges refreshed and validated.', 'ab-security-shield' ) ),
+			'cf-refresh-failed'       => array( 'error', __( 'Cloudflare ranges could not be refreshed; the previous/bundled ranges stay in force.', 'ab-security-shield' ) ),
+			'bot-test-ok'             => array( 'success', __( 'CAPTCHA provider test finished — see the result in the bot protection status panel below.', 'ab-security-shield' ) ),
+			'bot-test-error'          => array( 'error', __( 'CAPTCHA provider test reported a problem — see the result in the bot protection status panel below.', 'ab-security-shield' ) ),
+			'rule-feed-updated'       => array( 'success', __( 'Signed WAF rule feed updated and verified.', 'ab-security-shield' ) ),
+			'rule-feed-rolled-back'   => array( 'success', __( 'Signed WAF rule feed rolled back to the previous rule set.', 'ab-security-shield' ) ),
+			'rule-feed-failed'        => array( 'error', __( 'Signed WAF rule feed update failed; the previous rules stay in force. See the feed panel below for the last check detail.', 'ab-security-shield' ) ),
+			'threat-feed-updated'     => array( 'success', __( 'Threat-intel feed updated and verified.', 'ab-security-shield' ) ),
+			'threat-feed-rolled-back' => array( 'success', __( 'Threat-intel feed rolled back to the previous data.', 'ab-security-shield' ) ),
+			'threat-feed-failed'      => array( 'error', __( 'Threat-intel feed update failed; the previous data stays in force. See the feed panel below for the last check detail.', 'ab-security-shield' ) ),
+			'threat-report-sent'      => array( 'success', __( 'Anonymised threat report sent.', 'ab-security-shield' ) ),
+			'threat-report-failed'    => array( 'error', __( 'The anonymised threat report could not be sent. See the feed panel below for the last status.', 'ab-security-shield' ) ),
+		);
+		if ( ! isset( $notices[ $status ] ) ) {
+			return null;
+		}
+		return array(
+			'type'    => $notices[ $status ][0],
+			'message' => $notices[ $status ][1],
+		);
+	}
+
+	/**
+	 * Tab a handler status belongs to, so its redirect lands
+	 * where the notice and the relevant panel are visible.
+	 *
+	 * @param string $status Status flag value.
+	 * @return string Tab key.
+	 */
+	private function status_tab( $status ) {
+		if ( 0 === strpos( $status, 'bot-test-' ) ) {
+			return 'bot';
+		}
+		if ( 0 === strpos( $status, 'cf-' ) ) {
+			return 'login-ip';
+		}
+		if ( 0 === strpos( $status, 'rule-feed-' ) || 0 === strpos( $status, 'threat-' ) ) {
+			return 'alerts';
+		}
+		return 'waf';
+	}
+
+	/**
+	 * Render the settings page: seven tabs (?tab=), each its
+	 * own form. The form carries every non-visible setting
+	 * hidden via SettingsForm (secrets blank = keep, WAF
+	 * exclusions omitted = keep), so saving one tab preserves
+	 * all other tabs exactly. Plain links and forms — no
+	 * JavaScript required; the sticky save bar is progressive
+	 * enhancement and a normal submit button always shows.
 	 *
 	 * @return void
 	 */
@@ -223,8 +427,25 @@ class SettingsPage {
 			wp_die( esc_html__( 'You do not have permission to view this page.', 'ab-security-shield' ) );
 		}
 
-		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only status flag after a nonce-verified reset redirect; value is only compared, never output.
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only routing/status flags after nonce-verified redirects; values are only compared against allowlists, never output.
+		$tab = self::resolve_tab( isset( $_GET['tab'] ) ? sanitize_key( wp_unslash( $_GET['tab'] ) ) : '' );
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- See above.
 		$just_reset = isset( $_GET['abss-reset'] ) && '1' === sanitize_text_field( wp_unslash( $_GET['abss-reset'] ) );
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- See above.
+		$status = isset( $_GET['abss-status'] ) ? sanitize_key( wp_unslash( $_GET['abss-status'] ) ) : '';
+		$notice = '' !== $status ? $this->status_notice( $status ) : null;
+
+		$tab_links = array();
+		foreach ( self::tabs() as $tab_key => $tab_label ) {
+			$tab_links[ $tab_key ] = array(
+				'label' => $tab_label,
+				'url'   => self::tab_url( $tab_key ),
+			);
+		}
+
+		$fields       = $this->tab_fields( $tab );
+		$visible_keys = array_column( $fields, 'key' );
+		$sections     = $this->sections();
 
 		?>
 		<div class="wrap abss-wrap">
@@ -238,24 +459,50 @@ class SettingsPage {
 				</div>
 			<?php endif; ?>
 
-			<nav class="abss-section-nav" aria-label="<?php echo esc_attr__( 'Settings sections', 'ab-security-shield' ); ?>">
-				<?php foreach ( $this->sections() as $section_key => $section ) : ?>
-					<a href="#abss-section-<?php echo esc_attr( $section_key ); ?>"><?php echo esc_html( $section['title'] ); ?></a>
-				<?php endforeach; ?>
-			</nav>
+			<?php if ( null !== $notice ) : ?>
+				<div class="notice notice-<?php echo esc_attr( $notice['type'] ); ?> is-dismissible">
+					<p><?php echo esc_html( $notice['message'] ); ?></p>
+				</div>
+			<?php endif; ?>
 
-			<form method="post" action="options.php">
+			<?php
+			// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui::tabs() escapes labels and URLs.
+			echo Ui::tabs( $tab_links, $tab, __( 'Settings tabs', 'ab-security-shield' ) );
+			?>
+
+			<p class="description"><?php echo esc_html__( 'Saving this tab preserves every other tab exactly as saved. Secrets are never shown: leave a secret blank to keep it, or use its Replace toggle.', 'ab-security-shield' ); ?></p>
+
+			<?php SettingsForm::open( $visible_keys ); ?>
 				<?php
-				settings_fields( self::GROUP );
-				?>
-				<input type="hidden" name="<?php echo esc_attr( Settings::OPTION_NAME ); ?>[_abss_form]" value="1" />
+				$rendered_sections = array();
+				foreach ( $fields as $field ) {
+					$rendered_sections[ $field['section'] ] = true;
+				}
+				foreach ( array_keys( $rendered_sections ) as $section_key ) :
+					$section_fields = array();
+					foreach ( $fields as $field ) {
+						if ( $section_key === $field['section'] ) {
+							$section_fields[] = $field;
+						}
+					}
+					?>
+					<div id="abss-section-<?php echo esc_attr( $section_key ); ?>" class="abss-section-anchor"></div>
+					<h2><?php echo esc_html( $sections[ $section_key ]['title'] ); ?></h2>
+					<p><?php echo esc_html( $sections[ $section_key ]['intro'] ); ?></p>
+					<?php if ( 'hardening' === $section_key ) : ?>
+						<?php $this->render_hardening_groups( $section_fields ); ?>
+					<?php else : ?>
+						<?php $this->render_field_rows( $section_fields ); ?>
+					<?php endif; ?>
+				<?php endforeach; ?>
 				<?php
-				do_settings_sections( AdminMenu::SETTINGS_SLUG );
+				// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui::save_bar() escapes its label.
+				echo Ui::save_bar();
 				submit_button( __( 'Save settings', 'ab-security-shield' ) );
 				?>
-			</form>
+			<?php SettingsForm::close(); ?>
 
-			<?php $this->render_extra_panels(); ?>
+			<?php $this->render_extra_panels( $tab ); ?>
 
 			<hr />
 
@@ -276,6 +523,64 @@ class SettingsPage {
 				);
 				?>
 			</form>
+		</div>
+		<?php
+	}
+
+	/**
+	 * Render fields as a form table (label column + control),
+	 * matching the previous Settings API markup.
+	 *
+	 * @param array<int,array<string,mixed>> $fields Fields to render.
+	 * @return void
+	 */
+	private function render_field_rows( $fields ) {
+		?>
+		<table class="form-table" role="presentation">
+			<tbody>
+			<?php foreach ( $fields as $field ) : ?>
+				<tr>
+					<th scope="row">
+						<label for="abss-field-<?php echo esc_attr( $field['key'] ); ?>"><?php echo esc_html( $field['label'] ); ?></label>
+					</th>
+					<td><?php $this->render_field( array( 'field' => $field ) ); ?></td>
+				</tr>
+			<?php endforeach; ?>
+			</tbody>
+		</table>
+		<?php
+	}
+
+	/**
+	 * Hardening fields split into safe vs risky groups,
+	 * visually separated; risky controls keep their warning
+	 * text and JS confirmation (saving still works without
+	 * JavaScript).
+	 *
+	 * @param array<int,array<string,mixed>> $fields Hardening fields.
+	 * @return void
+	 */
+	private function render_hardening_groups( $fields ) {
+		$risky_keys = $this->risky_hardening_keys();
+		$safe       = array();
+		$risky      = array();
+		foreach ( $fields as $field ) {
+			if ( in_array( $field['key'], $risky_keys, true ) || ! empty( $field['warning'] ) ) {
+				$risky[] = $field;
+			} else {
+				$safe[] = $field;
+			}
+		}
+		?>
+		<div class="abss-hardening-safe">
+			<h3><?php echo esc_html__( 'Safe toggles', 'ab-security-shield' ); ?></h3>
+			<p class="description"><?php echo esc_html__( 'Safe options are on by default and reverse on the next request after you switch them off.', 'ab-security-shield' ); ?></p>
+			<?php $this->render_field_rows( $safe ); ?>
+		</div>
+		<div class="abss-hardening-risky">
+			<h3><?php echo esc_html__( 'Risky toggles — check before enabling', 'ab-security-shield' ); ?></h3>
+			<p class="description"><?php echo esc_html__( 'These can break integrations, checkout popups or sign-in, and HSTS/CSP are hard to undo. Read each warning, test on staging, and keep the wp-config.php recovery constants from the warnings in mind.', 'ab-security-shield' ); ?></p>
+			<?php $this->render_field_rows( $risky ); ?>
 		</div>
 		<?php
 	}
@@ -429,6 +734,13 @@ class SettingsPage {
 				$clear_label = isset( $field['clear_label'] ) && is_string( $field['clear_label'] )
 					? $field['clear_label']
 					: __( 'Remove the saved key', 'ab-security-shield' );
+				if ( $key_saved ) :
+					?>
+					<p class="abss-secret-saved"><?php echo esc_html__( 'Saved — leave blank to keep it. The saved secret is never shown.', 'ab-security-shield' ); ?></p>
+					<details class="abss-secret-replace">
+						<summary><?php echo esc_html__( 'Replace saved secret', 'ab-security-shield' ); ?></summary>
+					<?php
+				endif;
 				?>
 				<input
 					type="password"
@@ -439,6 +751,9 @@ class SettingsPage {
 					autocomplete="off"
 					placeholder="<?php echo esc_attr( $key_saved ? __( 'Saved — leave blank to keep it', 'ab-security-shield' ) : $placeholder ); ?>"
 				/>
+				<?php if ( $key_saved ) : ?>
+					</details>
+				<?php endif; ?>
 				<?php if ( $key_saved ) : ?>
 					<label for="<?php echo esc_attr( $clear_id ); ?>">
 						<input
@@ -1750,18 +2065,43 @@ class SettingsPage {
 	}
 
 	/**
-	 * Extra panels below the settings form: proxy diagnostics,
-	 * WAF learning entries and exclusions, sensitive-file and
-	 * directory-browsing status. Every action is a separate
-	 * capability+nonce form.
+	 * Extra panels for one settings tab: the same panels as
+	 * the pre-2.4.0 single scroll, each on its relevant tab.
+	 *
+	 * @param string $tab Tab key.
+	 * @return void
+	 */
+	private function render_extra_panels( $tab ) {
+		if ( 'bot' === $tab ) {
+			$this->render_bot_panel();
+		} elseif ( 'login-ip' === $tab ) {
+			$this->render_proxy_panel();
+		} elseif ( 'waf' === $tab ) {
+			$this->render_waf_panels();
+		} elseif ( 'alerts' === $tab ) {
+			$this->render_feed_panels();
+		} elseif ( 'hardening' === $tab ) {
+			$this->render_sensitive_files_panel();
+		} elseif ( 'two-factor' === $tab ) {
+			?>
+			<hr />
+			<h2><?php echo esc_html__( 'Sessions', 'ab-security-shield' ); ?></h2>
+			<p><?php echo esc_html__( 'Active sessions, trusted devices and incident-response force-logout live under Access & Auth > Sessions. Users enrol in two-factor authentication and passkeys from their profile screen.', 'ab-security-shield' ); ?></p>
+			<p>
+				<a class="button" href="<?php echo esc_url( AdminMenu::tab_url( 'access', 'sessions' ) ); ?>"><?php echo esc_html__( 'Open sessions', 'ab-security-shield' ); ?></a>
+				<a class="button" href="<?php echo esc_url( admin_url( 'profile.php' ) ); ?>"><?php echo esc_html__( 'Your profile (enrolment)', 'ab-security-shield' ); ?></a>
+			</p>
+			<?php
+		}
+	}
+
+	/**
+	 * Trusted-proxy diagnostics + Cloudflare range refresh.
 	 *
 	 * @return void
 	 */
-	private function render_extra_panels() {
-		$this->render_bot_panel();
+	private function render_proxy_panel() {
 		$diagnostics = ClientIp::diagnostics();
-		$learning    = Waf::learning_entries();
-		$exclusions  = Waf::exclusions();
 		?>
 		<hr />
 		<h2><?php echo esc_html__( 'Trusted-proxy diagnostics', 'ab-security-shield' ); ?></h2>
@@ -1797,13 +2137,19 @@ class SettingsPage {
 			<?php submit_button( __( 'Refresh Cloudflare ranges now', 'ab-security-shield' ), 'secondary', 'submit', false ); ?>
 			<p class="description"><?php echo esc_html__( 'Fetches the Cloudflare ips-v4 and ips-v6 lists over HTTPS and validates every range before trusting it; on any failure the previous/bundled ranges stay in force.', 'ab-security-shield' ); ?></p>
 		</form>
-
 		<?php
-		$waf_today   = ( new Waf() )->today_counts();
-		$waf_week    = ( new Waf() )->counts_last_days( 7 );
-		$feed        = new WafRuleFeed();
-		$feed_state  = $feed->state();
-		$feed_active = $feed->is_configured();
+	}
+
+	/**
+	 * WAF coverage, learning entries and exclusions.
+	 *
+	 * @return void
+	 */
+	private function render_waf_panels() {
+		$learning   = Waf::learning_entries();
+		$exclusions = Waf::exclusions();
+		$waf_today  = ( new Waf() )->today_counts();
+		$waf_week   = ( new Waf() )->counts_last_days( 7 );
 		?>
 		<h2><?php echo esc_html__( 'WAF coverage', 'ab-security-shield' ); ?></h2>
 		<p><?php echo esc_html__( 'How much traffic the WAF actually inspected. Partial means bounded scanning cut something off (oversized body/value, too many parameters or multipart parts); skipped means exempt (administrator, allowlist or disabled). Oversized is a subset of partial.', 'ab-security-shield' ); ?></p>
@@ -1838,30 +2184,6 @@ class SettingsPage {
 				</tr>
 			</tbody>
 		</table>
-
-		<h2><?php echo esc_html__( 'Signed WAF rule feed', 'ab-security-shield' ); ?></h2>
-		<p><?php echo esc_html__( 'Your own HTTPS feed of extra WAF rules, verified with HMAC-SHA256 before anything is applied. There is no built-in feed URL. The feed must serve JSON directly over HTTPS (redirects are not followed; private/local addresses are refused): {"payload":{"version":7,"rules":[{"id":"feed-rule-1","pattern":"evilbot","action":"block","label":"Known bad bot"}]},"signature":"<hex HMAC-SHA256 of the canonical payload JSON>"}. Canonical JSON means object keys sorted recursively, list order preserved, no whitespace, unescaped slashes/unicode. One invalid rule, a bad signature or a lower version rejects the whole feed and keeps the previous rules.', 'ab-security-shield' ); ?></p>
-		<table class="widefat striped" style="max-width:760px;">
-			<tbody>
-				<tr><th scope="row"><?php echo esc_html__( 'Status', 'ab-security-shield' ); ?></th><td><?php echo esc_html( $feed_active ? __( 'Enabled and configured — feed rules are in force', 'ab-security-shield' ) : __( 'Not active (enable it and set the URL + secret above; no request is made until then)', 'ab-security-shield' ) ); ?></td></tr>
-				<tr><th scope="row"><?php echo esc_html__( 'Current version', 'ab-security-shield' ); ?></th><td><?php echo esc_html( $feed_state['version'] > 0 ? sprintf( /* translators: 1: version, 2: rule count, 3: date/time. */ __( 'Version %1$d, %2$d rule(s), updated %3$s', 'ab-security-shield' ), $feed_state['version'], count( $feed_state['rules'] ), $feed_state['updated_at'] ? wp_date( get_option( 'date_format', 'Y-m-d' ) . ' ' . get_option( 'time_format', 'H:i' ), $feed_state['updated_at'] ) : '—' ) : __( 'No feed rules stored yet', 'ab-security-shield' ) ); ?></td></tr>
-				<tr><th scope="row"><?php echo esc_html__( 'Previous version (rollback)', 'ab-security-shield' ); ?></th><td><?php echo esc_html( $feed_state['previous_version'] > 0 || ! empty( $feed_state['previous_rules'] ) ? sprintf( /* translators: 1: version, 2: rule count. */ __( 'Version %1$d, %2$d rule(s)', 'ab-security-shield' ), $feed_state['previous_version'], count( $feed_state['previous_rules'] ) ) : __( 'None', 'ab-security-shield' ) ); ?></td></tr>
-				<tr><th scope="row"><?php echo esc_html__( 'Last check', 'ab-security-shield' ); ?></th><td><?php echo esc_html( $feed_state['last_check'] ? sprintf( /* translators: 1: date/time, 2: status code, 3: error detail. */ __( '%1$s — %2$s%3$s', 'ab-security-shield' ), wp_date( get_option( 'date_format', 'Y-m-d' ) . ' ' . get_option( 'time_format', 'H:i' ), $feed_state['last_check'] ), '' !== $feed_state['last_status'] ? $feed_state['last_status'] : '—', '' !== $feed_state['last_error'] ? ': ' . $feed_state['last_error'] : '' ) : __( 'Never checked', 'ab-security-shield' ) ); ?></td></tr>
-			</tbody>
-		</table>
-		<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="margin-top:12px;">
-			<input type="hidden" name="action" value="abss_waf_rule_feed_update" />
-			<?php wp_nonce_field( 'abss_waf_rule_feed_update' ); ?>
-			<?php submit_button( __( 'Update rule feed now', 'ab-security-shield' ), 'secondary', 'submit', false ); ?>
-		</form>
-		<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="margin-top:12px;">
-			<input type="hidden" name="action" value="abss_waf_rule_feed_rollback" />
-			<?php wp_nonce_field( 'abss_waf_rule_feed_rollback' ); ?>
-			<?php submit_button( __( 'Roll back to previous feed rules', 'ab-security-shield' ), 'secondary', 'submit', false ); ?>
-			<p class="description"><?php echo esc_html__( 'Rollback swaps current and previous rule sets, so rolling back again undoes it. Save the feed settings above before updating.', 'ab-security-shield' ); ?></p>
-		</form>
-
-		<?php $this->render_threat_feed_panel(); ?>
 
 		<h2><?php echo esc_html__( 'WAF learning entries', 'ab-security-shield' ); ?></h2>
 		<p><?php echo esc_html__( 'Contexts that would have blocked in learning mode (rule, path and parameter name only — never values). Learning never creates exclusions automatically; add one only for a context you recognise as legitimate.', 'ab-security-shield' ); ?></p>
@@ -1945,7 +2267,52 @@ class SettingsPage {
 			<label><?php echo esc_html__( 'Rule', 'ab-security-shield' ); ?> <input type="text" name="rule" class="code" /></label>
 			<?php submit_button( __( 'Add exclusion manually', 'ab-security-shield' ), 'secondary', 'submit', false ); ?>
 		</form>
+		<?php
+	}
 
+	/**
+	 * Signed WAF rule feed + threat-intel feed panels.
+	 *
+	 * @return void
+	 */
+	private function render_feed_panels() {
+		$feed        = new WafRuleFeed();
+		$feed_state  = $feed->state();
+		$feed_active = $feed->is_configured();
+		?>
+		<h2><?php echo esc_html__( 'Signed WAF rule feed', 'ab-security-shield' ); ?></h2>
+		<p><?php echo esc_html__( 'Your own HTTPS feed of extra WAF rules, verified with HMAC-SHA256 before anything is applied. There is no built-in feed URL. The feed must serve JSON directly over HTTPS (redirects are not followed; private/local addresses are refused): {"payload":{"version":7,"rules":[{"id":"feed-rule-1","pattern":"evilbot","action":"block","label":"Known bad bot"}]},"signature":"<hex HMAC-SHA256 of the canonical payload JSON>"}. Canonical JSON means object keys sorted recursively, list order preserved, no whitespace, unescaped slashes/unicode. One invalid rule, a bad signature or a lower version rejects the whole feed and keeps the previous rules.', 'ab-security-shield' ); ?></p>
+		<table class="widefat striped" style="max-width:760px;">
+			<tbody>
+				<tr><th scope="row"><?php echo esc_html__( 'Status', 'ab-security-shield' ); ?></th><td><?php echo esc_html( $feed_active ? __( 'Enabled and configured — feed rules are in force', 'ab-security-shield' ) : __( 'Not active (enable it and set the URL + secret above; no request is made until then)', 'ab-security-shield' ) ); ?></td></tr>
+				<tr><th scope="row"><?php echo esc_html__( 'Current version', 'ab-security-shield' ); ?></th><td><?php echo esc_html( $feed_state['version'] > 0 ? sprintf( /* translators: 1: version, 2: rule count, 3: date/time. */ __( 'Version %1$d, %2$d rule(s), updated %3$s', 'ab-security-shield' ), $feed_state['version'], count( $feed_state['rules'] ), $feed_state['updated_at'] ? wp_date( get_option( 'date_format', 'Y-m-d' ) . ' ' . get_option( 'time_format', 'H:i' ), $feed_state['updated_at'] ) : '—' ) : __( 'No feed rules stored yet', 'ab-security-shield' ) ); ?></td></tr>
+				<tr><th scope="row"><?php echo esc_html__( 'Previous version (rollback)', 'ab-security-shield' ); ?></th><td><?php echo esc_html( $feed_state['previous_version'] > 0 || ! empty( $feed_state['previous_rules'] ) ? sprintf( /* translators: 1: version, 2: rule count. */ __( 'Version %1$d, %2$d rule(s)', 'ab-security-shield' ), $feed_state['previous_version'], count( $feed_state['previous_rules'] ) ) : __( 'None', 'ab-security-shield' ) ); ?></td></tr>
+				<tr><th scope="row"><?php echo esc_html__( 'Last check', 'ab-security-shield' ); ?></th><td><?php echo esc_html( $feed_state['last_check'] ? sprintf( /* translators: 1: date/time, 2: status code, 3: error detail. */ __( '%1$s — %2$s%3$s', 'ab-security-shield' ), wp_date( get_option( 'date_format', 'Y-m-d' ) . ' ' . get_option( 'time_format', 'H:i' ), $feed_state['last_check'] ), '' !== $feed_state['last_status'] ? $feed_state['last_status'] : '—', '' !== $feed_state['last_error'] ? ': ' . $feed_state['last_error'] : '' ) : __( 'Never checked', 'ab-security-shield' ) ); ?></td></tr>
+			</tbody>
+		</table>
+		<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="margin-top:12px;">
+			<input type="hidden" name="action" value="abss_waf_rule_feed_update" />
+			<?php wp_nonce_field( 'abss_waf_rule_feed_update' ); ?>
+			<?php submit_button( __( 'Update rule feed now', 'ab-security-shield' ), 'secondary', 'submit', false ); ?>
+		</form>
+		<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="margin-top:12px;">
+			<input type="hidden" name="action" value="abss_waf_rule_feed_rollback" />
+			<?php wp_nonce_field( 'abss_waf_rule_feed_rollback' ); ?>
+			<?php submit_button( __( 'Roll back to previous feed rules', 'ab-security-shield' ), 'secondary', 'submit', false ); ?>
+			<p class="description"><?php echo esc_html__( 'Rollback swaps current and previous rule sets, so rolling back again undoes it. Save the feed settings above before updating.', 'ab-security-shield' ); ?></p>
+		</form>
+
+		<?php $this->render_threat_feed_panel(); ?>
+		<?php
+	}
+
+	/**
+	 * Sensitive-files and directory-browsing status.
+	 *
+	 * @return void
+	 */
+	private function render_sensitive_files_panel() {
+		?>
 		<h2><?php echo esc_html__( 'Sensitive files & directory browsing', 'ab-security-shield' ); ?></h2>
 		<table class="widefat striped" style="max-width:900px;">
 			<thead><tr>
@@ -1997,7 +2364,8 @@ class SettingsPage {
 	}
 
 	/**
-	 * Redirect back to settings with a status flag.
+	 * Redirect back to the settings tab for this status,
+	 * where render() shows the matching notice.
 	 *
 	 * @param string $status Status flag value.
 	 * @return void
@@ -2007,6 +2375,7 @@ class SettingsPage {
 			add_query_arg(
 				array(
 					'page'        => AdminMenu::SETTINGS_SLUG,
+					'tab'         => $this->status_tab( $status ),
 					'abss-status' => $status,
 				),
 				admin_url( 'admin.php' )
