@@ -538,12 +538,12 @@ class ABSS_Fake_WPDB {
 			return 0;
 		}
 
-		// Atomic rate-limit increment.
-		if ( preg_match( "/UPDATE `([a-z0-9_]+)` SET hit_count = hit_count \+ 1, updated_at = (\d+) WHERE bucket_key = '([^']*)'/", $query, $m ) ) {
+		// Atomic rate-limit / coverage delta add.
+		if ( preg_match( "/UPDATE `([a-z0-9_]+)` SET hit_count = hit_count \+ (\d+), updated_at = (\d+) WHERE bucket_key = '([^']*)'/", $query, $m ) ) {
 			foreach ( $this->rows( $m[1] ) as $row ) {
-				if ( isset( $row->bucket_key ) && $row->bucket_key === $m[3] ) {
-					$row->hit_count  = (int) $row->hit_count + 1;
-					$row->updated_at = (int) $m[2];
+				if ( isset( $row->bucket_key ) && $row->bucket_key === $m[4] ) {
+					$row->hit_count  = (int) $row->hit_count + (int) $m[2];
+					$row->updated_at = (int) $m[3];
 					return 1;
 				}
 			}

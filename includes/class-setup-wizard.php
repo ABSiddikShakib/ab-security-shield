@@ -573,9 +573,27 @@ class SetupWizard {
 					? $provider : 'builtin';
 				// Blank key fields keep the saved keys; keys are
 				// only written when the admin typed new ones.
+				// Validate the format here, before saving: an
+				// invalid key must never reach Settings::update(),
+				// whose sanitiser would store it as '' and wipe
+				// the saved key while the diff still claimed
+				// "(set — hidden)". Invalid input keeps the saved
+				// key and is noted honestly in the summary.
 				foreach ( array( 'bot_captcha_site_key', 'bot_captcha_secret_key' ) as $key_field ) {
-					if ( isset( $raw[ $key_field ] ) && is_string( $raw[ $key_field ] ) && '' !== trim( $raw[ $key_field ] ) ) {
-						$values[ $key_field ] = trim( $raw[ $key_field ] );
+					if ( ! isset( $raw[ $key_field ] ) || ! is_string( $raw[ $key_field ] ) || '' === trim( $raw[ $key_field ] ) ) {
+						continue;
+					}
+					$typed_key = trim( $raw[ $key_field ] );
+					if ( 1 === preg_match( '/^[A-Za-z0-9_\-]{8,256}$/', $typed_key ) ) {
+						$values[ $key_field ] = $typed_key;
+					} elseif ( '' !== (string) Settings::get( $key_field, '' ) ) {
+						$notes[] = 'bot_captcha_secret_key' === $key_field
+							? __( 'The CAPTCHA secret key was not saved: it contains characters providers do not issue (or is too short/long). The previously saved secret key was kept.', 'ab-security-shield' )
+							: __( 'The CAPTCHA site key was not saved: it contains characters providers do not issue (or is too short/long). The previously saved site key was kept.', 'ab-security-shield' );
+					} else {
+						$notes[] = 'bot_captcha_secret_key' === $key_field
+							? __( 'The CAPTCHA secret key was not saved: it contains characters providers do not issue (or is too short/long). No secret key is saved yet.', 'ab-security-shield' )
+							: __( 'The CAPTCHA site key was not saved: it contains characters providers do not issue (or is too short/long). No site key is saved yet.', 'ab-security-shield' );
 					}
 				}
 				if ( 'builtin' !== $values['bot_captcha_provider']

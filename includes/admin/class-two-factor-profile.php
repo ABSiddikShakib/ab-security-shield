@@ -5,8 +5,22 @@
  * Own profile: start enrolment (shows setup key + otpauth URI),
  * confirm with a code (recovery codes shown once), disable with
  * a code, regenerate recovery codes with a code. An administrator
- * editing another user can reset that user's two-factor without a
- * code — the recovery path for a lost authenticator.
+ * editing another user can reset that user's two-factor without
+ * the other user's code — the recovery path for a lost
+ * authenticator — but only with manage_options, their own
+ * current password (step-up) and an explicit confirmation, and
+ * never while forced enrolment still applies to them.
+ *
+ * Placement: show_user_profile/edit_user_profile fire inside
+ * core's #your-profile form, so rendering this section's own
+ * <form> elements there would nest forms — browsers ignore the
+ * inner form tags and every button submits the wrong form. The
+ * profile hooks therefore only queue the section; it is rendered
+ * on admin_footer, after core has closed its form, as ordinary
+ * sibling forms that work with no JavaScript. A small inline
+ * script then moves the rendered section to just after the
+ * #your-profile form for placement; without JavaScript the
+ * section stays below the admin footer and still works.
  *
  * @package ABSecurityShield
  */
@@ -27,13 +41,20 @@ defined( 'ABSPATH' ) || exit;
 class TwoFactorProfile {
 
 	/**
+	 * Profile queued for footer rendering, if any.
+	 *
+	 * @var WP_User|null
+	 */
+	private $queued_user = null;
+
+	/**
 	 * Register hooks.
 	 *
 	 * @return void
 	 */
 	public function register() {
-		add_action( 'show_user_profile', array( $this, 'render' ) );
-		add_action( 'edit_user_profile', array( $this, 'render' ) );
+		add_action( 'show_user_profile', array( $this, 'queue_render' ) );
+		add_action( 'edit_user_profile', array( $this, 'queue_render' ) );
 		add_action( 'admin_post_abss_2fa_start', array( $this, 'handle_start' ) );
 		add_action( 'admin_post_abss_2fa_confirm', array( $this, 'handle_confirm' ) );
 		add_action( 'admin_post_abss_2fa_disable', array( $this, 'handle_disable' ) );
@@ -42,16 +63,72 @@ class TwoFactorProfile {
 	}
 
 	/**
-	 * Render the profile section.
+	 * Queue the section for rendering outside core's profile
+	 * form. show_user_profile/edit_user_profile fire inside
+	 * #your-profile; admin_footer fires after core has closed
+	 * that form (and after #wpfooter), so the section's own
+	 * forms are never nested inside it.
 	 *
 	 * @param WP_User $user Profile being viewed.
 	 * @return void
+	 */
+	public function queue_render( $user ) {
+		if ( null !== $this->queued_user ) {
+			return;
+		}
+
+		$this->queued_user = $user;
+		add_action( 'admin_footer', array( $this, 'render_queued' ) );
+	}
+
+	/**
+	 * Render the queued section in the admin footer, then
+	 * move it to just after the #your-profile form. The move
+	 * is placement only: the forms are complete and correct
+	 * where they are rendered, so enrolment still works with
+	 * JavaScript disabled (the section then sits below the
+	 * admin footer). Moving the node as a sibling of the core
+	 * form — never inside it — keeps every form un-nested in
+	 * the DOM as well as in the served HTML, and leaves core's
+	 * Update Profile button untouched. The inline script runs
+	 * before enqueued footer scripts, so passkey registration
+	 * binding still finds the moved controls.
+	 *
+	 * @return void
+	 */
+	public function render_queued() {
+		$user              = $this->queued_user;
+		$this->queued_user = null;
+
+		if ( null === $user || ! $this->render( $user ) ) {
+			return;
+		}
+		?>
+		<script>
+		(function () {
+			var section = document.getElementById('abss-two-factor-section');
+			var profileForm = document.getElementById('your-profile');
+			if (section && profileForm && profileForm.parentNode) {
+				profileForm.parentNode.insertBefore(section, profileForm.nextSibling);
+			}
+		})();
+		</script>
+		<?php
+	}
+
+	/**
+	 * Render the profile section. Callers must invoke this
+	 * outside core's #your-profile form (see queue_render());
+	 * the section contains its own forms.
+	 *
+	 * @param WP_User $user Profile being viewed.
+	 * @return bool Whether the section was rendered.
 	 */
 	public function render( $user ) {
 		$two_factor = new TwoFactor();
 
 		if ( ! $two_factor->any_factor_enabled() ) {
-			return;
+			return false;
 		}
 
 		$is_self          = get_current_user_id() === $user->ID;
@@ -61,7 +138,7 @@ class TwoFactorProfile {
 		$passkeys_enabled = $two_factor->passkeys_enabled();
 		$credentials      = $passkeys_enabled ? ( new WebAuthn() )->credentials_for_user( $user->ID ) : array();
 		?>
-		<div class="abss-wrap abss-profile">
+		<div class="abss-wrap abss-profile" id="abss-two-factor-section">
 		<h2><?php echo esc_html__( 'Two-Factor Authentication', 'ab-security-shield' ); ?></h2>
 
 		<?php
@@ -81,6 +158,8 @@ class TwoFactorProfile {
 			<div class="notice notice-success inline"><p><?php echo esc_html__( 'Passkey removed. Other sessions for this account were signed out.', 'ab-security-shield' ); ?></p></div>
 		<?php elseif ( 'passkey_error' === $flag ) : ?>
 			<div class="notice notice-error inline"><p><?php echo esc_html__( 'That passkey could not be removed. Check your current password and try again.', 'ab-security-shield' ); ?></p></div>
+		<?php elseif ( 'cross_user_error' === $flag ) : ?>
+			<div class="notice notice-error inline"><p><?php echo esc_html__( 'That change was not made. Enter your own current password, tick the confirmation box, and try again.', 'ab-security-shield' ); ?></p></div>
 		<?php elseif ( 'step_up_error' === $flag ) : ?>
 			<div class="notice notice-error inline"><p><?php echo esc_html__( 'For your security, enter your current password (and a code from your existing authenticator, if you already have one) and try again. Too many failed attempts will pause this for a while.', 'ab-security-shield' ); ?></p></div>
 		<?php elseif ( 'error' === $flag ) : ?>
@@ -142,6 +221,7 @@ class TwoFactorProfile {
 								<input type="hidden" name="action" value="abss_2fa_disable" />
 								<input type="hidden" name="abss_2fa_user" value="<?php echo esc_attr( $user->ID ); ?>" />
 								<?php wp_nonce_field( 'abss_2fa_disable' ); ?>
+								<?php $this->render_cross_user_fields( __( 'I confirm I want to reset this user\'s two-factor authentication and passkeys.', 'ab-security-shield' ) ); ?>
 								<?php submit_button( __( 'Reset this user\'s two-factor', 'ab-security-shield' ), 'secondary', 'submit', false ); ?>
 								<p class="description"><?php echo esc_html__( 'Use when the user has lost their authenticator and recovery codes.', 'ab-security-shield' ); ?></p>
 							</form>
@@ -198,6 +278,29 @@ class TwoFactorProfile {
 		}
 		?>
 		</div>
+		<?php
+		return true;
+	}
+
+	/**
+	 * Step-up + confirmation fields for an administrator
+	 * acting on another user's factors. The handler requires
+	 * both: the administrator's own current password and the
+	 * ticked confirmation box.
+	 *
+	 * @param string $confirmation Confirmation label text.
+	 * @return void
+	 */
+	private function render_cross_user_fields( $confirmation ) {
+		?>
+		<label>
+			<?php echo esc_html__( 'Your current password:', 'ab-security-shield' ); ?>
+			<input type="password" name="abss_current_password" autocomplete="current-password" required />
+		</label>
+		<label>
+			<input type="checkbox" name="abss_confirm_cross_user" value="1" required />
+			<?php echo esc_html( $confirmation ); ?>
+		</label>
 		<?php
 	}
 
@@ -308,7 +411,10 @@ class TwoFactorProfile {
 
 	/**
 	 * Disable own two-factor (code required) or, for admins,
-	 * reset another user's (no code; the lost-device path).
+	 * reset another user's (the lost-device path: no code
+	 * from the other user, but manage_options, the admin's
+	 * own current password and an explicit confirmation;
+	 * see guard_cross_user()).
 	 *
 	 * @return void
 	 */
@@ -321,8 +427,8 @@ class TwoFactorProfile {
 		$target = isset( $_POST['abss_2fa_user'] ) ? (int) $_POST['abss_2fa_user'] : get_current_user_id();
 
 		if ( get_current_user_id() !== $target ) {
-			if ( ! current_user_can( 'manage_options' ) ) {
-				wp_die( esc_html__( 'You do not have permission to do this.', 'ab-security-shield' ) );
+			if ( ! $this->guard_cross_user( 'admin_reset' ) ) {
+				$this->redirect_profile( 'cross_user_error', $target );
 			}
 		} elseif ( ! $two_factor->verify_code( $target, $this->posted_code() ) ) {
 			$this->redirect_profile( 'error' );
@@ -335,17 +441,109 @@ class TwoFactorProfile {
 			// removes passkeys too, or the user would still
 			// be challenged by a credential they cannot use.
 			( new WebAuthn() )->delete_all_credentials( $target );
+			$this->log_cross_user_action( 'two_factor_disabled', $target, 'reset' );
 		}
 
 		$this->redirect_profile( 'disabled', $target );
 	}
 
 	/**
+	 * Authorise an administrator acting on another user's
+	 * factors. All of these must hold:
+	 *
+	 * - manage_options;
+	 * - forced enrolment does not currently apply to the
+	 *   administrator (the enrolment whitelist must never
+	 *   let a constrained admin strip another account's
+	 *   factors before enrolling themselves);
+	 * - the explicit confirmation field was ticked;
+	 * - step-up: the administrator's own current password
+	 *   (rate-limited and failure-logged like enrolment
+	 *   step-up; a stolen session alone is not enough).
+	 *
+	 * Dies on the first two (permission failures); returns
+	 * false on the last two so the caller can redirect with
+	 * a try-again notice. Self actions never come here and
+	 * keep their existing rules.
+	 *
+	 * @param string $context admin_reset|admin_passkey_delete (for the log).
+	 * @return bool Whether the cross-user action may proceed.
+	 */
+	private function guard_cross_user( $context ) {
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_die( esc_html__( 'You do not have permission to do this.', 'ab-security-shield' ) );
+		}
+
+		if ( ( new TwoFactor() )->enrolment_required_for_current_user() ) {
+			$this->log_step_up_failure( get_current_user_id(), $context, 'enrolment_required' );
+			wp_die( esc_html__( 'Enrol in two-factor authentication on your own profile before changing another user\'s two-factor settings.', 'ab-security-shield' ) );
+		}
+
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- Nonce verified by caller.
+		$confirmation = isset( $_POST['abss_confirm_cross_user'] ) ? sanitize_key( wp_unslash( $_POST['abss_confirm_cross_user'] ) ) : '';
+
+		if ( '1' !== $confirmation ) {
+			return false;
+		}
+
+		return $this->verify_step_up( $context, false );
+	}
+
+	/**
+	 * Audit-log a cross-user factor change with the acting
+	 * administrator attributed. TwoFactor::disable() and
+	 * WebAuthn credential deletion already log the change
+	 * against the target account; this entry records who
+	 * did it to whom.
+	 *
+	 * @param string $event_type Known activity-log event type.
+	 * @param int    $target_id  User whose factors changed.
+	 * @param string $action     reset|passkey_delete.
+	 * @return void
+	 */
+	private function log_cross_user_action( $event_type, $target_id, $action ) {
+		try {
+			$actor       = get_userdata( get_current_user_id() );
+			$target      = get_userdata( $target_id );
+			$actor_name  = $actor ? $actor->user_login : (string) get_current_user_id();
+			$target_name = $target ? $target->user_login : (string) $target_id;
+
+			if ( 'passkey_delete' === $action ) {
+				$description = sprintf(
+					/* translators: 1: administrator username, 2: target username. */
+					__( 'Administrator %1$s removed a passkey for user %2$s.', 'ab-security-shield' ),
+					$actor_name,
+					$target_name
+				);
+			} else {
+				$description = sprintf(
+					/* translators: 1: administrator username, 2: target username. */
+					__( 'Administrator %1$s reset two-factor authentication and passkeys for user %2$s.', 'ab-security-shield' ),
+					$actor_name,
+					$target_name
+				);
+			}
+
+			( new ActivityLog() )->log(
+				$event_type,
+				$description,
+				array(
+					'user_id'    => get_current_user_id(),
+					'user_login' => $actor_name,
+				)
+			);
+		} catch ( \Throwable $e ) {
+			return;
+		}
+	}
+
+	/**
 	 * Passkey section: list credentials, add (own profile,
 	 * current password required), delete (own: password
-	 * required; administrator: no password, it is the
-	 * lost-device path), and recovery-code regeneration
-	 * for passkey-only accounts.
+	 * required; administrator removing another user's:
+	 * own password step-up plus explicit confirmation),
+	 * and recovery-code regeneration for passkey-only
+	 * accounts.
 	 *
 	 * @param WP_User $user        Profile being viewed.
 	 * @param bool    $is_self     Whether this is the viewer's profile.
@@ -407,6 +605,8 @@ class TwoFactorProfile {
 												<?php echo esc_html__( 'Current password:', 'ab-security-shield' ); ?>
 												<input type="password" name="abss_current_password" autocomplete="current-password" required />
 											</label>
+										<?php else : ?>
+											<?php $this->render_cross_user_fields( __( 'I confirm I want to remove this user\'s passkey.', 'ab-security-shield' ) ); ?>
 										<?php endif; ?>
 										<?php submit_button( __( 'Remove passkey', 'ab-security-shield' ), 'secondary small', 'submit', false ); ?>
 									</form>
@@ -445,6 +645,7 @@ class TwoFactorProfile {
 				<input type="hidden" name="action" value="abss_2fa_disable" />
 				<input type="hidden" name="abss_2fa_user" value="<?php echo esc_attr( (string) (int) $user->ID ); ?>" />
 				<?php wp_nonce_field( 'abss_2fa_disable' ); ?>
+				<?php $this->render_cross_user_fields( __( 'I confirm I want to reset this user\'s two-factor authentication and passkeys.', 'ab-security-shield' ) ); ?>
 				<?php submit_button( __( 'Reset this user\'s two-factor and passkeys', 'ab-security-shield' ), 'secondary', 'submit', false ); ?>
 				<p class="description"><?php echo esc_html__( 'Use when the user has lost their authenticator, passkey and recovery codes. This removes all of them.', 'ab-security-shield' ); ?></p>
 			</form>
@@ -488,7 +689,8 @@ class TwoFactorProfile {
 	/**
 	 * Remove one passkey. Own account: current password
 	 * required (step-up). Administrator removing another
-	 * user's: manage_options, no password.
+	 * user's: manage_options, own-password step-up and
+	 * explicit confirmation (see guard_cross_user()).
 	 *
 	 * @return void
 	 */
@@ -502,8 +704,8 @@ class TwoFactorProfile {
 		$credential_id = isset( $_POST['abss_passkey_id'] ) ? (int) $_POST['abss_passkey_id'] : 0;
 
 		if ( get_current_user_id() !== $target ) {
-			if ( ! current_user_can( 'manage_options' ) ) {
-				wp_die( esc_html__( 'You do not have permission to do this.', 'ab-security-shield' ) );
+			if ( ! $this->guard_cross_user( 'admin_passkey_delete' ) ) {
+				$this->redirect_profile( 'cross_user_error', $target );
 			}
 		} else {
 			$user = get_userdata( $target );
@@ -518,6 +720,10 @@ class TwoFactorProfile {
 
 		$deleted = $credential_id > 0
 			&& ( new WebAuthn() )->delete_credential( $target, $credential_id );
+
+		if ( $deleted && get_current_user_id() !== $target ) {
+			$this->log_cross_user_action( 'passkey_removed', $target, 'passkey_delete' );
+		}
 
 		$this->redirect_profile( $deleted ? 'passkey_removed' : 'passkey_error', $target );
 	}
@@ -573,7 +779,7 @@ class TwoFactorProfile {
 	 * minutes) and logged. Returns false on failure;
 	 * callers redirect.
 	 *
-	 * @param string $context                start|confirm|recovery (for the log).
+	 * @param string $context                start|confirm|recovery|admin_reset|admin_passkey_delete (for the log).
 	 * @param bool   $require_existing_factor Whether an enrolled user must also prove the existing TOTP.
 	 * @return bool
 	 */
@@ -639,7 +845,7 @@ class TwoFactorProfile {
 	 * Log a failed step-up attempt (never the password).
 	 *
 	 * @param int    $user_id User ID.
-	 * @param string $context start|confirm|recovery.
+	 * @param string $context Step-up context (see verify_step_up()).
 	 * @param string $reason  password|existing_factor|rate_limited.
 	 * @return void
 	 */
@@ -650,7 +856,7 @@ class TwoFactorProfile {
 			( new ActivityLog() )->log(
 				'two_factor_step_up_failed',
 				sprintf(
-					/* translators: 1: username, 2: action (start/confirm/recovery), 3: failure reason. */
+					/* translators: 1: username, 2: action (step-up context), 3: failure reason. */
 					__( 'Two-factor step-up authentication failed for user %1$s during %2$s (%3$s).', 'ab-security-shield' ),
 					$login,
 					$context,

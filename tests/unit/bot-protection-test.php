@@ -380,6 +380,8 @@ $page  = new SettingsPage();
 $clean = $page->sanitize_settings(
 	array(
 		'_abss_form'             => '1',
+		'_abss_scope'            => 'partial-bot-provider',
+		'_abss_sentinel'         => '1',
 		'bot_captcha_secret_key' => '',
 		'bot_captcha_provider'   => 'turnstile',
 	)
@@ -387,9 +389,11 @@ $clean = $page->sanitize_settings(
 check( 'blank secret field keeps saved secret', 'secretkey-12345678' === $clean['bot_captcha_secret_key'] );
 $clean = $page->sanitize_settings(
 	array(
-		'_abss_form'                    => '1',
-		'bot_captcha_secret_key'        => '',
-		'clear_bot_captcha_secret_key'  => '1',
+		'_abss_form'                   => '1',
+		'_abss_scope'                  => 'partial-bot-provider',
+		'_abss_sentinel'               => '1',
+		'bot_captcha_secret_key'       => '',
+		'clear_bot_captcha_secret_key' => '1',
 	)
 );
 check( 'clear checkbox removes secret', '' === $clean['bot_captcha_secret_key'] );

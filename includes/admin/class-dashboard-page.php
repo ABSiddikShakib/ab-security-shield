@@ -893,7 +893,7 @@ class DashboardPage {
 
 		return sprintf(
 			/* translators: 1: mode (monitor/block), 2: monitored today, 3: blocked today, 4: inspected today, 5: partially inspected today, 6: skipped today, 7: oversized today. */
-			__( 'Mode: %1$s. Today: %2$d monitored, %3$d blocked. Coverage today: %4$d inspected, %5$d partial, %6$d skipped, %7$d oversized. See the activity log for rule details.', 'ab-security-shield' ),
+			__( 'Mode: %1$s. Today: %2$d monitored, %3$d blocked. Coverage today (aggregated, approximate): %4$d inspected, %5$d partial, %6$d skipped, %7$d oversized. See the activity log for rule details.', 'ab-security-shield' ),
 			'block' === $settings['waf_mode'] ? __( 'block', 'ab-security-shield' ) : ( 'learning' === $settings['waf_mode'] ? __( 'learning (nothing blocked)', 'ab-security-shield' ) : __( 'monitor (nothing blocked)', 'ab-security-shield' ) ),
 			$today['monitored'],
 			$today['blocked'],

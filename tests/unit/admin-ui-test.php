@@ -167,28 +167,49 @@ check( 'all 131 fields registered', 131 === count( $GLOBALS['abss_test_fields'] 
 // --- Form sanitisation ----------------------------------------------------
 $page = new SettingsPage();
 
-// Unchecked checkboxes are absent from a real submission: they mean OFF.
-// Blank API key field means "keep the saved key".
+// Scoped tab save: unchecked checkboxes absent within the
+// submitted tab mean OFF for that tab only; every other tab's
+// settings are preserved from the stored value, and keys
+// posted outside the scope are ignored.
 $clean = $page->sanitize_settings(
 	array(
 		'_abss_form'            => '1',
+		'_abss_scope'           => 'tab-login-ip',
+		'_abss_sentinel'        => '1',
 		'login_max_attempts'    => '9',
 		'vulnerability_api_key' => '',
+		'waf_enabled'           => '0',
 		'evil_key'              => 'x',
 	)
 );
-check( 'unchecked checkbox becomes off', false === $clean['login_protection_enabled'] );
+check( 'unchecked checkbox in tab becomes off', false === $clean['login_protection_enabled'] );
 check( 'submitted number kept', 9 === $clean['login_max_attempts'] );
-check( 'blank API key keeps saved key', 'SECRET-KEY-12345' === $clean['vulnerability_api_key'] );
+check( 'other tab secret preserved on login save', 'SECRET-KEY-12345' === $clean['vulnerability_api_key'] );
+check( 'out-of-scope boolean ignored, not switched off', true === $clean['waf_enabled'] );
 check( 'form marker not stored', ! array_key_exists( '_abss_form', $clean ) );
+check( 'scope/sentinel not stored', ! array_key_exists( '_abss_scope', $clean ) && ! array_key_exists( '_abss_sentinel', $clean ) );
 check( 'unknown key removed', ! array_key_exists( 'evil_key', $clean ) );
+
+// Blank API key field on its own tab means "keep the saved key".
+$clean = $page->sanitize_settings(
+	array(
+		'_abss_form'            => '1',
+		'_abss_scope'           => 'tab-scans',
+		'_abss_sentinel'        => '1',
+		'vulnerability_api_key' => '',
+	)
+);
+check( 'blank API key keeps saved key', 'SECRET-KEY-12345' === $clean['vulnerability_api_key'] );
+check( 'scans save preserves login boolean', true === $clean['login_protection_enabled'] );
 
 // Clear checkbox removes the key; a new key replaces it.
 $clean = $page->sanitize_settings(
 	array(
-		'_abss_form'                    => '1',
-		'clear_vulnerability_api_key'   => '1',
-		'vulnerability_api_key'         => '',
+		'_abss_form'                  => '1',
+		'_abss_scope'                 => 'tab-scans',
+		'_abss_sentinel'              => '1',
+		'clear_vulnerability_api_key' => '1',
+		'vulnerability_api_key'       => '',
 	)
 );
 check( 'clear checkbox removes API key', '' === $clean['vulnerability_api_key'] );
@@ -197,10 +218,44 @@ check( 'clear flag not stored', ! array_key_exists( 'clear_vulnerability_api_key
 $clean = $page->sanitize_settings(
 	array(
 		'_abss_form'            => '1',
+		'_abss_scope'           => 'tab-scans',
+		'_abss_sentinel'        => '1',
 		'vulnerability_api_key' => 'NEW-KEY-678',
 	)
 );
 check( 'new API key replaces saved key', 'NEW-KEY-678' === $clean['vulnerability_api_key'] );
+
+// Missing sentinel (max_input_vars truncation / stale form):
+// refuse with a warning, change nothing.
+$GLOBALS['abss_test_settings_errors'] = array();
+$before_truncated                     = Settings::all();
+$clean                                = $page->sanitize_settings(
+	array(
+		'_abss_form'         => '1',
+		'_abss_scope'        => 'tab-license',
+		'license_online_url' => 'https://licenses.example.org/check',
+	)
+);
+check( 'sentinel missing refuses save unchanged', $before_truncated === $clean );
+check(
+	'sentinel missing warns about incomplete submission',
+	1 === count( $GLOBALS['abss_test_settings_errors'] )
+	&& 'abss_incomplete_form' === $GLOBALS['abss_test_settings_errors'][0]['code']
+	&& false !== strpos( $GLOBALS['abss_test_settings_errors'][0]['message'], 'max_input_vars' )
+);
+
+// Unknown scope is refused too, never guessed from posted keys.
+$GLOBALS['abss_test_settings_errors'] = array();
+$clean                                = $page->sanitize_settings(
+	array(
+		'_abss_form'     => '1',
+		'_abss_scope'    => 'tab-bogus',
+		'_abss_sentinel' => '1',
+		'waf_enabled'    => '0',
+	)
+);
+check( 'unknown scope refuses save unchanged', $before_truncated === $clean && true === $clean['waf_enabled'] );
+check( 'unknown scope warns', 1 === count( $GLOBALS['abss_test_settings_errors'] ) );
 
 // Non-form writes (reset) must really clear the key.
 $clean = $page->sanitize_settings( Settings::defaults() );
@@ -239,6 +294,7 @@ $_GET          = array();
 $settings_html = implode( "\n", $settings_tabs_html );
 check( 'settings form posts to options.php', false !== strpos( $settings_html, 'action="options.php"' ) );
 check( 'settings form carries marker', false !== strpos( $settings_html, '[_abss_form]' ) );
+check( 'every settings tab posts scope and sentinel, no hidden carry', 8 === substr_count( $settings_html, '[_abss_scope]' ) && 8 === substr_count( $settings_html, '[_abss_sentinel]' ) && false === strpos( $settings_tabs_html['license'], 'abss_settings[ip_blocklist]' ) && false === strpos( $settings_tabs_html['license'], 'abss_settings[login_protection_enabled]' ) );
 check( 'settings page never prints API key', false === strpos( $settings_html, 'SECRET-KEY-12345' ) );
 check( 'saved key placeholder shown', false !== strpos( $settings_html, 'leave blank to keep it' ) );
 check( 'remove-key checkbox shown', false !== strpos( $settings_html, 'Remove the saved key' ) );
@@ -412,6 +468,7 @@ $tab_changes = array(
 	'scans'      => array( 'backup_retention', '9', 9 ),
 	'two-factor' => array( 'two_factor_enabled', '1', true ),
 	'alerts'     => array( 'alerts_throttle_minutes', '30', 30 ),
+	'license'    => array( 'license_online_enabled', '1', true ),
 );
 foreach ( $tab_changes as $tab_key => $change ) {
 	$_GET     = array( 'tab' => $tab_key );
@@ -431,6 +488,85 @@ foreach ( $tab_changes as $tab_key => $change ) {
 	check( "tab {$tab_key} save changes only {$change[0]}" . ( $diff_keys ? ' (diff: ' . implode( ',', $diff_keys ) . ')' : '' ), array() === $diff_keys && $change[2] === $clean[ $change[0] ] );
 }
 $_GET = array();
+
+// Audit item 2: a huge blocklist elsewhere must not endanger
+// an innocent License-tab save. The rendered form posts only
+// the license fields (far below max_input_vars=1000, no
+// blocklist entries, sentinel last), and the merge preserves
+// every boolean and list from the stored settings.
+$huge_blocklist = array();
+for ( $i = 0; $i < 1500; $i++ ) {
+	$huge_blocklist[] = '10.' . intdiv( $i, 65536 ) . '.' . intdiv( $i % 65536, 256 ) . '.' . ( $i % 256 );
+}
+Settings::update( array( 'ip_blocklist' => $huge_blocklist ) );
+$seeded_huge = Settings::all();
+check( 'huge blocklist seeded over 1000 entries', 1500 === count( $seeded_huge['ip_blocklist'] ) );
+$_GET        = array( 'tab' => 'license' );
+$license_html = capture( array( new SettingsPage(), 'render' ) );
+$_GET         = array();
+check( 'license form carries no blocklist entries', false === strpos( $license_html, 'abss_settings[ip_blocklist]' ) && false === strpos( $license_html, '10.0.5.220' ) );
+check( 'license form posts scope and sentinel', false !== strpos( $license_html, 'abss_settings[_abss_scope]' ) && false !== strpos( $license_html, 'value="tab-license"' ) && false !== strpos( $license_html, 'abss_settings[_abss_sentinel]' ) );
+$form_start   = strpos( $license_html, 'action="options.php"' );
+$form_html    = substr( $license_html, $form_start, strpos( $license_html, '</form>', $form_start ) - $form_start );
+check( 'sentinel is the last control in the form', strrpos( $form_html, '_abss_sentinel' ) > strrpos( $form_html, 'license_online_url' ) && strrpos( $form_html, '_abss_sentinel' ) > strrpos( $form_html, 'name="submit"' ) );
+$input                          = $simulate_tab_submit( $license_html );
+$input['license_online_enabled'] = '1';
+$clean                          = $page->sanitize_settings( $input );
+check( 'license save applies its own change', true === $clean['license_online_enabled'] );
+check( 'license save preserves huge blocklist exactly', $seeded_huge['ip_blocklist'] === $clean['ip_blocklist'] );
+check( 'license save preserves booleans and lists', true === $clean['login_protection_enabled'] && false === $clean['bot_honeypot_enabled'] && $seeded_huge['login_allowlist'] === $clean['login_allowlist'] && $seeded_huge['blocked_countries'] === $clean['blocked_countries'] && $seeded_huge['waf_exclusions'] === $clean['waf_exclusions'] );
+check( 'license save preserves secrets', 'SECRET-KEY-12345' === $clean['vulnerability_api_key'] && 'BOT-SECRET-999' === $clean['bot_captcha_secret_key'] );
+
+// Simulated truncated POST (>1000 input vars, tail cut off so
+// the sentinel never arrives): refuse, warn, change nothing.
+$GLOBALS['abss_test_settings_errors'] = array();
+$truncated                            = $input;
+unset( $truncated['_abss_sentinel'] );
+for ( $i = 0; $i < 1200; $i++ ) {
+	$truncated[ 'filler_' . $i ] = 'x';
+}
+$clean = $page->sanitize_settings( $truncated );
+check( 'truncated submission refused unchanged', $seeded_huge === $clean );
+check( 'truncated submission warns', 1 === count( $GLOBALS['abss_test_settings_errors'] ) && 'abss_incomplete_form' === $GLOBALS['abss_test_settings_errors'][0]['code'] );
+
+// Out-of-scope posted values (stale carry / tampering) are
+// ignored even with a valid scope and sentinel.
+$tampered = $input;
+$tampered['login_protection_enabled']    = '0';
+$tampered['ip_blocklist']                = array();
+$tampered['hardening_disable_xmlrpc']    = '1';
+$tampered['clear_bot_captcha_secret_key'] = '1';
+$tampered['central_role']                = 'hub';
+$clean                                   = $page->sanitize_settings( $tampered );
+check( 'out-of-scope tamper cannot disable protections', true === $clean['login_protection_enabled'] && 1500 === count( $clean['ip_blocklist'] ) );
+check( 'derived legacy key posted out of scope ignored', 'default' === $clean['xmlrpc_mode'] && false === $clean['hardening_disable_xmlrpc'] );
+check( 'out-of-scope clear-secret ignored', 'BOT-SECRET-999' === $clean['bot_captcha_secret_key'] );
+check( 'out-of-scope central role ignored', 'agent' === $clean['central_role'] );
+
+// Audit item 3 through the real hardening tab form: every
+// XML-RPC transition round-trips, including disable_all back
+// to default (previously stuck), with the legacy key derived.
+foreach ( array( 'disable_all', 'default', 'disable_pingback', 'disable_all', 'default' ) as $xmlrpc_mode ) {
+	Settings::update( array( 'xmlrpc_mode' => 'disable_all' ) );
+	$_GET          = array( 'tab' => 'hardening' );
+	$hardening_html = capture( array( new SettingsPage(), 'render' ) );
+	$_GET           = array();
+	$input          = $simulate_tab_submit( $hardening_html );
+	$input['xmlrpc_mode'] = $xmlrpc_mode;
+	// A stale derived legacy value in the submission must not win.
+	$input['hardening_disable_xmlrpc'] = '1';
+	$clean          = $page->sanitize_settings( $input );
+	check(
+		"hardening tab xmlrpc_mode {$xmlrpc_mode} round-trips",
+		$xmlrpc_mode === $clean['xmlrpc_mode']
+		&& ( 'disable_all' === $xmlrpc_mode ) === $clean['hardening_disable_xmlrpc']
+		&& 1500 === count( $clean['ip_blocklist'] )
+	);
+	update_option( Settings::OPTION_NAME, $clean );
+	Settings::clear_cache();
+}
+Settings::update( array( 'xmlrpc_mode' => 'default' ) );
+
 // Restore pre-seed settings for the checks below.
 update_option( Settings::OPTION_NAME, $settings_snapshot );
 Settings::clear_cache();
@@ -462,9 +598,10 @@ use ABSecurityShield\Admin\TwoFactorProfile;
 // Secrets seeded for masking checks on the extracted-control tabs.
 Settings::update( array( 'bot_captcha_secret_key' => 'BOT-SECRET-999' ) );
 
-// Partial settings form: carrying current values through the real
-// sanitiser must preserve unrelated booleans, secrets and exclusions
-// when only the WAF mode changes.
+// Partial settings form: only the visible fields plus scope
+// and sentinel are posted (no hidden carry of every setting);
+// the server-side merge preserves unrelated booleans, secrets
+// and exclusions when only the WAF mode changes.
 Settings::update(
 	array(
 		'login_protection_enabled' => true,
@@ -478,23 +615,42 @@ Settings::update(
 		),
 	)
 );
-$carry_html = SettingsForm::hidden_carry( array( 'waf_enabled', 'waf_mode' ) );
-check( 'settings carry never echoes secrets', false === strpos( $carry_html, 'BOT-SECRET-999' ) && false === strpos( $carry_html, 'SECRET-KEY-12345' ) && false === strpos( $carry_html, 'NEW-KEY-678' ) );
-preg_match_all( '/name="([^"]+)" value="([^"]*)"/', $carry_html, $carry_matches, PREG_SET_ORDER );
-$carry_pairs = array();
-foreach ( $carry_matches as $match ) {
-	$carry_pairs[] = urlencode( html_entity_decode( $match[1], ENT_QUOTES ) ) . '=' . urlencode( html_entity_decode( $match[2], ENT_QUOTES ) );
-}
-parse_str( implode( '&', $carry_pairs ), $carry_post );
-$carry_input                = $carry_post['abss_settings'];
-$carry_input['_abss_form']  = '1';
-$carry_input['waf_enabled'] = '1';
-$carry_input['waf_mode']    = 'block';
-$carry_clean                = $page->sanitize_settings( $carry_input );
+$partial_html = capture(
+	static function () {
+		SettingsForm::open( array( 'waf_enabled', 'waf_mode' ) );
+		echo '<input type="checkbox" name="abss_settings[waf_enabled]" value="1" checked />';
+		echo '<input type="radio" name="abss_settings[waf_mode]" value="block" checked />';
+		SettingsForm::close();
+	}
+);
+check( 'partial form posts registered scope', false !== strpos( $partial_html, 'abss_settings[_abss_scope]' ) && false !== strpos( $partial_html, 'value="partial-firewall-mode"' ) );
+check( 'partial form carries no other settings', false === strpos( $partial_html, 'login_protection_enabled' ) && false === strpos( $partial_html, 'ip_blocklist' ) && false === strpos( $partial_html, 'hardening_disable_xmlrpc' ) );
+check( 'partial form never echoes secrets', false === strpos( $partial_html, 'BOT-SECRET-999' ) && false === strpos( $partial_html, 'SECRET-KEY-12345' ) && false === strpos( $partial_html, 'NEW-KEY-678' ) );
+check( 'partial form sentinel after visible fields', strrpos( $partial_html, '_abss_sentinel' ) > strrpos( $partial_html, 'waf_mode' ) );
+$carry_clean = $page->sanitize_settings(
+	array(
+		'_abss_form'     => '1',
+		'_abss_scope'    => 'partial-firewall-mode',
+		'_abss_sentinel' => '1',
+		'waf_enabled'    => '1',
+		'waf_mode'       => 'block',
+	)
+);
 check( 'partial form changes only the visible field', 'block' === $carry_clean['waf_mode'] );
 check( 'partial form preserves unrelated booleans', true === $carry_clean['login_protection_enabled'] && false === $carry_clean['bot_honeypot_enabled'] );
 check( 'partial form preserves saved secrets', 'BOT-SECRET-999' === $carry_clean['bot_captcha_secret_key'] );
 check( 'partial form preserves WAF exclusions', 1 === count( $carry_clean['waf_exclusions'] ) && '/checkout/' === $carry_clean['waf_exclusions'][0]['path'] );
+// Unchecked visible checkbox in a partial form means OFF for
+// that field only.
+$carry_clean = $page->sanitize_settings(
+	array(
+		'_abss_form'     => '1',
+		'_abss_scope'    => 'partial-firewall-mode',
+		'_abss_sentinel' => '1',
+		'waf_mode'       => 'monitor',
+	)
+);
+check( 'partial form unchecked checkbox off, others preserved', false === $carry_clean['waf_enabled'] && true === $carry_clean['login_protection_enabled'] );
 
 // WAF tab: segmented mode with Block confirm, coverage, learning
 // table with escaped drawer, custom rules, no secret output.

@@ -1,9 +1,12 @@
 <?php
 /**
  * Settings page (v2.4.0: seven tabs), built on the
- * WordPress Settings API. Each tab form carries every
- * other setting hidden (SettingsForm), so saving one tab
- * preserves the rest; handlers, settings and nonces are
+ * WordPress Settings API. Each tab form posts only its own
+ * fields plus a server-known scope ID (SettingsForm);
+ * sanitize_settings() merges them over the stored settings,
+ * so saving one tab preserves the rest exactly and a large
+ * list elsewhere can never push the submission past
+ * max_input_vars. Handlers, settings and nonces are
  * unchanged from the single-scroll page.
  *
  * Saving goes through options.php, which verifies the nonce and
@@ -85,14 +88,52 @@ class SettingsPage {
 	}
 
 	/**
+	 * Setting keys a form scope may change, from the
+	 * server-side map: settings tabs derive from the field
+	 * definitions, partial forms from
+	 * SettingsForm::partial_scopes(). A posted key list is
+	 * never trusted. Keys in no scope (WAF exclusions,
+	 * central-management role, derived legacy keys such as
+	 * hardening_disable_xmlrpc) can never be changed by a
+	 * settings form save.
+	 *
+	 * @param string $scope Scope ID posted by the form.
+	 * @return string[]|null Keys, or null for an unknown scope.
+	 */
+	private function form_scope_keys( $scope ) {
+		$partial = SettingsForm::partial_scopes();
+		if ( isset( $partial[ $scope ] ) ) {
+			return $partial[ $scope ];
+		}
+		if ( 0 === strpos( $scope, 'tab-' ) ) {
+			$tab = substr( $scope, 4 );
+			if ( isset( self::tabs()[ $tab ] ) ) {
+				return array_column( $this->tab_fields( $tab ), 'key' );
+			}
+		}
+		return null;
+	}
+
+	/**
 	 * Sanitise submitted settings.
 	 *
-	 * Form submissions carry a marker field. For those, unchecked
-	 * checkboxes (absent from the submission) mean OFF, and a blank
-	 * API key field means "keep the saved key" unless the clear
-	 * checkbox is ticked. Non-form writes (reset, upgrades) go
-	 * straight to Settings::sanitize(), so resetting really does
-	 * clear the API key.
+	 * Form submissions carry a marker, a server-known scope
+	 * ID (tab / partial form) and a sentinel as the last
+	 * field. Only the scope's keys are taken from the
+	 * submission, merged over the currently stored settings:
+	 * every other setting is preserved exactly, whatever was
+	 * posted for it, so a huge list on another tab can
+	 * neither be wiped nor push this save past the server
+	 * max_input_vars limit. Within the scope, an absent
+	 * checkbox means OFF and a blank secret field means
+	 * "keep the saved secret" unless its clear checkbox is
+	 * ticked. A missing sentinel means PHP truncated the
+	 * submission (max_input_vars) or the form predates
+	 * scoped saves: the save is refused with a warning and
+	 * nothing changes, rather than applying a partial form.
+	 * Non-form writes (reset, upgrades) go straight to
+	 * Settings::sanitize(), so resetting really does clear
+	 * the API key.
 	 *
 	 * @param mixed $input Submitted settings.
 	 * @return array<string,mixed> Sanitised settings.
@@ -102,25 +143,68 @@ class SettingsPage {
 			return Settings::all();
 		}
 
-		$is_form = ! empty( $input['_abss_form'] );
-		unset( $input['_abss_form'] );
+		$is_form  = ! empty( $input[ SettingsForm::FORM_FIELD ] );
+		$scope    = isset( $input[ SettingsForm::SCOPE_FIELD ] ) && is_string( $input[ SettingsForm::SCOPE_FIELD ] )
+			? sanitize_key( $input[ SettingsForm::SCOPE_FIELD ] ) : '';
+		$sentinel = ! empty( $input[ SettingsForm::SENTINEL_FIELD ] );
+		unset( $input[ SettingsForm::FORM_FIELD ], $input[ SettingsForm::SCOPE_FIELD ], $input[ SettingsForm::SENTINEL_FIELD ] );
 
 		if ( ! $is_form ) {
 			return Settings::sanitize( $input );
 		}
 
-		foreach ( $this->boolean_keys() as $key ) {
-			$input[ $key ] = ! empty( $input[ $key ] );
+		$scope_keys = $this->form_scope_keys( $scope );
+		if ( null === $scope_keys || ! $sentinel ) {
+			if ( function_exists( 'add_settings_error' ) ) {
+				add_settings_error(
+					Settings::OPTION_NAME,
+					'abss_incomplete_form',
+					__( 'Settings were not saved: the form submission was incomplete. This can happen when the server truncates a very large form (max_input_vars), or when saving from a page opened before an update. No settings were changed. Reload the page and try again; if it keeps happening, reduce very large custom-rule lists or ask your host to raise max_input_vars.', 'ab-security-shield' ),
+					'error'
+				);
+			}
+			return Settings::all();
 		}
 
-		// Exclusions are managed by their own forms below the
-		// settings form; saving settings must not wipe them.
-		if ( ! isset( $input['waf_exclusions'] ) ) {
-			$input['waf_exclusions'] = Settings::get( 'waf_exclusions', array() );
+		// Partial-save merge: start from the stored settings
+		// and apply only this scope's submitted fields.
+		// Submitted keys outside the scope (stale hidden
+		// carries from an old page, derived legacy keys,
+		// tampered fields) are ignored, so they can neither
+		// wipe values nor overwrite a parallel save.
+		$boolean_keys = $this->boolean_keys();
+		$merged       = Settings::all();
+		foreach ( $scope_keys as $key ) {
+			if ( in_array( $key, $boolean_keys, true ) ) {
+				// Checkbox: absent within the scope means OFF.
+				$merged[ $key ] = ! empty( $input[ $key ] );
+			} elseif ( array_key_exists( $key, $input ) ) {
+				$merged[ $key ] = $input[ $key ];
+			}
+			// An absent non-checkbox field keeps its stored
+			// value: visible text/select/textarea controls
+			// always submit (even when cleared to blank), so
+			// absence can only mean it was not rendered.
 		}
+		// Clear-secret checkboxes are honoured only when the
+		// secret they clear is in this scope.
+		foreach ( array( 'clear_vulnerability_api_key', 'clear_bot_captcha_secret_key' ) as $clear_field ) {
+			if ( ! empty( $input[ $clear_field ] ) ) {
+				$merged[ $clear_field ] = '1';
+			}
+		}
+		foreach ( array( 'waf_rule_feed', 'threat_signature_feed', 'threat_hash_feed', 'threat_ip_feed', 'threat_report' ) as $feed_prefix ) {
+			if ( ! empty( $input[ 'clear_' . $feed_prefix . '_secret' ] ) ) {
+				$merged[ 'clear_' . $feed_prefix . '_secret' ] = '1';
+			}
+		}
+		$input = $merged;
+
 		// Surface invalid custom rules instead of silently
-		// dropping them in the sanitiser.
-		if ( isset( $input['waf_custom_rules'] ) && is_array( $input['waf_custom_rules'] ) ) {
+		// dropping them in the sanitiser. Only when this
+		// scope actually submitted them.
+		if ( in_array( 'waf_custom_rules', $scope_keys, true )
+			&& isset( $input['waf_custom_rules'] ) && is_array( $input['waf_custom_rules'] ) ) {
 			$kept = array();
 			foreach ( $input['waf_custom_rules'] as $rule ) {
 				if ( ! is_array( $rule ) || ! isset( $rule['pattern'] ) || '' === trim( (string) $rule['pattern'] ) ) {
@@ -135,7 +219,8 @@ class SettingsPage {
 			$input['waf_custom_rules'] = $kept;
 		}
 
-		$clear_key = ! empty( $input['clear_vulnerability_api_key'] );
+		$clear_key = in_array( 'vulnerability_api_key', $scope_keys, true )
+			&& ! empty( $input['clear_vulnerability_api_key'] );
 		unset( $input['clear_vulnerability_api_key'] );
 
 		$submitted_key = isset( $input['vulnerability_api_key'] ) && is_string( $input['vulnerability_api_key'] )
@@ -151,7 +236,8 @@ class SettingsPage {
 		// CAPTCHA secret key: blank means keep, clear checkbox
 		// removes, an invalid format warns and keeps the saved
 		// secret instead of silently discarding it.
-		$clear_captcha_secret = ! empty( $input['clear_bot_captcha_secret_key'] );
+		$clear_captcha_secret = in_array( 'bot_captcha_secret_key', $scope_keys, true )
+			&& ! empty( $input['clear_bot_captcha_secret_key'] );
 		unset( $input['clear_bot_captcha_secret_key'] );
 		$submitted_captcha_secret = isset( $input['bot_captcha_secret_key'] ) && is_string( $input['bot_captcha_secret_key'] )
 			? trim( $input['bot_captcha_secret_key'] )
@@ -193,7 +279,8 @@ class SettingsPage {
 					$input[ $feed_prefix . '_url' ] = (string) Settings::get( $feed_prefix . '_url', '' );
 				}
 			}
-			$clear_feed_secret = ! empty( $input[ 'clear_' . $feed_prefix . '_secret' ] );
+			$clear_feed_secret = in_array( $feed_prefix . '_secret', $scope_keys, true )
+				&& ! empty( $input[ 'clear_' . $feed_prefix . '_secret' ] );
 			unset( $input[ 'clear_' . $feed_prefix . '_secret' ] );
 			$submitted_secret = isset( $input[ $feed_prefix . '_secret' ] ) && is_string( $input[ $feed_prefix . '_secret' ] )
 				? trim( $input[ $feed_prefix . '_secret' ] )
@@ -220,9 +307,10 @@ class SettingsPage {
 
 	/**
 	 * Settings tabs (v2.4.0): tab key => label. Seven tabs
-	 * replace the single scroll; each tab is its own form that
-	 * carries every other setting hidden (SettingsForm), so
-	 * saving one tab cannot lose another tab's settings.
+	 * replace the single scroll; each tab is its own scoped
+	 * form (SettingsForm) merged server-side over the stored
+	 * settings, so saving one tab cannot lose another tab's
+	 * settings.
 	 *
 	 * @return array<string,string>
 	 */
@@ -424,10 +512,10 @@ class SettingsPage {
 
 	/**
 	 * Render the settings page: seven tabs (?tab=), each its
-	 * own form. The form carries every non-visible setting
-	 * hidden via SettingsForm (secrets blank = keep, WAF
-	 * exclusions omitted = keep), so saving one tab preserves
-	 * all other tabs exactly. Plain links and forms — no
+	 * own scoped form via SettingsForm (only this tab's
+	 * fields are posted; secrets blank = keep). The save
+	 * merges over the stored settings, so saving one tab
+	 * preserves all other tabs exactly. Plain links and forms — no
 	 * JavaScript required; the sticky save bar is progressive
 	 * enhancement and a normal submit button always shows.
 	 *
@@ -483,7 +571,7 @@ class SettingsPage {
 
 			<p class="description"><?php echo esc_html__( 'Saving this tab preserves every other tab exactly as saved. Secrets are never shown: leave a secret blank to keep it, or use its Replace toggle.', 'ab-security-shield' ); ?></p>
 
-			<?php SettingsForm::open( $visible_keys ); ?>
+			<?php SettingsForm::open( $visible_keys, 'tab-' . $tab ); ?>
 				<?php
 				$rendered_sections = array();
 				foreach ( $fields as $field ) {
@@ -1359,7 +1447,7 @@ class SettingsPage {
 				'type'           => 'checkbox',
 				'label'          => __( 'WAF coverage counters', 'ab-security-shield' ),
 				'checkbox_label' => __( 'Record daily inspected / partial / skipped / oversized counters', 'ab-security-shield' ),
-				'description'    => __( 'On by default. One atomic database increment per inspected request (two when oversized), shown on the dashboard and below. Turn off on very busy sites if that write matters; WAF inspection itself is unaffected.', 'ab-security-shield' ),
+				'description'    => __( 'On by default. Counts are aggregated and flushed periodically (approximate; no database write on an ordinary page view), shown on the dashboard and below. WAF inspection itself is unaffected if turned off.', 'ab-security-shield' ),
 			),
 			array(
 				'key'            => 'waf_rule_feed_enabled',
@@ -1927,7 +2015,7 @@ class SettingsPage {
 				'type'           => 'checkbox',
 				'label'          => __( 'All database tables', 'ab-security-shield' ),
 				'checkbox_label' => __( 'Back up every table in the database, not only this site\'s prefixed tables', 'ab-security-shield' ),
-				'description'    => __( 'Off by default: only tables with this site\'s prefix are backed up, which is correct for shared databases and multisite. Turn on only when this site owns the whole database. Note: for safety, restore/import only accepts tables with this site\'s prefix, so a backup containing other tables cannot be restored by this plugin — restore those with host tools. Views are always skipped.', 'ab-security-shield' ),
+				'description'    => __( 'Off by default: only this site\'s own (current-blog) tables are backed up, which is correct for shared databases and multisite. Turn on only when this site owns the whole database. Note: for safety, restore/import only accepts this site\'s own tables, so a backup containing other tables cannot be restored by this plugin — restore those with host tools. Views are always skipped.', 'ab-security-shield' ),
 			),
 			array(
 				'key'            => 'backup_before_auto_update',

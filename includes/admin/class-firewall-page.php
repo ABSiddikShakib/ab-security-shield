@@ -112,7 +112,7 @@ class FirewallPage {
 		<?php if ( empty( $settings['waf_coverage_stats_enabled'] ) ) : ?>
 			<p><?php echo esc_html__( 'Coverage statistics are switched off in Settings, so inspected/partial counts are not being recorded. Blocked and monitored matches below still come from the activity counters.', 'ab-security-shield' ); ?></p>
 		<?php else : ?>
-			<p class="description"><?php echo esc_html__( 'How much traffic the WAF actually inspected. Partial means bounded scanning cut something off; oversized bodies are a subset of partial. Skipped means exempt (administrator, allowlist or disabled).', 'ab-security-shield' ); ?></p>
+			<p class="description"><?php echo esc_html__( 'How much traffic the WAF actually inspected (aggregated, approximate counts: hits are batched in the object cache and flushed periodically, so a cache eviction before a flush can lose a few, and without a persistent object cache only periodic flush-window requests are counted). Partial means bounded scanning cut something off; oversized bodies are a subset of partial. Skipped means exempt (administrator, allowlist or disabled).', 'ab-security-shield' ); ?></p>
 		<?php endif; ?>
 		<?php foreach ( array( 7, 30 ) as $days ) : ?>
 			<?php $counts = $waf->counts_last_days( $days ); ?>

@@ -164,6 +164,17 @@ function settings_errors() {
 	echo '';
 }
 
+$GLOBALS['abss_test_settings_errors'] = array();
+
+function add_settings_error( $setting, $code, $message, $type = 'error' ) {
+	$GLOBALS['abss_test_settings_errors'][] = array(
+		'setting' => $setting,
+		'code'    => $code,
+		'message' => $message,
+		'type'    => $type,
+	);
+}
+
 function submit_button( $text, $type = 'primary', $name = 'submit', $wrap = true, $attributes = array() ) {
 	$confirm = isset( $attributes['data-confirm'] )
 		? ' data-confirm="' . esc_attr( $attributes['data-confirm'] ) . '"'
@@ -403,8 +414,15 @@ function set_transient( $key, $value, $ttl = 0 ) {
 	return true;
 }
 
-function add_query_arg( $args, $url ) {
-	return $url . '?' . http_build_query( $args );
+function add_query_arg( $args, $url = false, $extra = false ) {
+	// Support both core forms: add_query_arg( array, url )
+	// and add_query_arg( key, value, url ).
+	if ( false !== $extra ) {
+		$args = array( $args => $url );
+		$url  = $extra;
+	}
+	$separator = false !== strpos( (string) $url, '?' ) ? '&' : '?';
+	return $url . $separator . http_build_query( $args );
 }
 
 function wp_remote_get( $url, $args = array() ) {

@@ -238,5 +238,61 @@ check( 'saved block survives ensure_defaults', Settings::get( 'bot_mode' ), 'blo
 Settings::reset_defaults();
 check( 'reset defaults bot mode monitor', Settings::get( 'bot_mode' ), 'monitor' );
 
+// --- Audit item 3: XML-RPC mode / derived legacy key ---
+// A valid xmlrpc_mode present in the input is authoritative:
+// a stale legacy hardening_disable_xmlrpc=true must never
+// force default/disable_pingback back to disable_all. Every
+// transition round-trips through sanitize() and update().
+foreach ( array( 'default', 'disable_pingback', 'disable_all', 'default', 'disable_all', 'disable_pingback', 'default' ) as $mode ) {
+	$clean = Settings::sanitize(
+		array(
+			'xmlrpc_mode'              => $mode,
+			'hardening_disable_xmlrpc' => true,
+		)
+	);
+	check( "sanitize xmlrpc {$mode} wins over stale legacy on", array( $clean['xmlrpc_mode'], $clean['hardening_disable_xmlrpc'] ), array( $mode, 'disable_all' === $mode ) );
+	$clean = Settings::sanitize(
+		array(
+			'xmlrpc_mode'              => $mode,
+			'hardening_disable_xmlrpc' => false,
+		)
+	);
+	check( "sanitize xmlrpc {$mode} derives legacy", array( $clean['xmlrpc_mode'], $clean['hardening_disable_xmlrpc'] ), array( $mode, 'disable_all' === $mode ) );
+	Settings::update( array( 'xmlrpc_mode' => $mode ) );
+	check( "update xmlrpc {$mode} round-trips", array( Settings::get( 'xmlrpc_mode' ), Settings::get( 'hardening_disable_xmlrpc' ) ), array( $mode, 'disable_all' === $mode ) );
+}
+// Legacy-only writes still map onto the mode both ways.
+Settings::update( array( 'hardening_disable_xmlrpc' => true ) );
+check( 'legacy-only on maps disable_all', array( Settings::get( 'xmlrpc_mode' ), Settings::get( 'hardening_disable_xmlrpc' ) ), array( 'disable_all', true ) );
+Settings::update( array( 'hardening_disable_xmlrpc' => false ) );
+check( 'legacy-only off maps default', array( Settings::get( 'xmlrpc_mode' ), Settings::get( 'hardening_disable_xmlrpc' ) ), array( 'default', false ) );
+$clean = Settings::sanitize( array( 'hardening_disable_xmlrpc' => false ) );
+check( 'sanitize legacy-only off stays default', array( $clean['xmlrpc_mode'], $clean['hardening_disable_xmlrpc'] ), array( 'default', false ) );
+// An invalid mode is not authoritative: legacy on still
+// protects (never silently re-enables XML-RPC).
+$clean = Settings::sanitize(
+	array(
+		'xmlrpc_mode'              => 'bogus',
+		'hardening_disable_xmlrpc' => true,
+	)
+);
+check( 'invalid mode plus legacy on stays disable_all', array( $clean['xmlrpc_mode'], $clean['hardening_disable_xmlrpc'] ), array( 'disable_all', true ) );
+// Stored stuck state (mode default + legacy on, written by
+// the old hidden carry) heals on read; pre-mode stored
+// settings (legacy on, no mode key) stay disable_all.
+$stuck                            = Settings::defaults();
+$stuck['xmlrpc_mode']             = 'default';
+$stuck['hardening_disable_xmlrpc'] = true;
+update_option( Settings::OPTION_NAME, $stuck, false );
+Settings::clear_cache();
+check( 'stored stuck default+legacy heals to default', array( Settings::get( 'xmlrpc_mode' ), Settings::get( 'hardening_disable_xmlrpc' ) ), array( 'default', false ) );
+$pre_mode = Settings::defaults();
+unset( $pre_mode['xmlrpc_mode'] );
+$pre_mode['hardening_disable_xmlrpc'] = true;
+update_option( Settings::OPTION_NAME, $pre_mode, false );
+Settings::clear_cache();
+check( 'pre-mode stored legacy on stays disable_all', array( Settings::get( 'xmlrpc_mode' ), Settings::get( 'hardening_disable_xmlrpc' ) ), array( 'disable_all', true ) );
+Settings::reset_defaults();
+
 echo $failures ? "\n{$failures} failure(s)\n" : "\nAll settings tests passed.\n";
 exit( $failures ? 1 : 0 );

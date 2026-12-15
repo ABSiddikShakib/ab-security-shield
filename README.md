@@ -2,7 +2,7 @@
 
 Lightweight WordPress security plugin for small business and WooCommerce sites, by [AB Siddik Shakib](https://absiddikshakib.com/).
 
-> **Status: 2.4.1.** Tested on a local WordPress 7.2 install (including WooCommerce 11.3.2 and Elementor 4.4.3) and with the official Plugin Check tool. As with any security plugin, test on staging first and keep a current backup.
+> **Status: 2.4.2.** Tested on a local WordPress 7.2 install (including WooCommerce 11.3.2 and Elementor 4.4.3) and with the official Plugin Check tool. As with any security plugin, test on staging first and keep a current backup.
 
 ## Features
 
@@ -35,9 +35,9 @@ Lightweight WordPress security plugin for small business and WooCommerce sites, 
 - PHP 8.1+
 - Multisite: per-site settings/state, no network-admin UI; configure each site separately
 
-## Upgrade / rollback (2.4.1)
+## Upgrade / rollback (2.4.2)
 
-Adds the license system; two new settings (`license_online_enabled` off, `license_online_url` empty) and the `abss_license` option only after a key is activated. Existing installs keep every feature and paired hub site; Free hub limit (3) applies to adding new sites only. Rollback: restore the 2.4.0 plugin files; the extra settings/option are ignored by 2.4.0 (uninstall of either version removes them).
+Audit fixes (items 1-3, 6-10): profile 2FA forms un-nested, server-side per-tab settings merge (truncation-safe), XML-RPC mode round-trips, cross-user 2FA reset step-up, backup restore current-blog table allowlist, wizard CAPTCHA key preservation, aggregated WAF coverage counters, readme within directory limits, CI workflow in the repo. No settings schema change; a settings page left open from 2.4.1 will be refused once with a reload warning. Rollback: restore the 2.4.1 plugin files; settings are read unchanged.
 
 ## Installation
 

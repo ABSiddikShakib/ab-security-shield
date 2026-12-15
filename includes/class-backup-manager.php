@@ -38,8 +38,18 @@ defined( 'ABSPATH' ) || exit;
  *   manifest consistency, database dump hash,
  *   every file hash, and every SQL statement (only DROP /
  *   CREATE / INSERT for tables named in the manifest AND
- *   carrying this site's table prefix, INSERT as a plain
- *   literal VALUES list only, plus a small SET whitelist).
+ *   on the exact current-blog allowlist — a known core /
+ *   plugin table suffix for this blog's prefix, or a table
+ *   already in this blog's inventory — INSERT as a plain
+ *   literal VALUES list only, plus a small SET whitelist.
+ *   A bare prefix match is never enough: prefix-extension
+ *   siblings such as wp_2_users (a subsite) or
+ *   wp_shop_users (another install sharing the database)
+ *   are refused when the prefix is wp_, and CREATE TABLE
+ *   tails are an allowlist too (storage engine, charset,
+ *   collation and a few numeric options; MERGE/UNION,
+ *   FEDERATED/CONNECTION, DATA/INDEX DIRECTORY and
+ *   partitioning are refused).
  *   A pre-restore safety backup is
  *   created first and the restore aborts if it fails.
  *   Maintenance mode is enabled during restore. File
@@ -195,6 +205,96 @@ class BackupManager {
 	 * crafted central directory.
 	 */
 	const MAX_COMPRESSION_RATIO = 200;
+
+	/**
+	 * WordPress per-blog table suffixes (after the blog
+	 * prefix). Exact allowlist for restore targets that
+	 * may not exist yet on this install.
+	 *
+	 * @var string[]
+	 */
+	const CORE_BLOG_TABLE_SUFFIXES = array(
+		'posts',
+		'comments',
+		'links',
+		'options',
+		'postmeta',
+		'terms',
+		'term_taxonomy',
+		'term_relationships',
+		'termmeta',
+		'commentmeta',
+	);
+
+	/**
+	 * WordPress global table suffixes. These live under
+	 * the base prefix, so they are only restore targets
+	 * when restoring the main/single site whose prefix is
+	 * the base prefix — never from a subsite, where
+	 * wp_2_users is not a real table and wp_users belongs
+	 * to the whole network.
+	 *
+	 * @var string[]
+	 */
+	const CORE_GLOBAL_TABLE_SUFFIXES = array( 'users', 'usermeta' );
+
+	/**
+	 * WordPress multisite-global table suffixes (base
+	 * prefix, main site only).
+	 *
+	 * @var string[]
+	 */
+	const CORE_MS_GLOBAL_TABLE_SUFFIXES = array(
+		'blogs',
+		'blogmeta',
+		'signups',
+		'site',
+		'sitemeta',
+		'sitecategories',
+		'registration_log',
+	);
+
+	/**
+	 * Known plugin table-suffix prefixes allowed even
+	 * when the table does not exist yet on this install
+	 * (for example restoring a WooCommerce backup before
+	 * WooCommerce has created its tables). Deliberately
+	 * short: every pattern also matches a hypothetical
+	 * sibling install using that prefix extension, so
+	 * unknown plugin tables must already exist in this
+	 * blog's inventory to be restored. A core-suffix tail
+	 * (wp_wc_users) is refused before patterns apply.
+	 *
+	 * @var string[]
+	 */
+	const KNOWN_PLUGIN_TABLE_PREFIXES = array(
+		'woocommerce_',
+		'wc_',
+		'actionscheduler_',
+		'abss_',
+		'yoast_',
+	);
+
+	/**
+	 * Storage engines a restored CREATE TABLE may name.
+	 * Local engines only: MERGE (UNION over other
+	 * tables), FEDERATED/CONNECT/SPIDER (remote tables),
+	 * CSV/ARCHIVE/BLACKHOLE and friends are refused.
+	 *
+	 * @var string[]
+	 */
+	const ALLOWED_TABLE_ENGINES = array( 'innodb', 'myisam', 'aria', 'memory', 'rocksdb' );
+
+	/**
+	 * Table charsets a restored CREATE TABLE may name.
+	 * Multibyte charsets where a backslash can be a trail
+	 * byte (gbk, big5, sjis, …) are excluded so table
+	 * definitions cannot change how later statements
+	 * parse.
+	 *
+	 * @var string[]
+	 */
+	const ALLOWED_TABLE_CHARSETS = array( 'utf8mb4', 'utf8mb3', 'utf8', 'latin1', 'ascii', 'binary' );
 
 	/**
 	 * Clock callback. Injectable for tests.
@@ -758,7 +858,7 @@ class BackupManager {
 	}
 
 	/**
-	 * Table prefix of this site.
+	 * Table prefix of this site (the current blog).
 	 *
 	 * @return string
 	 */
@@ -768,41 +868,265 @@ class BackupManager {
 	}
 
 	/**
-	 * Tables to back up: this site's prefixed tables, or
-	 * every table when the owner opted in. Views are
-	 * skipped (their definition references other tables;
-	 * recreate them manually if needed).
+	 * Base table prefix (network prefix on multisite).
+	 * Falls back to the blog prefix when the handle does
+	 * not expose one.
+	 *
+	 * @return string
+	 */
+	private function db_base_prefix() {
+		$db = $this->db();
+		return isset( $db->base_prefix ) && '' !== (string) $db->base_prefix
+			? (string) $db->base_prefix : $this->db_prefix();
+	}
+
+	/**
+	 * Whether this install is multisite.
+	 *
+	 * @return bool
+	 */
+	private static function is_multisite_install() {
+		return function_exists( 'is_multisite' ) && is_multisite();
+	}
+
+	/**
+	 * Every table/view in the database, name => type
+	 * ('BASE TABLE' or 'VIEW'), from SHOW FULL TABLES
+	 * with a SHOW TABLES fallback. This is the inventory
+	 * the exact restore allowlist is checked against;
+	 * names alone never grant scope (see
+	 * table_name_in_scope() for the boundary rules that
+	 * keep sibling tables out of the inventory route).
+	 *
+	 * @return array<string,string>
+	 */
+	private function table_inventory() {
+		$db        = $this->db();
+		$inventory = array();
+		try {
+			$rows = $db->get_results( 'SHOW FULL TABLES', ARRAY_N );
+			if ( is_array( $rows ) && array() !== $rows ) {
+				foreach ( $rows as $row ) {
+					$name = isset( $row[0] ) ? (string) $row[0] : '';
+					if ( '' !== $name ) {
+						$inventory[ $name ] = isset( $row[1] )
+							? strtoupper( (string) $row[1] ) : 'BASE TABLE';
+					}
+				}
+				return $inventory;
+			}
+			$names = $db->get_col( 'SHOW TABLES' );
+			foreach ( is_array( $names ) ? $names : array() as $name ) {
+				$name = (string) $name;
+				if ( '' !== $name ) {
+					$inventory[ $name ] = 'BASE TABLE';
+				}
+			}
+		} catch ( Throwable $e ) {
+			return array();
+		}
+		return $inventory;
+	}
+
+	/**
+	 * Whether a table name belongs to the current blog
+	 * under the exact restore allowlist:
+	 *
+	 * - prefix + an exact core blog suffix, or a global /
+	 *   multisite-global suffix when restoring the site
+	 *   whose prefix is the base prefix;
+	 * - prefix + a known plugin table pattern
+	 *   (KNOWN_PLUGIN_TABLE_PREFIXES);
+	 * - or a table already in this blog's inventory.
+	 *
+	 * Prefix-extension siblings are refused before any
+	 * of those routes: a numeric segment after the prefix
+	 * (wp_2_posts is subsite 2 when the prefix is wp_;
+	 * subsite tables are only in scope when the current
+	 * blog prefix is wp_2_), and a core suffix behind an
+	 * extra segment (wp_shop_users / wp_shop_postmeta /
+	 * wp_shop_posts_backup are another install's tables,
+	 * not this blog's). The unavoidable residual is a
+	 * sibling table whose name is indistinguishable from
+	 * a current-blog plugin table (wp_shop_orders when
+	 * the prefix is wp_ and that table already exists):
+	 * no name-based rule can separate it from a shop
+	 * plugin's own table, so the inventory route admits
+	 * it and the manifest must still declare it.
+	 *
+	 * @param string                 $table        Table name.
+	 * @param string                 $prefix       Current blog prefix.
+	 * @param string|null            $base_prefix  Base prefix; null derives
+	 *                                             it from a numeric blog
+	 *                                             prefix (wp_2_ => wp_).
+	 * @param bool                   $is_multisite Multisite install.
+	 * @param array<string,int>|null $inventory    Flipped set of existing
+	 *                                             base-table names, or null
+	 *                                             when inventory is unknown.
+	 * @return bool
+	 */
+	private static function table_name_in_scope( $table, $prefix, $base_prefix = null, $is_multisite = false, $inventory = null ) {
+		$table  = (string) $table;
+		$prefix = (string) $prefix;
+		if ( '' === $prefix || strlen( $table ) > 64
+			|| 1 !== preg_match( '/^[A-Za-z0-9_]+$/', $table )
+			|| 0 !== strpos( $table, $prefix ) ) {
+			return false;
+		}
+		$suffix = substr( $table, strlen( $prefix ) );
+		if ( '' === $suffix || '_' === $suffix[0] ) {
+			return false;
+		}
+		if ( null === $base_prefix ) {
+			// Static callers may not know the base prefix:
+			// a trailing numeric segment is a multisite
+			// blog prefix (wp_2_ is blog 2 of base wp_).
+			$base_prefix  = $prefix;
+			$is_multisite = $is_multisite
+				|| 1 === preg_match( '/^(.+_)[0-9]+_$/', $prefix, $m );
+			if ( isset( $m[1] ) ) {
+				$base_prefix = $m[1];
+			}
+		}
+
+		// Subsite / prefix-extension segment: wp_2_* is
+		// never the current blog's table when the current
+		// prefix is wp_ (when restoring blog 2 the prefix
+		// itself is wp_2_ and the suffix is plain).
+		if ( 1 === preg_match( '/^[0-9]+(?:_|$)/', $suffix ) ) {
+			return false;
+		}
+
+		if ( in_array( $suffix, self::CORE_BLOG_TABLE_SUFFIXES, true ) ) {
+			return true;
+		}
+		if ( in_array( $suffix, self::CORE_GLOBAL_TABLE_SUFFIXES, true ) ) {
+			// Global tables live under the base prefix:
+			// in scope only for the main/single site.
+			return $prefix === $base_prefix;
+		}
+		if ( in_array( $suffix, self::CORE_MS_GLOBAL_TABLE_SUFFIXES, true ) ) {
+			if ( $prefix !== $base_prefix ) {
+				return false;
+			}
+			if ( $is_multisite ) {
+				return true;
+			}
+			// Single site: a leftover network table is
+			// only in scope if it actually exists here.
+			return null !== $inventory && isset( $inventory[ $table ] );
+		}
+
+		// Another install's core table behind an extra
+		// segment: wp_shop_users, wp_old_options,
+		// wp_shop_posts_backup. Checked before plugin
+		// patterns and inventory, so an existing sibling
+		// table can never ride either route in.
+		$core = implode(
+			'|',
+			array_merge(
+				self::CORE_BLOG_TABLE_SUFFIXES,
+				self::CORE_GLOBAL_TABLE_SUFFIXES,
+				self::CORE_MS_GLOBAL_TABLE_SUFFIXES
+			)
+		);
+		if ( 1 === preg_match( '/^[^_]+(?:_[^_]+)*_(?:' . $core . ')(?:_|$)/', $suffix ) ) {
+			return false;
+		}
+
+		foreach ( self::KNOWN_PLUGIN_TABLE_PREFIXES as $pattern ) {
+			if ( 0 === strpos( $suffix, $pattern ) ) {
+				$rest = substr( $suffix, strlen( $pattern ) );
+				return '' !== $rest
+					&& 1 !== preg_match( '/^[0-9]+(?:_|$)/', $rest );
+			}
+		}
+
+		return null !== $inventory && isset( $inventory[ $table ] );
+	}
+
+	/**
+	 * Scope validator bound to this blog: prefix, base
+	 * prefix, multisite state and the live table
+	 * inventory (base tables only; views are never
+	 * restore targets).
+	 *
+	 * @param array<string,int>|null $inventory_override Flipped inventory set
+	 *                                                    to use instead of
+	 *                                                    querying (backup
+	 *                                                    creation passes its
+	 *                                                    own, views included
+	 *                                                    so they can be
+	 *                                                    counted as skipped).
+	 * @return callable(string):bool
+	 */
+	private function restore_table_validator( $inventory_override = null ) {
+		$prefix       = $this->db_prefix();
+		$base_prefix  = $this->db_base_prefix();
+		$is_multisite = self::is_multisite_install();
+		$inventory    = array();
+		if ( null !== $inventory_override ) {
+			$inventory = $inventory_override;
+		} else {
+			foreach ( $this->table_inventory() as $name => $type ) {
+				if ( 'VIEW' !== $type ) {
+					$inventory[ $name ] = 1;
+				}
+			}
+		}
+		// Core tables $wpdb knows about count as inventory
+		// even if SHOW TABLES was unavailable, so a
+		// legitimate restore is not refused on a host
+		// where the inventory query fails.
+		$db = $this->db();
+		foreach ( array( 'tables', 'global_tables', 'ms_global_tables' ) as $property ) {
+			if ( isset( $db->$property ) && is_array( $db->$property ) ) {
+				foreach ( $db->$property as $suffix ) {
+					if ( is_string( $suffix ) && '' !== $suffix ) {
+						$inventory[ $prefix . $suffix ]      = 1;
+						$inventory[ $base_prefix . $suffix ] = 1;
+					}
+				}
+			}
+		}
+
+		return static function ( $table ) use ( $prefix, $base_prefix, $is_multisite, $inventory ) {
+			return self::table_name_in_scope(
+				$table,
+				$prefix,
+				$base_prefix,
+				$is_multisite,
+				$inventory
+			);
+		};
+	}
+
+	/**
+	 * Tables to back up: this blog's tables under the
+	 * same exact scope rules as restore (so a backup
+	 * never contains subsite/sibling tables its own
+	 * restore would refuse), or every table when the
+	 * owner opted in. Views are skipped (their
+	 * definition references other tables; recreate them
+	 * manually if needed).
 	 *
 	 * @return array{tables:string[],views_skipped:int}
 	 */
 	private function database_tables() {
-		$db            = $this->db();
 		$all           = (bool) Settings::get( 'backup_include_all_tables', false );
-		$prefix        = $this->db_prefix();
+		$inventory     = $this->table_inventory();
+		$in_scope      = $this->restore_table_validator( array_fill_keys( array_keys( $inventory ), 1 ) );
 		$tables        = array();
 		$views_skipped = 0;
-		$rows          = $db->get_results( 'SHOW FULL TABLES', ARRAY_N );
-		if ( is_array( $rows ) && array() !== $rows ) {
-			foreach ( $rows as $row ) {
-				$name = isset( $row[0] ) ? (string) $row[0] : '';
-				$type = isset( $row[1] ) ? (string) $row[1] : 'BASE TABLE';
-				if ( '' === $name || ( ! $all && 0 !== strpos( $name, $prefix ) ) ) {
-					continue;
-				}
-				if ( 'VIEW' === strtoupper( $type ) ) {
-					++$views_skipped;
-					continue;
-				}
-				$tables[] = $name;
+		foreach ( $inventory as $name => $type ) {
+			if ( ! $all && ! $in_scope( $name ) ) {
+				continue;
 			}
-		} else {
-			$names = $db->get_col( 'SHOW TABLES' );
-			foreach ( is_array( $names ) ? $names : array() as $name ) {
-				$name = (string) $name;
-				if ( $all || 0 === strpos( $name, $prefix ) ) {
-					$tables[] = $name;
-				}
+			if ( 'VIEW' === $type ) {
+				++$views_skipped;
+				continue;
 			}
+			$tables[] = $name;
 		}
 		sort( $tables );
 		return array(
@@ -821,13 +1145,14 @@ class BackupManager {
 	 */
 	private function estimate_database_bytes() {
 		try {
-			$db    = $this->db();
-			$rows  = $db->get_results( 'SHOW TABLE STATUS', ARRAY_A );
-			$total = 0;
-			$all   = (bool) Settings::get( 'backup_include_all_tables', false );
+			$db       = $this->db();
+			$rows     = $db->get_results( 'SHOW TABLE STATUS', ARRAY_A );
+			$total    = 0;
+			$all      = (bool) Settings::get( 'backup_include_all_tables', false );
+			$in_scope = $this->restore_table_validator();
 			foreach ( is_array( $rows ) ? $rows : array() as $row ) {
 				$name = isset( $row['Name'] ) ? (string) $row['Name'] : '';
-				if ( ! $all && 0 !== strpos( $name, $this->db_prefix() ) ) {
+				if ( ! $all && ! $in_scope( $name ) ) {
 					continue;
 				}
 				$total += (int) ( isset( $row['Data_length'] ) ? $row['Data_length'] : 0 )
@@ -2121,11 +2446,15 @@ class BackupManager {
 
 	/**
 	 * Validate every statement in a dump without executing:
-	 * only DROP/CREATE/INSERT for manifest tables carrying
-	 * this site's prefix and a SET whitelist. This is what
+	 * only DROP/CREATE/INSERT for manifest tables on the
+	 * exact current-blog allowlist (known core/plugin
+	 * suffix for this blog, or already in this blog's
+	 * table inventory — never a bare prefix match, so
+	 * wp_2_users / wp_shop_users are refused when the
+	 * prefix is wp_) and a SET whitelist. This is what
 	 * makes restoring an uploaded backup safe to attempt:
 	 * a crafted manifest cannot name a sibling install's
-	 * tables in a shared database.
+	 * or a subsite's tables in a shared database.
 	 *
 	 * @param string   $path   Dump file.
 	 * @param string[] $tables Manifest table list.
@@ -2140,15 +2469,14 @@ class BackupManager {
 				'statements' => 0,
 			);
 		}
+		$in_scope = $this->restore_table_validator();
 		foreach ( $tables as $table ) {
-			if ( ! is_string( $table )
-				|| 1 !== preg_match( '/^[A-Za-z0-9_]+$/', $table ) || strlen( $table ) > 64
-				|| 0 !== strpos( $table, $prefix ) ) {
+			if ( ! is_string( $table ) || ! $in_scope( $table ) ) {
 				return array(
 					'ok'         => false,
 					'error'      => sprintf(
 						/* translators: 1: table name, 2: site table prefix. */
-						__( 'The backup manifest declares table %1$s, which does not carry this site\'s table prefix (%2$s), so the database restore was refused. Backups containing other installs\' or unprefixed tables are not restored.', 'ab-security-shield' ),
+						__( 'The backup manifest declares table %1$s, which is not one of this blog\'s tables (prefix %2$s), so the database restore was refused. Subsite, sibling-install and unknown tables are not restored; install the plugin that owns an unknown table first so the table exists, or restore those tables with host tools.', 'ab-security-shield' ),
 						is_string( $table ) ? substr( $table, 0, 64 ) : '?',
 						$prefix
 					),
@@ -2161,9 +2489,9 @@ class BackupManager {
 		$error   = '';
 		$ok      = $this->each_sql_statement(
 			$path,
-			static function ( $statement ) use ( $allowed, $prefix, &$count, &$error ) {
+			static function ( $statement ) use ( $allowed, $prefix, $in_scope, &$count, &$error ) {
 				++$count;
-				$verdict = self::validate_sql_statement( $statement, $allowed, $prefix );
+				$verdict = self::validate_sql_statement( $statement, $allowed, $prefix, $in_scope );
 				if ( true !== $verdict ) {
 					$error = $verdict;
 					return false;
@@ -2196,17 +2524,23 @@ class BackupManager {
 	 * Validate one SQL statement against the allowlist.
 	 * When $prefix is given (the restore/import path
 	 * always passes this site's prefix), the target table
-	 * must also carry that prefix, so a manifest naming a
-	 * sibling install's tables in a shared database is
-	 * refused even though it declares them. An empty
-	 * prefix fails closed.
+	 * must also be on the exact current-blog allowlist
+	 * for that prefix (see table_name_in_scope()), so a
+	 * manifest naming a sibling install's or a subsite's
+	 * tables in a shared database is refused even though
+	 * it declares them. An empty prefix fails closed.
+	 * $table_validator, when given, is the inventory-aware
+	 * scope check from restore_table_validator(); without
+	 * it the static known-suffix/pattern rules apply and
+	 * unknown plugin tables are refused.
 	 *
-	 * @param string            $statement Statement without trailing semicolon.
-	 * @param array<string,int> $allowed   Allowed table names (flipped).
-	 * @param string|null       $prefix    Required table prefix, or null for manifest-only.
+	 * @param string            $statement       Statement without trailing semicolon.
+	 * @param array<string,int> $allowed         Allowed table names (flipped).
+	 * @param string|null       $prefix          Required table prefix, or null for manifest-only.
+	 * @param callable|null     $table_validator Inventory-aware scope check.
 	 * @return true|string True, or an error message.
 	 */
-	public static function validate_sql_statement( $statement, array $allowed, $prefix = null ) {
+	public static function validate_sql_statement( $statement, array $allowed, $prefix = null, $table_validator = null ) {
 		$sql = trim( (string) $statement );
 		if ( '' === $sql ) {
 			return true;
@@ -2231,9 +2565,20 @@ class BackupManager {
 				: __( 'The dump sets a character set that changes string parsing, so it was refused.', 'ab-security-shield' );
 		}
 
-		// True when the table is declared and prefix-locked,
-		// otherwise the refusal message for $verb.
-		$table_verdict = static function ( $table, $verb ) use ( $allowed, $prefix ) {
+		// True when the table is declared and in current-
+		// blog scope, otherwise the refusal message.
+		$in_scope      = static function ( $table ) use ( $prefix, $table_validator ) {
+			if ( null === $prefix ) {
+				return true;
+			}
+			if ( '' === $prefix ) {
+				return false;
+			}
+			return null !== $table_validator
+				? (bool) call_user_func( $table_validator, $table )
+				: self::table_name_in_scope( $table, $prefix );
+		};
+		$table_verdict = static function ( $table, $verb ) use ( $allowed, $prefix, $in_scope ) {
 			if ( ! isset( $allowed[ $table ] ) ) {
 				return sprintf(
 					/* translators: 1: verb (drops/creates/inserts into), 2: table name. */
@@ -2242,10 +2587,10 @@ class BackupManager {
 					$table
 				);
 			}
-			if ( null !== $prefix && ( '' === $prefix || 0 !== strpos( $table, $prefix ) ) ) {
+			if ( ! $in_scope( $table ) ) {
 				return sprintf(
 					/* translators: 1: verb (drops/creates/inserts into), 2: table name, 3: site table prefix. */
-					__( 'The dump %1$s table %2$s, which does not carry this site\'s table prefix (%3$s), so it was refused.', 'ab-security-shield' ),
+					__( 'The dump %1$s table %2$s, which is not one of this blog\'s tables (prefix %3$s), so it was refused.', 'ab-security-shield' ),
 					$verb,
 					$table,
 					$prefix
@@ -2268,17 +2613,26 @@ class BackupManager {
 			$ddl = self::strip_sql_string_literals( $sql );
 			// No executable extras smuggled into DDL, and no
 			// filesystem / federated-connection table options.
-			if ( 1 === preg_match( '/\b(SELECT|INSERT|UPDATE|DELETE|TRIGGER|PROCEDURE|FUNCTION|LOAD_FILE|SLEEP|BENCHMARK|INTO\s+OUTFILE|INTO\s+DUMPFILE)\b/i', $ddl )
+			// The tail after the column list is allowlisted
+			// separately below; this denylist covers the
+			// column-definition body (generated columns,
+			// expression defaults, index definitions).
+			if ( false !== strpos( $ddl, '/*!' )
+				|| 1 === preg_match( '/\b(SELECT|INSERT|UPDATE|DELETE|UNION|TRIGGER|PROCEDURE|FUNCTION|LOAD_FILE|SLEEP|BENCHMARK|GET_LOCK|RELEASE_LOCK|MASTER_POS_WAIT|INTO\s+OUTFILE|INTO\s+DUMPFILE)\b/i', $ddl )
 				|| 1 === preg_match( '/\b(?:DATA|INDEX)\s+DIRECTORY\b/i', $ddl )
-				|| 1 === preg_match( '/\bCONNECTION\s*=/i', $ddl ) ) {
+				|| 1 === preg_match( '/\b(?:CONNECTION|TABLESPACE|PARTITION|FEDERATED|MERGE)\b/i', $ddl ) ) {
 				return __( 'The dump contains a CREATE TABLE with disallowed keywords.', 'ab-security-shield' );
 			}
-			// Foreign keys may only reference this site's
+			$tail_verdict = self::validate_create_table_tail( $ddl );
+			if ( true !== $tail_verdict ) {
+				return $tail_verdict;
+			}
+			// Foreign keys may only reference this blog's
 			// tables (or, without a prefix, declared ones):
 			// a REFERENCES clause must not reach a sibling
-			// install. Unbackticked or schema-qualified
-			// references are refused rather than parsed
-			// loosely.
+			// install or a subsite. Unbackticked or
+			// schema-qualified references are refused rather
+			// than parsed loosely.
 			if ( 1 === preg_match( '/\bREFERENCES\s+`[A-Za-z0-9_]+`\s*\./i', $ddl ) ) {
 				return __( 'The dump contains a CREATE TABLE with a schema-qualified foreign-key reference, so it was refused.', 'ab-security-shield' );
 			}
@@ -2288,10 +2642,10 @@ class BackupManager {
 				return __( 'The dump contains a CREATE TABLE with an unquoted foreign-key reference, so it was refused.', 'ab-security-shield' );
 			}
 			foreach ( $refs[1] as $referenced ) {
-				$in_scope = null !== $prefix
-					? ( '' !== $prefix && 0 === strpos( $referenced, $prefix ) )
+				$reference_in_scope = null !== $prefix
+					? $in_scope( $referenced )
 					: isset( $allowed[ $referenced ] );
-				if ( ! $in_scope ) {
+				if ( ! $reference_in_scope ) {
 					return sprintf(
 						/* translators: %s: referenced table name. */
 						__( 'The dump creates a foreign key referencing table %s, which is outside this site\'s tables, so it was refused.', 'ab-security-shield' ),
@@ -2313,6 +2667,108 @@ class BackupManager {
 			__( 'The dump contains a statement type that is never restored (%s...). Only DROP/CREATE/INSERT for manifest tables are allowed.', 'ab-security-shield' ),
 			substr( preg_replace( '/\s+/', ' ', $sql ), 0, 60 )
 		);
+	}
+
+	/**
+	 * Validate the table-options tail of a CREATE TABLE
+	 * (everything after the column list's closing paren)
+	 * against an allowlist: a local storage engine, a
+	 * safe charset/collation and a few numeric/format
+	 * options. Anything else — ENGINE=MERGE with UNION=,
+	 * ENGINE=FEDERATED with CONNECTION=, DATA/INDEX
+	 * DIRECTORY, TABLESPACE, PARTITION BY, SLEEP() and
+	 * every other option — is refused rather than
+	 * denylisted one keyword at a time. Input is the
+	 * literal-blanked DDL, so COMMENT/COMPRESSION/
+	 * ENCRYPTION values arrive as ''.
+	 *
+	 * @param string $ddl Literal-blanked CREATE TABLE statement.
+	 * @return true|string True, or an error message.
+	 */
+	private static function validate_create_table_tail( $ddl ) {
+		$fail = __( 'The dump contains a CREATE TABLE with table options that are never restored (only a local storage engine, charset/collation and plain format options are allowed), so it was refused.', 'ab-security-shield' );
+
+		$open = strpos( $ddl, '(' );
+		if ( false === $open ) {
+			return $fail;
+		}
+		$depth  = 0;
+		$length = strlen( $ddl );
+		$close  = null;
+		for ( $i = $open; $i < $length; $i++ ) {
+			if ( '(' === $ddl[ $i ] ) {
+				++$depth;
+			} elseif ( ')' === $ddl[ $i ] ) {
+				--$depth;
+				if ( 0 === $depth ) {
+					$close = $i;
+					break;
+				}
+			}
+		}
+		if ( null === $close || '' === trim( substr( $ddl, $open + 1, $close - $open - 1 ) ) ) {
+			return $fail;
+		}
+
+		$tail = trim( substr( $ddl, $close + 1 ) );
+		$tail = rtrim( $tail, "; \t\r\n" );
+		if ( '' === $tail ) {
+			return true;
+		}
+
+		// One allowlisted option at a time; options may be
+		// space- or comma-separated.
+		$options     = array(
+			'engine'     => '/\GENGINE\s*=?\s*([A-Za-z0-9_]+)/i',
+			'charset'    => '/\G(?:DEFAULT\s+)?(?:CHARSET|CHARACTER\s+SET)\s*=?\s*([A-Za-z0-9_]+)/i',
+			'collate'    => '/\G(?:DEFAULT\s+)?COLLATE\s*=?\s*([A-Za-z0-9_]+)/i',
+			'numeric'    => '/\G(?:AUTO_INCREMENT|AVG_ROW_LENGTH|KEY_BLOCK_SIZE|MAX_ROWS|MIN_ROWS|STATS_SAMPLE_PAGES|PAGE_COMPRESSION_LEVEL)\s*=?\s*[0-9]+/i',
+			'flag'       => '/\G(?:CHECKSUM|DELAY_KEY_WRITE|PACK_KEYS|PAGE_CHECKSUM|PAGE_COMPRESSED|TRANSACTIONAL|STATS_PERSISTENT|STATS_AUTO_RECALC|TABLE_CHECKSUM)\s*=?\s*(?:0|1|DEFAULT)\b/i',
+			'row_format' => '/\GROW_FORMAT\s*=?\s*(?:DEFAULT|DYNAMIC|FIXED|COMPRESSED|REDUNDANT|COMPACT)\b/i',
+			'quoted'     => "/\\G(?:COMMENT|COMPRESSION|ENCRYPTION)\\s*=?\\s*''/i",
+		);
+		$pos         = 0;
+		$tail_length = strlen( $tail );
+		while ( $pos < $tail_length ) {
+			$pos += strspn( $tail, " \t\r\n,", $pos );
+			if ( $pos >= $tail_length ) {
+				break;
+			}
+			$matched = false;
+			foreach ( $options as $kind => $pattern ) {
+				if ( 1 !== preg_match( $pattern, $tail, $m, 0, $pos ) ) {
+					continue;
+				}
+				if ( 'engine' === $kind
+					&& ! in_array( strtolower( $m[1] ), self::ALLOWED_TABLE_ENGINES, true ) ) {
+					return $fail;
+				}
+				if ( 'charset' === $kind
+					&& ! in_array( strtolower( $m[1] ), self::ALLOWED_TABLE_CHARSETS, true ) ) {
+					return $fail;
+				}
+				if ( 'collate' === $kind ) {
+					$collation = strtolower( $m[1] );
+					$prefix_ok = 'binary' === $collation;
+					foreach ( self::ALLOWED_TABLE_CHARSETS as $charset ) {
+						if ( 0 === strpos( $collation, $charset . '_' ) ) {
+							$prefix_ok = true;
+							break;
+						}
+					}
+					if ( ! $prefix_ok ) {
+						return $fail;
+					}
+				}
+				$pos    += strlen( $m[0] );
+				$matched = true;
+				break;
+			}
+			if ( ! $matched ) {
+				return $fail;
+			}
+		}
+		return true;
 	}
 
 	/**

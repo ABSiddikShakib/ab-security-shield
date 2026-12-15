@@ -409,6 +409,20 @@ class TwoFactor {
 	}
 
 	/**
+	 * Whether forced enrolment currently applies to the
+	 * signed-in user. The profile handlers consult this so
+	 * the whitelist below can never be used to act on
+	 * another account: while enrolment is required, the
+	 * disable/passkey-delete actions may only target the
+	 * signed-in user themselves.
+	 *
+	 * @return bool
+	 */
+	public function enrolment_required_for_current_user() {
+		return $this->admin_enrolment_required();
+	}
+
+	/**
 	 * When required, administrators without a second factor
 	 * are sent to their profile until they enrol. Only the
 	 * profile screen and the enrolment actions themselves
@@ -418,7 +432,13 @@ class TwoFactor {
 	 * installs, settings changes) without ever enrolling,
 	 * which is exactly what the requirement exists to stop.
 	 * Heartbeat stays allowed so the profile screen does
-	 * not report a spurious session expiry.
+	 * not report a spurious session expiry. The whitelisted
+	 * disable/passkey-delete actions are forced to the
+	 * signed-in user: a constrained administrator must not
+	 * strip another account's factors (for example a
+	 * super-admin's) before enrolling themselves. The
+	 * handlers enforce the same rule again, so this is
+	 * defence in depth, not the only barrier.
 	 *
 	 * @return void
 	 */
@@ -455,6 +475,19 @@ class TwoFactor {
 			$action = isset( $_REQUEST['action'] ) ? sanitize_key( wp_unslash( $_REQUEST['action'] ) ) : '';
 
 			if ( in_array( $action, array( 'abss_2fa_start', 'abss_2fa_confirm', 'abss_2fa_disable', 'abss_2fa_recovery', 'abss_passkey_delete' ), true ) ) {
+				if ( in_array( $action, array( 'abss_2fa_disable', 'abss_passkey_delete' ), true ) ) {
+					// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Target only narrows the whitelist; the handler verifies nonce/capability/step-up.
+					$target = isset( $_REQUEST['abss_2fa_user'] ) ? (int) $_REQUEST['abss_2fa_user'] : get_current_user_id();
+
+					if ( get_current_user_id() !== $target ) {
+						// Cross-user action while enrolment is
+						// required: not whitelisted. Fall
+						// through to the profile redirect.
+						wp_safe_redirect( add_query_arg( 'abss_2fa_required', '1', admin_url( 'profile.php' ) ) );
+						exit;
+					}
+				}
+
 				return;
 			}
 		}

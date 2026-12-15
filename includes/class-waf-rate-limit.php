@@ -44,7 +44,11 @@ degradation is visible to callers/tests. Expired buckets
 are deleted in bounded batches by an hourly cron
 (abss_rate_limit_cleanup); the same table also holds the
 WAF daily coverage counters under 'coverage' buckets
-with a 31-day expiry (see Waf::record_coverage()).
+with a 31-day expiry. Coverage is aggregated in the
+object cache and flushed in batches (see
+Waf::record_coverage()), so an ordinary frontend hit
+does no database write for coverage; only the periodic
+flush adds its accumulated delta here.
 
 Defaults are deliberately conservative to avoid breaking
 real sites (monitor mode is still the WAF default, so by
@@ -327,14 +331,9 @@ class WafRateLimit {
 	}
 
 	/**
-	 * Atomically increment one bucket and return its new
-	 * count, or null when the database write failed.
-	 *
-	 * Portable MySQL/SQLite shape: atomic UPDATE first;
-	 * on 0 rows, INSERT the bucket at 1; if the INSERT
-	 * loses a race on the primary key, retry the atomic
-	 * UPDATE once. Also used for WAF coverage counters
-	 * (endpoint_group 'coverage', daily windows).
+	 * Atomically increment one bucket by one and return
+	 * its new count, or null when the database write
+	 * failed.
 	 *
 	 * @param string $bucket_key   SHA-256 hex bucket key.
 	 * @param string $group        Endpoint group label.
@@ -344,50 +343,13 @@ class WafRateLimit {
 	 * @return int|null New count, or null on database failure.
 	 */
 	public static function atomic_increment_bucket( $bucket_key, $group, $window_start, $expires_at, $now ) {
-		global $wpdb;
-
-		if ( ! isset( $wpdb ) || ! is_object( $wpdb ) ) {
+		if ( ! self::atomic_add_bucket( $bucket_key, $group, $window_start, $expires_at, $now, 1 ) ) {
 			return null;
 		}
 
+		global $wpdb;
+
 		try {
-			self::ensure_table_if_needed();
-
-			$updated = self::atomic_update( $bucket_key, $now );
-
-			if ( 0 === $updated ) {
-				// First hit in this bucket. A concurrent
-				// first hit may win the insert; the primary
-				// key then rejects ours and we retry the
-				// atomic update once.
-				// Duplicate-key failure is an expected outcome here
-				// (atomic claim/race), not an error to display/log.
-				$abss_suppress = $wpdb->suppress_errors( true );
-				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- Custom plugin table; values bound by $wpdb->insert().
-				$inserted = $wpdb->insert(
-					self::table_name(),
-					array(
-						'bucket_key'     => $bucket_key,
-						'endpoint_group' => substr( (string) $group, 0, 20 ),
-						'window_start'   => (int) $window_start,
-						'hit_count'      => 1,
-						'expires_at'     => (int) $expires_at,
-						'updated_at'     => (int) $now,
-					),
-					array( '%s', '%s', '%d', '%d', '%d', '%d' )
-				);
-				$wpdb->suppress_errors( $abss_suppress );
-
-				if ( false === $inserted ) {
-					$updated = self::atomic_update( $bucket_key, $now );
-					if ( 0 === $updated ) {
-						return null;
-					}
-				} else {
-					return 1;
-				}
-			}
-
 			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom plugin table; prepared statement.
 			$count = $wpdb->get_var(
 				$wpdb->prepare(
@@ -400,6 +362,80 @@ class WafRateLimit {
 			return null === $count ? null : max( 1, (int) $count );
 		} catch ( Throwable $e ) {
 			return null;
+		}
+	}
+
+	/**
+	 * Atomically add a delta to one bucket. Used by the
+	 * periodic WAF coverage flush, which writes one
+	 * accumulated delta per day/kind instead of one
+	 * increment per request.
+	 *
+	 * Portable MySQL/SQLite shape: atomic UPDATE first
+	 * (hit_count = hit_count + delta, computed by the
+	 * database); on 0 rows, INSERT the bucket at the
+	 * delta; if the INSERT loses a race on the primary
+	 * key, retry the atomic UPDATE once. No vendor
+	 * upsert syntax is used.
+	 *
+	 * @param string $bucket_key   SHA-256 hex bucket key.
+	 * @param string $group        Endpoint group label.
+	 * @param int    $window_start Window start timestamp.
+	 * @param int    $expires_at   Expiry timestamp for cleanup.
+	 * @param int    $now          Current timestamp.
+	 * @param int    $delta        Amount to add (positive).
+	 * @return bool True when the delta was recorded.
+	 */
+	public static function atomic_add_bucket( $bucket_key, $group, $window_start, $expires_at, $now, $delta ) {
+		global $wpdb;
+
+		$delta = (int) $delta;
+		if ( $delta <= 0 ) {
+			return true;
+		}
+		if ( ! isset( $wpdb ) || ! is_object( $wpdb ) ) {
+			return false;
+		}
+
+		try {
+			self::ensure_table_if_needed();
+
+			$updated = self::atomic_update( $bucket_key, $now, $delta );
+
+			if ( 0 === $updated ) {
+				// First write in this bucket. A concurrent
+				// first write may win the insert; the primary
+				// key then rejects ours and we retry the
+				// atomic update once.
+				// Duplicate-key failure is an expected outcome here
+				// (atomic claim/race), not an error to display/log.
+				$abss_suppress = $wpdb->suppress_errors( true );
+				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- Custom plugin table; values bound by $wpdb->insert().
+				$inserted = $wpdb->insert(
+					self::table_name(),
+					array(
+						'bucket_key'     => $bucket_key,
+						'endpoint_group' => substr( (string) $group, 0, 20 ),
+						'window_start'   => (int) $window_start,
+						'hit_count'      => $delta,
+						'expires_at'     => (int) $expires_at,
+						'updated_at'     => (int) $now,
+					),
+					array( '%s', '%s', '%d', '%d', '%d', '%d' )
+				);
+				$wpdb->suppress_errors( $abss_suppress );
+
+				if ( false === $inserted ) {
+					$updated = self::atomic_update( $bucket_key, $now, $delta );
+					if ( 0 === $updated ) {
+						return false;
+					}
+				}
+			}
+
+			return true;
+		} catch ( Throwable $e ) {
+			return false;
 		}
 	}
 
@@ -419,23 +455,26 @@ class WafRateLimit {
 		}
 
 		try {
-			$keys         = array_values( array_slice( $bucket_keys, 0, 64 ) );
-			$placeholders = implode( ', ', array_fill( 0, count( $keys ), '%s' ) );
-			$args         = array_merge( array( self::table_name() ), $keys );
+			// Chunked: 31 days of coverage is 124 keys, and
+			// one unbounded IN (...) is not portable.
+			foreach ( array_chunk( array_values( $bucket_keys ), 64 ) as $keys ) {
+				$placeholders = implode( ', ', array_fill( 0, count( $keys ), '%s' ) );
+				$args         = array_merge( array( self::table_name() ), $keys );
 
-			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom plugin table; prepared statement.
-			$rows = $wpdb->get_results(
-				// phpcs:ignore WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- One %s placeholder per bucket key is generated above; sniff cannot count them.
-				$wpdb->prepare(
-					// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Only generated %s placeholders are interpolated; every value goes through prepare().
-					"SELECT bucket_key, hit_count FROM %i WHERE bucket_key IN ({$placeholders})",
-					$args
-				)
-			);
+				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom plugin table; prepared statement.
+				$rows = $wpdb->get_results(
+					// phpcs:ignore WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- One %s placeholder per bucket key is generated above; sniff cannot count them.
+					$wpdb->prepare(
+						// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Only generated %s placeholders are interpolated; every value goes through prepare().
+						"SELECT bucket_key, hit_count FROM %i WHERE bucket_key IN ({$placeholders})",
+						$args
+					)
+				);
 
-			foreach ( (array) $rows as $row ) {
-				if ( isset( $row->bucket_key ) ) {
-					$counts[ (string) $row->bucket_key ] = isset( $row->hit_count ) ? max( 0, (int) $row->hit_count ) : 0;
+				foreach ( (array) $rows as $row ) {
+					if ( isset( $row->bucket_key ) ) {
+						$counts[ (string) $row->bucket_key ] = isset( $row->hit_count ) ? max( 0, (int) $row->hit_count ) : 0;
+					}
 				}
 			}
 		} catch ( Throwable $e ) {
@@ -499,20 +538,22 @@ class WafRateLimit {
 	}
 
 	/**
-	 * One atomic increment UPDATE. Returns rows updated.
+	 * One atomic delta UPDATE. Returns rows updated.
 	 *
 	 * @param string $bucket_key Bucket key.
 	 * @param int    $now        Current timestamp.
+	 * @param int    $delta      Amount to add.
 	 * @return int
 	 */
-	private static function atomic_update( $bucket_key, $now ) {
+	private static function atomic_update( $bucket_key, $now, $delta = 1 ) {
 		global $wpdb;
 
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom plugin table; prepared statement. The increment is computed by the database, so concurrent requests cannot lose counts.
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom plugin table; prepared statement. The addition is computed by the database, so concurrent requests cannot lose counts.
 		$updated = $wpdb->query(
 			$wpdb->prepare(
-				'UPDATE %i SET hit_count = hit_count + 1, updated_at = %d WHERE bucket_key = %s',
+				'UPDATE %i SET hit_count = hit_count + %d, updated_at = %d WHERE bucket_key = %s',
 				self::table_name(),
+				max( 1, (int) $delta ),
 				(int) $now,
 				$bucket_key
 			)

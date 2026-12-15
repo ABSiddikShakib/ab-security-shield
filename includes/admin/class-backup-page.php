@@ -460,7 +460,7 @@ class BackupPage {
 			<?php echo Ui::card_close(); ?>
 			<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui helpers return fully escaped markup. ?>
 			<?php echo Ui::card_open( __( 'Import a backup', 'ab-security-shield' ) ); ?>
-			<p class="description"><?php esc_html_e( 'Upload a backup archive created by AB Security Shield (for example downloaded from another site). It is fully verified — manifest, hashes and database statements — before it is stored, and importing never restores it. Database restore still requires the same table prefix as this site.', 'ab-security-shield' ); ?></p>
+			<p class="description"><?php esc_html_e( 'Upload a backup archive created by AB Security Shield (for example downloaded from another site). It is fully verified — manifest, hashes and database statements — before it is stored, and importing never restores it. Database restore only accepts the current site&rsquo;s own (current-blog) tables.', 'ab-security-shield' ); ?></p>
 			<form method="post" enctype="multipart/form-data" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
 				<input type="hidden" name="action" value="abss_backup_import" />
 				<?php wp_nonce_field( 'abss_backup_import' ); ?>

@@ -18,6 +18,13 @@ if ( ! defined( 'WEEK_IN_SECONDS' ) ) {
 }
 $_SERVER['REMOTE_ADDR'] = '203.0.113.10';
 
+$GLOBALS['abss_test_is_multisite'] = false;
+if ( ! function_exists( 'is_multisite' ) ) {
+	function is_multisite() {
+		return ! empty( $GLOBALS['abss_test_is_multisite'] );
+	}
+}
+
 require __DIR__ . '/wp-stubs.php';
 require __DIR__ . '/wp-admin-stubs.php';
 require __DIR__ . '/fake-wpdb.php';
@@ -53,6 +60,7 @@ function check( $label, $condition ) {
  */
 class ABSS_Backup_Fake_DB {
 	public $prefix = 'wp_';
+	public $base_prefix = 'wp_';
 	public $last_error = '';
 	public $tables = array(); // name => array{create:string, rows:array<int,array<string,mixed>>}
 	public $executed = array();
@@ -903,6 +911,252 @@ check( 'bad component dir refused', ! $manager->create_backup(
 		'component_dir' => '../wp-config',
 	)
 )['ok'] );
+
+
+// ------------------------------------------------------------------
+// Audit item 7: exact current-blog table allowlist. A bare
+// prefix match admitted prefix-extension siblings
+// (wp_2_users subsite, wp_shop_users sibling install) as
+// DROP/CREATE/INSERT targets, and the CREATE tail denylist
+// admitted ENGINE=MERGE ... UNION=.
+// ------------------------------------------------------------------
+$sibling_tables = array(
+	'wp_2_users',
+	'wp_2_posts',
+	'wp_2_woocommerce_orders',
+	'wp_shop_users',
+	'wp_shop_options',
+	'wp_shop_postmeta',
+	'wp_shop_posts_backup',
+	'wp_wc_users',
+	'wp_myplugin_users',
+	'wp_unknown_plugin_table',
+);
+$sibling_allowed = array_flip( array_merge( $sibling_tables, array( 'wp_posts' ) ) );
+foreach ( $sibling_tables as $sibling_table ) {
+	check( 'sibling DROP refused: ' . $sibling_table, true !== BackupManager::validate_sql_statement(
+		'DROP TABLE IF EXISTS `' . $sibling_table . '`',
+		$sibling_allowed,
+		'wp_'
+	) );
+	check( 'sibling CREATE refused: ' . $sibling_table, true !== BackupManager::validate_sql_statement(
+		'CREATE TABLE `' . $sibling_table . '` (`a` int) ENGINE=InnoDB',
+		$sibling_allowed,
+		'wp_'
+	) );
+	check( 'sibling INSERT refused: ' . $sibling_table, true !== BackupManager::validate_sql_statement(
+		"INSERT INTO `" . $sibling_table . "` (`a`) VALUES ('x')",
+		$sibling_allowed,
+		'wp_'
+	) );
+}
+$own_tables = array(
+	'wp_posts',
+	'wp_options',
+	'wp_users',
+	'wp_usermeta',
+	'wp_woocommerce_orders',
+	'wp_wc_orders',
+	'wp_actionscheduler_actions',
+	'wp_abss_rate_limits',
+	'wp_yoast_indexable',
+);
+$own_allowed = array_flip( $own_tables );
+foreach ( $own_tables as $own_table ) {
+	check( 'own/known table accepted: ' . $own_table, true === BackupManager::validate_sql_statement(
+		'CREATE TABLE `' . $own_table . '` (`a` int) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4',
+		$own_allowed,
+		'wp_'
+	) );
+}
+// Subsite scope: wp_2_* only when restoring blog 2, and
+// global tables never from a subsite.
+$subsite_allowed = array_flip( array( 'wp_2_posts', 'wp_2_options', 'wp_2_woocommerce_orders', 'wp_2_users', 'wp_2_usermeta', 'wp_3_posts', 'wp_posts', 'wp_users', 'wp_2_3_posts' ) );
+foreach ( array( 'wp_2_posts', 'wp_2_options', 'wp_2_woocommerce_orders' ) as $subsite_table ) {
+	check( 'subsite table accepted for its blog: ' . $subsite_table, true === BackupManager::validate_sql_statement(
+		'DROP TABLE IF EXISTS `' . $subsite_table . '`',
+		$subsite_allowed,
+		'wp_2_'
+	) );
+}
+foreach ( array( 'wp_2_users', 'wp_2_usermeta', 'wp_3_posts', 'wp_posts', 'wp_users', 'wp_2_3_posts' ) as $foreign_table ) {
+	check( 'foreign table refused for subsite: ' . $foreign_table, true !== BackupManager::validate_sql_statement(
+		'DROP TABLE IF EXISTS `' . $foreign_table . '`',
+		$subsite_allowed,
+		'wp_2_'
+	) );
+}
+check( 'create FK to sibling refused', true !== BackupManager::validate_sql_statement(
+	'CREATE TABLE `wp_posts` (`a` bigint, FOREIGN KEY (`a`) REFERENCES `wp_shop_users` (`id`))',
+	$own_allowed,
+	'wp_'
+) );
+check( 'create FK to subsite refused', true !== BackupManager::validate_sql_statement(
+	'CREATE TABLE `wp_posts` (`a` bigint, FOREIGN KEY (`a`) REFERENCES `wp_2_posts` (`id`))',
+	$own_allowed,
+	'wp_'
+) );
+
+// CREATE tail allowlist: legitimate engine/charset tails
+// pass, hostile tails are refused.
+$legit_tails = array(
+	'',
+	' ENGINE=InnoDB',
+	' ENGINE = innodb AUTO_INCREMENT=42 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_520_ci',
+	' ENGINE=MyISAM DEFAULT CHARSET=latin1 PACK_KEYS=1 CHECKSUM=1 DELAY_KEY_WRITE=1 ROW_FORMAT=DYNAMIC',
+	' ENGINE=Aria PAGE_CHECKSUM=1 TRANSACTIONAL=1 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin',
+	" ENGINE=InnoDB, DEFAULT CHARSET=utf8mb4, COMMENT='shop orders'",
+	' ENGINE=MEMORY DEFAULT CHARSET=utf8',
+	' DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci',
+);
+foreach ( $legit_tails as $index => $tail ) {
+	check( 'create tail accepted #' . $index, true === BackupManager::validate_sql_statement(
+		'CREATE TABLE `wp_posts` (`a` int)' . $tail,
+		$own_allowed,
+		'wp_'
+	) );
+}
+$hostile_tails = array(
+	' ENGINE=MERGE UNION=(`wp_shop_users`)',
+	' ENGINE=MRG_MyISAM UNION=(`wp_2_users`)',
+	" ENGINE=FEDERATED CONNECTION='mysql://evil.example/db/wp_users'",
+	' ENGINE=CSV',
+	' ENGINE=ARCHIVE',
+	' ENGINE=BLACKHOLE',
+	' ENGINE=InnoDB UNION=(`wp_shop_users`)',
+	" ENGINE=InnoDB DATA DIRECTORY='/tmp/evil'",
+	" ENGINE=InnoDB INDEX DIRECTORY='/tmp/evil'",
+	' ENGINE=InnoDB TABLESPACE=evil',
+	' ENGINE=InnoDB PARTITION BY HASH (`a`) PARTITIONS 4',
+	' ENGINE=InnoDB SLEEP(5)',
+	' ENGINE=InnoDB DEFAULT CHARSET=gbk',
+	' ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=gbk_chinese_ci',
+	' ENGINE=InnoDB FOO=1',
+	' ENGINE=InnoDB; DROP TABLE `wp_users`',
+);
+foreach ( $hostile_tails as $index => $tail ) {
+	check( 'create tail refused #' . $index, true !== BackupManager::validate_sql_statement(
+		'CREATE TABLE `wp_posts` (`a` int)' . $tail,
+		$own_allowed,
+		'wp_'
+	) );
+}
+
+// Crafted archives against a database that really contains
+// sibling/subsite/plugin tables: inventory admits this
+// blog's plugin table, never the siblings.
+foreach ( array( 'wp_2_users', 'wp_2_posts', 'wp_shop_users', 'wp_shop_options', 'wp_myplugin_data', 'wp_woocommerce_orders' ) as $extra_table ) {
+	$db->tables[ $extra_table ] = array(
+		'create' => 'CREATE TABLE `' . $extra_table . '` (`id` int NOT NULL)',
+		'rows'   => array( array( 'id' => '7' ) ),
+	);
+}
+foreach ( array( 'wp_2_users', 'wp_shop_users', 'wp_unknown_plugin_table' ) as $hostile_table ) {
+	$hostile_sql = 'DROP TABLE IF EXISTS `' . $hostile_table . "`;\n"
+		. 'CREATE TABLE `' . $hostile_table . "` (`id` int) ENGINE=InnoDB;\n"
+		. 'INSERT INTO `' . $hostile_table . "` (`id`) VALUES (1);\n";
+	$crafted(
+		$enc_dir . 'hostile-' . $hostile_table . '.zip',
+		array( 'tables' => array( $hostile_table ) ),
+		$hostile_sql
+	);
+	$hostile_import = $manager->import_backup( $enc_dir . 'hostile-' . $hostile_table . '.zip' );
+	check( 'hostile-table import rejected: ' . $hostile_table, ! $hostile_import['ok']
+		&& 'sql_validation' === $hostile_import['code'] );
+}
+check( 'sibling rows untouched by rejected imports', '7' === $db->tables['wp_shop_users']['rows'][0]['id']
+	&& '7' === $db->tables['wp_2_users']['rows'][0]['id'] );
+
+$merge_sql = "DROP TABLE IF EXISTS `wp_posts`;\n"
+	. "CREATE TABLE `wp_posts` (`id` int) ENGINE=MERGE UNION=(`wp_shop_users`);\n";
+$crafted( $enc_dir . 'merge-tail.zip', array( 'tables' => array( 'wp_posts' ) ), $merge_sql );
+$merge_import = $manager->import_backup( $enc_dir . 'merge-tail.zip' );
+check( 'MERGE/UNION import rejected', ! $merge_import['ok'] && 'sql_validation' === $merge_import['code'] );
+
+// Legitimate plugin-table restore still works: an existing
+// unknown plugin table (inventory route) and a known
+// WooCommerce-pattern table that does not exist yet.
+$plugin_sql = "DROP TABLE IF EXISTS `wp_myplugin_data`;\n"
+	. "CREATE TABLE `wp_myplugin_data` (`id` int NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_520_ci;\n"
+	. "INSERT INTO `wp_myplugin_data` (`id`) VALUES (42);\n";
+$crafted( $enc_dir . 'plugin-table.zip', array( 'tables' => array( 'wp_myplugin_data' ) ), $plugin_sql );
+$plugin_import = $manager->import_backup( $enc_dir . 'plugin-table.zip' );
+check( 'existing plugin-table import ok', $plugin_import['ok'] );
+check( 'existing plugin-table restore ok', $plugin_import['ok']
+	&& $manager->restore_backup( $plugin_import['id'], 'RESTORE' )['ok']
+	&& '42' === (string) $db->tables['wp_myplugin_data']['rows'][0]['id']
+	&& '7' === $db->tables['wp_shop_users']['rows'][0]['id'] );
+
+$woo_sql = "DROP TABLE IF EXISTS `wp_wc_orders`;\n"
+	. "CREATE TABLE `wp_wc_orders` (`id` bigint NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;\n"
+	. "INSERT INTO `wp_wc_orders` (`id`) VALUES (1001);\n";
+$crafted( $enc_dir . 'woo-table.zip', array( 'tables' => array( 'wp_wc_orders' ) ), $woo_sql );
+$woo_import = $manager->import_backup( $enc_dir . 'woo-table.zip' );
+check( 'known-pattern absent table import+restore ok', $woo_import['ok']
+	&& $manager->restore_backup( $woo_import['id'], 'RESTORE' )['ok']
+	&& '1001' === (string) $db->tables['wp_wc_orders']['rows'][0]['id'] );
+
+// FK to an existing plugin table not in the manifest is
+// in scope via inventory; FK to a sibling is not.
+$fk_sql = "DROP TABLE IF EXISTS `wp_posts`;\n"
+	. "CREATE TABLE `wp_posts` (`a` bigint, FOREIGN KEY (`a`) REFERENCES `wp_myplugin_data` (`id`)) ENGINE=InnoDB;\n";
+$crafted( $enc_dir . 'fk-plugin.zip', array( 'tables' => array( 'wp_posts' ) ), $fk_sql );
+check( 'FK to inventory plugin table import ok', $manager->import_backup( $enc_dir . 'fk-plugin.zip' )['ok'] );
+
+// Backup creation uses the same scope: this blog's tables
+// only, never subsite/sibling tables sharing the prefix.
+Settings::update( array( 'backup_include_all_tables' => false ) );
+$scoped = $manager->create_backup( array( 'type' => 'database', 'trigger' => 'manual' ) );
+check( 'scoped backup ok', $scoped['ok'] );
+check( 'scoped backup includes own plugin tables', in_array( 'wp_myplugin_data', $scoped['manifest']['tables'], true )
+	&& in_array( 'wp_woocommerce_orders', $scoped['manifest']['tables'], true )
+	&& in_array( 'wp_options', $scoped['manifest']['tables'], true ) );
+check( 'scoped backup excludes subsite/sibling tables', ! in_array( 'wp_2_users', $scoped['manifest']['tables'], true )
+	&& ! in_array( 'wp_2_posts', $scoped['manifest']['tables'], true )
+	&& ! in_array( 'wp_shop_users', $scoped['manifest']['tables'], true )
+	&& ! in_array( 'wp_shop_options', $scoped['manifest']['tables'], true )
+	&& ! in_array( 'other_app', $scoped['manifest']['tables'], true ) );
+check( 'scoped backup restores, siblings untouched', $manager->restore_backup( $scoped['id'], 'RESTORE' )['ok']
+	&& '7' === $db->tables['wp_shop_users']['rows'][0]['id']
+	&& '7' === $db->tables['wp_2_users']['rows'][0]['id'] );
+
+// Multisite subsite manager: prefix wp_2_, base wp_.
+// Its backup contains only blog 2 tables and a crafted
+// global/sibling manifest is refused.
+$GLOBALS['abss_test_is_multisite'] = true;
+$sub_db                            = new ABSS_Backup_Fake_DB();
+$sub_db->prefix                    = 'wp_2_';
+$sub_db->base_prefix               = 'wp_';
+foreach ( array( 'wp_2_posts', 'wp_2_options', 'wp_posts', 'wp_users', 'wp_3_posts', 'wp_blogs' ) as $sub_table ) {
+	$sub_db->tables[ $sub_table ] = array(
+		'create' => 'CREATE TABLE `' . $sub_table . '` (`id` int NOT NULL)',
+		'rows'   => array( array( 'id' => '3' ) ),
+	);
+}
+$sub_base    = sys_get_temp_dir() . '/abss-backup-sub-' . getmypid() . '/';
+mkdir( $sub_base . 'wp-content/plugins', 0777, true );
+$sub_manager = new BackupManager( $clock, $sub_base, $sub_base . 'wp-content/', null, $sub_db );
+delete_option( BackupManager::LOCK_OPTION );
+$sub_backup = $sub_manager->create_backup( array( 'type' => 'database', 'trigger' => 'manual' ) );
+check( 'subsite backup contains only blog tables', $sub_backup['ok']
+	&& array( 'wp_2_options', 'wp_2_posts' ) === $sub_backup['manifest']['tables'] );
+check( 'subsite backup restores', $sub_manager->restore_backup( $sub_backup['id'], 'RESTORE' )['ok']
+	&& '3' === $sub_db->tables['wp_users']['rows'][0]['id'] );
+$sub_hostile_sql = "DROP TABLE IF EXISTS `wp_2_users`;\nCREATE TABLE `wp_2_users` (`id` int);\n";
+$crafted(
+	$enc_dir . 'sub-hostile.zip',
+	array(
+		'table_prefix' => 'wp_2_',
+		'tables'       => array( 'wp_2_users' ),
+	),
+	$sub_hostile_sql
+);
+$sub_hostile_import = $sub_manager->import_backup( $enc_dir . 'sub-hostile.zip' );
+check( 'subsite global-table import rejected', ! $sub_hostile_import['ok']
+	&& 'sql_validation' === $sub_hostile_import['code'] );
+$GLOBALS['abss_test_is_multisite'] = false;
+delete_option( BackupManager::LOCK_OPTION );
+
 
 echo $failures ? "\n{$failures} FAILURES\n" : "\nALL PASS\n";
 exit( $failures ? 1 : 0 );

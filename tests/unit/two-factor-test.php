@@ -425,5 +425,161 @@ check( 'step-up failures logged', count( $rows ) >= 5 );
 delete_transient( 'abss_2fa_stepup_71' );
 $_POST = array();
 
+// --- Audit 1: no nested forms on the profile screen ----------------------
+// show_user_profile/edit_user_profile fire inside core's
+// #your-profile form, so the section must queue there and
+// render on admin_footer, after core closes its form.
+Settings::update( array( 'two_factor_enabled' => true, 'passkeys_enabled' => true ) );
+$GLOBALS['abss_test_current_user_id'] = 71;
+$GLOBALS['abss_test_can']             = true;
+$_GET                                 = array();
+
+$queued_profile = new ABSecurityShield\Admin\TwoFactorProfile();
+$queued_profile->register();
+$show_callbacks = $GLOBALS['abss_test_hooks']['show_user_profile'] ?? array();
+$last_show      = end( $show_callbacks );
+check( 'profile hook queues instead of rendering inside core form',
+	is_array( $last_show ) && 'queue_render' === $last_show[1] );
+
+ob_start();
+$queued_profile->queue_render( $step_user );
+$inside_core_form = ob_get_clean();
+check( 'nothing rendered inside core profile form', '' === $inside_core_form );
+$footer_callbacks = $GLOBALS['abss_test_hooks']['admin_footer'] ?? array();
+$last_footer      = end( $footer_callbacks );
+check( 'section queued on admin_footer',
+	is_array( $last_footer ) && 'render_queued' === $last_footer[1] );
+
+ob_start();
+$queued_profile->render_queued();
+$footer_html = ob_get_clean();
+check( 'footer render contains section, forms and move script',
+	false !== strpos( $footer_html, 'id="abss-two-factor-section"' )
+	&& false !== strpos( $footer_html, 'abss_2fa_disable' )
+	&& false !== strpos( $footer_html, "getElementById('your-profile')" )
+	&& false !== strpos( $footer_html, 'insertBefore(section, profileForm.nextSibling)' ) );
+
+// Structure in context: core form (with Update Profile),
+// then the footer-rendered section. Form depth must never
+// exceed 1 (no form inside a form) and must end balanced.
+$page_html = '<form id="your-profile" method="post" action="profile.php">'
+	. '<input type="hidden" name="action" value="update" />'
+	. '<input type="submit" name="submit" value="Update Profile" /></form>'
+	. $footer_html;
+preg_match_all( '/<\/?form\b[^>]*>/i', $page_html, $form_tags );
+$depth     = 0;
+$max_depth = 0;
+foreach ( $form_tags[0] as $tag ) {
+	$depth     += 0 === stripos( $tag, '</form' ) ? -1 : 1;
+	$max_depth  = max( $max_depth, $depth );
+}
+check( 'no nested form in profile page context', 1 === $max_depth && 0 === $depth );
+check( 'core Update Profile intact before section',
+	strpos( $page_html, 'Update Profile' ) < strpos( $page_html, 'abss-two-factor-section' ) );
+
+// Cross-user forms carry password step-up + confirmation;
+// self forms do not gain a confirmation field.
+$victim72            = new WP_User( 72, 'victim72' );
+$GLOBALS['abss_test_users'][] = $victim72;
+$secret72 = $real_tf->start_enrolment( 72 );
+$real_tf->confirm_enrolment( 72, TwoFactor::totp( $secret72, time() ) );
+$GLOBALS['wpdb']->insert(
+	'wp_abss_webauthn_credentials',
+	array(
+		'user_id'            => 72,
+		'credential_id_hash' => hash( 'sha256', 'victim72-credential' ),
+		'credential_id'      => 'victim72-credential',
+		'public_key_pem'     => 'unused',
+		'label'              => 'Victim key',
+		'transports'         => '',
+		'created_at'         => time(),
+		'last_used_at'       => 0,
+	)
+);
+ob_start();
+$profile->render( $victim72 );
+$cross_html = ob_get_clean();
+check( 'cross-user reset/passkey forms require password + confirmation',
+	substr_count( $cross_html, 'name="abss_confirm_cross_user"' ) >= 3
+	&& false !== strpos( $cross_html, 'Your current password:' ) );
+ob_start();
+$profile->render( $step_user );
+$self_html = ob_get_clean();
+check( 'self profile has no cross-user confirmation field',
+	false === strpos( $self_html, 'abss_confirm_cross_user' ) );
+
+// --- Audit 6: cross-user handler guards (subprocess fixture) -------------
+// Handlers redirect + exit, so each scenario runs in the
+// fixture process and reports state as JSON.
+$run_fixture = static function ( $scenario ) {
+	$cmd    = escapeshellarg( PHP_BINARY ) . ' '
+		. escapeshellarg( __DIR__ . '/two-factor-profile-handler-fixture.php' ) . ' '
+		. escapeshellarg( $scenario ) . ' 2>/dev/null';
+	$output = shell_exec( $cmd );
+	$lines  = array_values( array_filter( array_map( 'trim', explode( "\n", (string) $output ) ) ) );
+	$json   = $lines ? end( $lines ) : '';
+	$state  = json_decode( $json, true );
+	return is_array( $state ) ? $state : array();
+};
+$log_has = static function ( $state, $needle ) {
+	foreach ( $state['log'] ?? array() as $row ) {
+		if ( false !== strpos( $row['description'] ?? '', $needle ) ) {
+			return true;
+		}
+	}
+	return false;
+};
+
+$s = $run_fixture( 'whitelist_cross_disable' );
+check( 'whitelist: unenrolled admin cannot reset another user',
+	! empty( $s['died'] ) && ! empty( $s['victim_enrolled'] ) && 1 === ( $s['victim_passkeys'] ?? 0 ) );
+$s = $run_fixture( 'whitelist_cross_passkey_delete' );
+check( 'whitelist: unenrolled admin cannot delete another user passkey',
+	! empty( $s['died'] ) && 1 === ( $s['victim_passkeys'] ?? 0 ) );
+$s = $run_fixture( 'enforce_whitelist_cross' );
+check( 'whitelist: cross-user admin-post not whitelisted',
+	false === ( $s['returned'] ?? true )
+	&& false !== strpos( (string) ( $s['redirect'] ?? '' ), 'abss_2fa_required=1' ) );
+$s = $run_fixture( 'enforce_whitelist_self' );
+check( 'whitelist: self admin-post still whitelisted', true === ( $s['returned'] ?? false ) );
+
+$s = $run_fixture( 'cross_disable_no_stepup' );
+check( 'cross-user reset without step-up blocked',
+	! empty( $s['victim_enrolled'] )
+	&& false !== strpos( (string) ( $s['redirect'] ?? '' ), 'cross_user_error' ) );
+$s = $run_fixture( 'cross_disable_wrong_password' );
+check( 'cross-user reset with wrong password blocked',
+	! empty( $s['victim_enrolled'] )
+	&& false !== strpos( (string) ( $s['redirect'] ?? '' ), 'cross_user_error' ) );
+$s = $run_fixture( 'cross_disable_no_confirm' );
+check( 'cross-user reset without confirmation blocked',
+	! empty( $s['victim_enrolled'] )
+	&& false !== strpos( (string) ( $s['redirect'] ?? '' ), 'cross_user_error' ) );
+$s = $run_fixture( 'cross_disable_no_capability' );
+check( 'cross-user reset without manage_options blocked',
+	! empty( $s['died'] ) && ! empty( $s['victim_enrolled'] ) );
+$s = $run_fixture( 'cross_disable_ok' );
+check( 'cross-user reset with step-up + confirmation works and is logged',
+	empty( $s['victim_enrolled'] ) && 0 === ( $s['victim_passkeys'] ?? -1 )
+	&& false !== strpos( (string) ( $s['redirect'] ?? '' ), 'abss_2fa=disabled' )
+	&& $log_has( $s, 'Administrator actoradmin reset two-factor authentication and passkeys for user victimadmin.' ) );
+
+$s = $run_fixture( 'cross_passkey_no_stepup' );
+check( 'cross-user passkey delete without step-up blocked',
+	1 === ( $s['victim_passkeys'] ?? 0 )
+	&& false !== strpos( (string) ( $s['redirect'] ?? '' ), 'cross_user_error' ) );
+$s = $run_fixture( 'cross_passkey_ok' );
+check( 'cross-user passkey delete with step-up + confirmation works and is logged',
+	0 === ( $s['victim_passkeys'] ?? -1 )
+	&& $log_has( $s, 'Administrator actoradmin removed a passkey for user victimadmin.' ) );
+
+$s = $run_fixture( 'self_disable_ok' );
+check( 'self disable with code still works', empty( $s['actor_enrolled'] ) );
+$s = $run_fixture( 'self_disable_wrong_code' );
+check( 'self disable with wrong code still blocked', ! empty( $s['actor_enrolled'] ) );
+$s = $run_fixture( 'self_passkey_delete_ok' );
+check( 'self passkey delete with password only still works',
+	0 === ( $s['actor_passkeys'] ?? -1 ) );
+
 echo $failures ? "\n{$failures} failure(s)\n" : "\nAll two-factor tests passed.\n";
 exit( $failures ? 1 : 0 );

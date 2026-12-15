@@ -768,10 +768,20 @@ class Settings {
 		}
 		$output['hardening_csp_report_only'] = 'report-only' === $output['hardening_csp_mode'];
 
-		// XML-RPC legacy sync: explicit disable modes win;
-		// 'default' with the legacy toggle on stays
-		// disable_all so an upgrade never re-enables it.
-		if ( 'default' === $output['xmlrpc_mode'] && ! empty( $output['hardening_disable_xmlrpc'] ) ) {
+		// XML-RPC legacy sync: hardening_disable_xmlrpc is a
+		// derived key, kept only for older stored settings.
+		// When a valid xmlrpc_mode is present it is
+		// authoritative and the legacy boolean is re-derived
+		// from it — a stale legacy "on" (for example carried
+		// by an old form) must never force 'default' or
+		// 'disable_pingback' back to 'disable_all', or the
+		// mode could never be relaxed in the UI. Only an
+		// input with no valid mode (pre-mode stored settings,
+		// legacy-only writes) maps the legacy toggle onto
+		// disable_all, so an upgrade never re-enables XML-RPC.
+		$xmlrpc_mode_present = isset( $input['xmlrpc_mode'] ) && is_string( $input['xmlrpc_mode'] )
+			&& in_array( sanitize_key( $input['xmlrpc_mode'] ), self::enum_options()['xmlrpc_mode'], true );
+		if ( ! $xmlrpc_mode_present && ! empty( $output['hardening_disable_xmlrpc'] ) ) {
 			$output['xmlrpc_mode'] = 'disable_all';
 		}
 		$output['hardening_disable_xmlrpc'] = 'disable_all' === $output['xmlrpc_mode'];

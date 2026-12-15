@@ -152,6 +152,94 @@ check( 'blank secret keeps saved secret', 'saved-secret-123' === Settings::get( 
 $state_json = (string) wp_json_encode( SetupWizard::get_state() );
 check( 'secret never stored in wizard state', false === strpos( $state_json, 'saved-secret-123' ) );
 
+// Audit item 8: invalid-format keys keep the saved keys, with
+// an honest note; the diff must not claim a key was set.
+$result = SetupWizard::apply_step(
+	'bot',
+	array(
+		'bot_protection_enabled' => '1',
+		'bot_mode'               => 'monitor',
+		'bot_captcha_provider'   => 'turnstile',
+		'bot_captcha_site_key'   => 'bad site key!',
+		'bot_captcha_secret_key' => 'bad secret!',
+	)
+);
+check( 'invalid site key keeps saved site key', 'site-key-12345' === Settings::get( 'bot_captcha_site_key' ) );
+check( 'invalid secret key keeps saved secret', 'saved-secret-123' === Settings::get( 'bot_captcha_secret_key' ) );
+$notes = array_filter(
+	$result['changes'],
+	static function ( $change ) {
+		return 'note' === $change['key'];
+	}
+);
+$note_text = implode( ' ', array_column( $notes, 'to' ) );
+check( 'invalid keys noted as not saved, saved kept', false !== strpos( $note_text, 'site key was not saved' ) && false !== strpos( $note_text, 'secret key was not saved' ) && false !== strpos( $note_text, 'previously saved' ) );
+$key_changes = array_filter(
+	$result['changes'],
+	static function ( $change ) {
+		return in_array( $change['key'], array( 'bot_captcha_site_key', 'bot_captcha_secret_key' ), true );
+	}
+);
+check( 'invalid keys produce no set-claim in diff', array() === $key_changes );
+$state_json = (string) wp_json_encode( SetupWizard::get_state() );
+check( 'invalid secret never stored in wizard state', false === strpos( $state_json, 'bad secret' ) && false === strpos( $state_json, 'saved-secret-123' ) );
+
+// Valid keys replace; blank keys keep the replacements.
+$result = SetupWizard::apply_step(
+	'bot',
+	array(
+		'bot_protection_enabled' => '1',
+		'bot_mode'               => 'monitor',
+		'bot_captcha_provider'   => 'hcaptcha',
+		'bot_captcha_site_key'   => 'new-site-key-678',
+		'bot_captcha_secret_key' => 'new-secret-key-678',
+	)
+);
+check( 'valid keys replace saved keys', 'new-site-key-678' === Settings::get( 'bot_captcha_site_key' ) && 'new-secret-key-678' === Settings::get( 'bot_captcha_secret_key' ) );
+$result = SetupWizard::apply_step(
+	'bot',
+	array(
+		'bot_protection_enabled' => '1',
+		'bot_mode'               => 'monitor',
+		'bot_captcha_provider'   => 'hcaptcha',
+		'bot_captcha_site_key'   => '',
+		'bot_captcha_secret_key' => '',
+	)
+);
+check( 'blank keys keep saved keys', 'new-site-key-678' === Settings::get( 'bot_captcha_site_key' ) && 'new-secret-key-678' === Settings::get( 'bot_captcha_secret_key' ) );
+
+// Invalid key with nothing saved: stays unset, note says so.
+Settings::update(
+	array(
+		'bot_captcha_site_key'   => '',
+		'bot_captcha_secret_key' => '',
+	)
+);
+$result    = SetupWizard::apply_step(
+	'bot',
+	array(
+		'bot_protection_enabled' => '1',
+		'bot_mode'               => 'monitor',
+		'bot_captcha_provider'   => 'turnstile',
+		'bot_captcha_site_key'   => 'short',
+		'bot_captcha_secret_key' => 'also bad!',
+	)
+);
+$note_text = implode(
+	' ',
+	array_column(
+		array_filter(
+			$result['changes'],
+			static function ( $change ) {
+				return 'note' === $change['key'];
+			}
+		),
+		'to'
+	)
+);
+check( 'invalid keys with none saved stay unset', '' === Settings::get( 'bot_captcha_site_key' ) && '' === Settings::get( 'bot_captcha_secret_key' ) );
+check( 'invalid keys with none saved noted honestly', false !== strpos( $note_text, 'No site key is saved yet' ) && false !== strpos( $note_text, 'No secret key is saved yet' ) );
+
 // Malware step queues one deduped scan.
 $result = SetupWizard::apply_step(
 	'malware',

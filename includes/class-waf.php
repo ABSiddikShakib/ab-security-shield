@@ -70,8 +70,19 @@ defined( 'ABSPATH' ) || exit;
  * Coverage: daily inspected / partial / skipped /
  * oversized counters (waf_coverage_stats_enabled) report
  * how much traffic was actually inspected, so bounded
- * scanning is measurable rather than assumed. Counters
- * are atomic database buckets shared with rate limiting.
+ * scanning is measurable rather than assumed. Counts are
+ * aggregated, never written per request: with a
+ * persistent object cache each hit only increments a
+ * cache counter and a lock+interval-throttled shutdown
+ * flush (plus the hourly cleanup cron as backstop) adds
+ * the accumulated delta to the database bucket, so an
+ * ordinary frontend hit does no database write and the
+ * only loss is pending counts evicted from the cache
+ * before a flush. Without a persistent object cache a
+ * transient would be a database write per hit, so counts
+ * buffer in-process and only the periodic flush-window
+ * request records its counts — totals then undercount
+ * and are labelled aggregated/approximate in the UI.
  *
  * Honest limits: this is an in-plugin WAF. It inspects requests
  * after WordPress and PHP have loaded; it is NOT a server-level
@@ -140,6 +151,40 @@ class Waf {
 	 * Option storing daily monitored/blocked counters.
 	 */
 	const STATS_OPTION = 'abss_waf_stats';
+
+	/**
+	 * Coverage counter kinds, in display order.
+	 *
+	 * @var string[]
+	 */
+	const COVERAGE_KINDS = array( 'inspected', 'partial', 'skipped', 'oversized' );
+
+	/**
+	 * Minimum seconds between coverage flushes to the
+	 * database. Ordinary hits only touch the object
+	 * cache (or an in-process buffer); the flush writes
+	 * one accumulated delta per day/kind.
+	 */
+	const COVERAGE_FLUSH_INTERVAL = 900;
+
+	/**
+	 * Object-cache group for pending coverage counters,
+	 * the flush slot and the flush lock.
+	 */
+	const COVERAGE_CACHE_GROUP = 'abss_waf_coverage';
+
+	/**
+	 * Option storing the last no-object-cache coverage
+	 * flush timestamp (autoloaded: read on shutdown,
+	 * written at most once per flush interval).
+	 */
+	const COVERAGE_LAST_FLUSH_OPTION = 'abss_waf_coverage_last_flush';
+
+	/**
+	 * Option lock serialising no-object-cache coverage
+	 * flushes (atomic add_option, stale-stealing).
+	 */
+	const COVERAGE_FLUSH_LOCK_OPTION = 'abss_waf_coverage_flush_lock';
 
 	/**
 	 * Minimum gap between activity-log entries per IP + rule.
@@ -334,6 +379,23 @@ class Waf {
 	private $admin_monitor_only = false;
 
 	/**
+	 * In-process pending coverage counts, used only
+	 * without a persistent object cache:
+	 * date (Y-m-d) => kind => count.
+	 *
+	 * @var array<string,array<string,int>>
+	 */
+	private $coverage_pending_local = array();
+
+	/**
+	 * Whether the shutdown coverage flush is registered
+	 * for this request.
+	 *
+	 * @var bool
+	 */
+	private $coverage_shutdown_registered = false;
+
+	/**
 	 * Constructor.
 	 *
 	 * @param callable|null $clock Optional clock for tests.
@@ -358,6 +420,14 @@ class Waf {
 
 		add_action( 'plugins_loaded', array( $this, 'inspect' ), 1 );
 		add_filter( 'wp_handle_upload_prefilter', array( $this, 'inspect_upload' ) );
+
+		// Hourly backstop flush for aggregated coverage
+		// counters, on the rate-limit cleanup cron (its
+		// schedule already syncs with the coverage
+		// setting). The normal path is the throttled
+		// shutdown flush; this covers idle sites and
+		// requests that never reach shutdown cleanly.
+		add_action( WafRateLimit::CLEANUP_CRON_HOOK, array( $this, 'flush_coverage' ) );
 
 		// Migration-safe rate-limit/coverage table creation
 		// on load (one option read once current), so a zip
@@ -2669,9 +2739,15 @@ class Waf {
 	 * Daily coverage counters summed over the last N days
 	 * including today: inspected (fully), partial
 	 * (bounded scanning cut something off), skipped
-	 * (exempt), oversized (subset of partial). Stored as
-	 * atomic buckets in the rate-limit table, expiring
-	 * after 31 days.
+	 * (exempt), oversized (subset of partial). Flushed
+	 * counts live in atomic database buckets expiring
+	 * after 31 days; pending aggregated counts (object
+	 * cache, or this process's buffer) are added so the
+	 * display is current between flushes. Totals are
+	 * aggregated/approximate: pending counts evicted
+	 * from the cache before a flush are lost, and
+	 * without a persistent object cache only periodic
+	 * flush-window requests are recorded at all.
 	 *
 	 * @param int $days Number of days to include.
 	 * @return array{inspected:int,partial:int,skipped:int,oversized:int}
@@ -2684,12 +2760,14 @@ class Waf {
 			'oversized' => 0,
 		);
 
-		$days = max( 1, min( 31, (int) $days ) );
-		$keys = array();
-		$map  = array();
+		$days  = max( 1, min( 31, (int) $days ) );
+		$keys  = array();
+		$map   = array();
+		$dates = array();
 
 		for ( $i = 0; $i < $days; $i++ ) {
-			$date = wp_date( 'Y-m-d', $this->now() - ( $i * DAY_IN_SECONDS ) );
+			$date    = wp_date( 'Y-m-d', $this->now() - ( $i * DAY_IN_SECONDS ) );
+			$dates[] = $date;
 			foreach ( array_keys( $totals ) as $kind ) {
 				$key         = self::coverage_bucket_key( $date, $kind );
 				$keys[]      = $key;
@@ -2700,6 +2778,33 @@ class Waf {
 		foreach ( WafRateLimit::bucket_counts( $keys ) as $key => $count ) {
 			if ( isset( $map[ $key ] ) ) {
 				$totals[ $map[ $key ] ] += $count;
+			}
+		}
+
+		// Pending aggregated counts not yet flushed. Only
+		// the last few days can hold pending entries
+		// (older ones flushed or expired with the cache
+		// TTL), so older days are not probed.
+		if ( self::has_persistent_object_cache() ) {
+			foreach ( array_slice( $dates, 0, 3 ) as $date ) {
+				foreach ( self::COVERAGE_KINDS as $kind ) {
+					$pending = wp_cache_get(
+						self::coverage_pending_key( $date, $kind ),
+						self::COVERAGE_CACHE_GROUP
+					);
+					if ( false !== $pending ) {
+						$totals[ $kind ] += max( 0, (int) $pending );
+					}
+				}
+			}
+		}
+		foreach ( $this->coverage_pending_local as $date => $kinds ) {
+			if ( in_array( $date, $dates, true ) ) {
+				foreach ( $kinds as $kind => $count ) {
+					if ( isset( $totals[ $kind ] ) ) {
+						$totals[ $kind ] += max( 0, (int) $count );
+					}
+				}
 			}
 		}
 
@@ -2718,11 +2823,51 @@ class Waf {
 	}
 
 	/**
+	 * Object-cache key for one day + kind pending count.
+	 *
+	 * @param string $date Site-timezone date (Y-m-d).
+	 * @param string $kind inspected|partial|skipped|oversized.
+	 * @return string
+	 */
+	private static function coverage_pending_key( $date, $kind ) {
+		return 'pending_' . $date . '_' . $kind;
+	}
+
+	/**
+	 * Whether a persistent object cache is available for
+	 * aggregation. Without one, transients and the
+	 * default object cache are per-request / database
+	 * backed, so aggregating there would still write to
+	 * the database on every hit.
+	 *
+	 * @return bool
+	 */
+	private static function has_persistent_object_cache() {
+		return function_exists( 'wp_using_ext_object_cache' )
+			&& wp_using_ext_object_cache()
+			&& function_exists( 'wp_cache_incr' )
+			&& function_exists( 'wp_cache_decr' )
+			&& function_exists( 'wp_cache_add' )
+			&& function_exists( 'wp_cache_get' );
+	}
+
+	/**
 	 * Record this request's coverage classification.
-	 * One atomic increment (two when oversized). Skipped
-	 * entirely when coverage stats are off, the WAF is
-	 * disabled/bypassed, or the request is not an HTTP
-	 * request (empty URI, e.g. cron/CLI context).
+	 * Aggregated only — no database write on an ordinary
+	 * hit. Skipped entirely when coverage stats are off,
+	 * the WAF is disabled/bypassed, or the request is not
+	 * an HTTP request (empty URI, e.g. cron/CLI context).
+	 *
+	 * With a persistent object cache the hit increments
+	 * pending cache counters; the first hit after the
+	 * flush interval claims the flush slot (atomic cache
+	 * add with the interval as TTL) and registers a
+	 * shutdown flush, so at most one request per interval
+	 * writes the accumulated deltas to the database.
+	 * Without one, counts buffer in-process and the same
+	 * lock+interval throttle applies at shutdown; other
+	 * requests' counts are dropped, which is why totals
+	 * are labelled approximate.
 	 *
 	 * @param array<string,mixed> $request Request data.
 	 * @return void
@@ -2740,20 +2885,229 @@ class Waf {
 
 		$now   = $this->now();
 		$date  = wp_date( 'Y-m-d', $now );
-		$kinds = array( $this->coverage['kind'] );
-		if ( ! empty( $this->coverage['oversized'] ) ) {
+		$kind  = in_array( $this->coverage['kind'], self::COVERAGE_KINDS, true )
+			? $this->coverage['kind'] : 'inspected';
+		$kinds = array( $kind );
+		if ( ! empty( $this->coverage['oversized'] ) && 'oversized' !== $kind ) {
 			$kinds[] = 'oversized';
 		}
 
-		foreach ( $kinds as $kind ) {
-			WafRateLimit::atomic_increment_bucket(
-				self::coverage_bucket_key( $date, $kind ),
-				'coverage',
-				$now - ( $now % DAY_IN_SECONDS ),
-				$now + ( 31 * DAY_IN_SECONDS ),
-				$now
-			);
+		if ( self::has_persistent_object_cache() ) {
+			foreach ( $kinds as $pending_kind ) {
+				if ( ! self::cache_add_pending( $date, $pending_kind, 1 ) ) {
+					// Cache backend failing despite being
+					// configured: record directly rather
+					// than silently losing the count. This
+					// is the only per-hit database write,
+					// and only while the cache is broken.
+					WafRateLimit::atomic_add_bucket(
+						self::coverage_bucket_key( $date, $pending_kind ),
+						'coverage',
+						$now - ( $now % DAY_IN_SECONDS ),
+						$now + ( 31 * DAY_IN_SECONDS ),
+						$now,
+						1
+					);
+				}
+			}
+			// Claim the flush slot for this interval. The
+			// slot is never deleted by the flush — its TTL
+			// expiry is what throttles flushes.
+			if ( wp_cache_add(
+				'flush_slot',
+				$now,
+				self::COVERAGE_CACHE_GROUP,
+				self::COVERAGE_FLUSH_INTERVAL
+			) ) {
+				$this->register_coverage_shutdown();
+			}
+			return;
 		}
+
+		foreach ( $kinds as $pending_kind ) {
+			if ( ! isset( $this->coverage_pending_local[ $date ][ $pending_kind ] ) ) {
+				$this->coverage_pending_local[ $date ][ $pending_kind ] = 0;
+			}
+			++$this->coverage_pending_local[ $date ][ $pending_kind ];
+		}
+		$this->register_coverage_shutdown();
+	}
+
+	/**
+	 * Add an amount to a pending cache counter, creating
+	 * it when missing. wp_cache_incr() fails on a missing
+	 * key on persistent backends, so creation is an
+	 * atomic add with an incr retry for the race.
+	 *
+	 * @param string $date   Site-timezone date (Y-m-d).
+	 * @param string $kind   Coverage kind.
+	 * @param int    $amount Amount to add.
+	 * @return bool True when the amount was recorded.
+	 */
+	private static function cache_add_pending( $date, $kind, $amount ) {
+		$key = self::coverage_pending_key( $date, $kind );
+		if ( false !== wp_cache_incr( $key, $amount, self::COVERAGE_CACHE_GROUP ) ) {
+			return true;
+		}
+		if ( wp_cache_add( $key, $amount, self::COVERAGE_CACHE_GROUP, 3 * DAY_IN_SECONDS ) ) {
+			return true;
+		}
+		return false !== wp_cache_incr( $key, $amount, self::COVERAGE_CACHE_GROUP );
+	}
+
+	/**
+	 * Register the shutdown coverage flush once per
+	 * request.
+	 *
+	 * @return void
+	 */
+	private function register_coverage_shutdown() {
+		if ( $this->coverage_shutdown_registered || ! function_exists( 'add_action' ) ) {
+			return;
+		}
+		$this->coverage_shutdown_registered = true;
+		add_action( 'shutdown', array( $this, 'flush_coverage' ) );
+	}
+
+	/**
+	 * Flush aggregated coverage counts to the database
+	 * buckets. Called from the throttled shutdown hook
+	 * and hourly from the cleanup cron as a backstop.
+	 * Writes at most one delta per day/kind with pending
+	 * counts; ordinary hits never reach here.
+	 *
+	 * @return int Total counts flushed.
+	 */
+	public function flush_coverage() {
+		return self::has_persistent_object_cache()
+			? $this->flush_coverage_cache()
+			: $this->flush_coverage_local();
+	}
+
+	/**
+	 * Flush pending object-cache coverage counters.
+	 * Serialised by a cache lock so the shutdown flush
+	 * and the cron backstop cannot double-count: each
+	 * pending amount is claimed by decrementing it
+	 * before the database add (increments landing during
+	 * the flush stay pending for the next one), and
+	 * restored if the database add fails. Counts evicted
+	 * from the cache before a flush are lost — the
+	 * documented small loss behind the approximate label.
+	 *
+	 * @return int Total counts flushed.
+	 */
+	private function flush_coverage_cache() {
+		$now = $this->now();
+		if ( ! wp_cache_add( 'flush_lock', $now, self::COVERAGE_CACHE_GROUP, 120 ) ) {
+			return 0;
+		}
+
+		$total = 0;
+		try {
+			for ( $i = 0; $i < 3; $i++ ) {
+				$day_start = $now - ( $i * DAY_IN_SECONDS );
+				$date      = wp_date( 'Y-m-d', $day_start );
+				foreach ( self::COVERAGE_KINDS as $kind ) {
+					$key     = self::coverage_pending_key( $date, $kind );
+					$pending = wp_cache_get( $key, self::COVERAGE_CACHE_GROUP );
+					$pending = false === $pending ? 0 : max( 0, (int) $pending );
+					if ( 0 === $pending ) {
+						continue;
+					}
+					if ( false === wp_cache_decr( $key, $pending, self::COVERAGE_CACHE_GROUP ) ) {
+						continue;
+					}
+					$recorded = WafRateLimit::atomic_add_bucket(
+						self::coverage_bucket_key( $date, $kind ),
+						'coverage',
+						$day_start - ( $day_start % DAY_IN_SECONDS ),
+						$now + ( 31 * DAY_IN_SECONDS ),
+						$now,
+						$pending
+					);
+					if ( $recorded ) {
+						$total += $pending;
+					} else {
+						self::cache_add_pending( $date, $kind, $pending );
+					}
+				}
+			}
+		} finally {
+			if ( function_exists( 'wp_cache_delete' ) ) {
+				wp_cache_delete( 'flush_lock', self::COVERAGE_CACHE_GROUP );
+			}
+		}
+
+		return $total;
+	}
+
+	/**
+	 * Flush in-process coverage counts when there is no
+	 * persistent object cache. Throttled by the last
+	 * flush timestamp plus an atomic option lock, so at
+	 * most one request per interval writes (its own
+	 * counts only); every other request drops its counts
+	 * with no database write. That undercount is the
+	 * documented cost of avoiding a per-hit write on
+	 * hosts without a persistent object cache.
+	 *
+	 * @return int Total counts flushed.
+	 */
+	private function flush_coverage_local() {
+		if ( array() === $this->coverage_pending_local ) {
+			return 0;
+		}
+
+		$now     = $this->now();
+		$pending = $this->coverage_pending_local;
+
+		$this->coverage_pending_local = array();
+
+		$last_flush = (int) get_option( self::COVERAGE_LAST_FLUSH_OPTION, 0 );
+		if ( $now - $last_flush < self::COVERAGE_FLUSH_INTERVAL ) {
+			return 0;
+		}
+
+		if ( ! add_option( self::COVERAGE_FLUSH_LOCK_OPTION, $now, '', false ) ) {
+			$existing = (int) get_option( self::COVERAGE_FLUSH_LOCK_OPTION, 0 );
+			if ( $now - $existing <= self::COVERAGE_FLUSH_INTERVAL ) {
+				return 0;
+			}
+			// Stale lock from a request that died mid-flush.
+			delete_option( self::COVERAGE_FLUSH_LOCK_OPTION );
+			if ( ! add_option( self::COVERAGE_FLUSH_LOCK_OPTION, $now, '', false ) ) {
+				return 0;
+			}
+		}
+
+		$total = 0;
+		try {
+			update_option( self::COVERAGE_LAST_FLUSH_OPTION, $now, true );
+			foreach ( $pending as $date => $kinds ) {
+				foreach ( $kinds as $kind => $count ) {
+					$count = max( 0, (int) $count );
+					if ( 0 === $count ) {
+						continue;
+					}
+					$recorded = WafRateLimit::atomic_add_bucket(
+						self::coverage_bucket_key( $date, $kind ),
+						'coverage',
+						$now - ( $now % DAY_IN_SECONDS ),
+						$now + ( 31 * DAY_IN_SECONDS ),
+						$now,
+						$count
+					);
+					if ( $recorded ) {
+						$total += $count;
+					}
+				}
+			}
+		} finally {
+			delete_option( self::COVERAGE_FLUSH_LOCK_OPTION );
+		}
+
+		return $total;
 	}
 
 	/**

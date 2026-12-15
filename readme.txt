@@ -4,7 +4,7 @@ Tags: security, firewall, waf, login protection, hardening
 Requires at least: 6.5
 Tested up to: 7.2
 Requires PHP: 8.1
-Stable tag: 2.4.1
+Stable tag: 2.4.2
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -12,21 +12,17 @@ Lightweight security: guided setup wizard, WAF, CAPTCHA, login protection, passk
 
 == Description ==
 
-AB Security Shield is a lightweight security plugin for small business and WooCommerce sites, with honest defaults: risky features start off or in monitor mode, and nothing is deleted or updated automatically unless you opt in.
+AB Security Shield is a lightweight security plugin for small business and WooCommerce sites. Risky features start off or in monitor mode; nothing is deleted or updated automatically unless you opt in. A nine-step setup wizard (every step skippable) and an honest dashboard — real state, no invented security score — guide first setup.
 
-* **Web application firewall (WAF):** inspects URIs, form parameters and raw JSON/XML bodies (REST, WooCommerce Store API, XML-RPC) for SQL injection, XSS, code/command execution, file inclusion/path traversal and scanner user agents. Starts in monitor mode (counted and logged, nothing blocked); block mode is opt-in. Learning mode, exclusions, custom rules, rate limiting and upload blocking included.
-* **Login and bot protection:** per-username and per-IP lockouts, IP allowlist, progressive delay, login IP/country blocking, and risk-based CAPTCHA (built-in question, or Turnstile/hCaptcha/reCAPTCHA) on login, registration, lost-password, comment and classic WooCommerce forms. Bot protection also starts in monitor mode on fresh installs, so checkout never hard-blocks a real customer on day one.
-* **Two-factor authentication:** authenticator-app TOTP with recovery codes and replay protection, and/or passkeys (WebAuthn) as a second factor after the password.
-* **Hardening and sessions:** reversible toggles including security headers; list active sessions, force-logout users and manage trusted devices.
-* **Scans (report only):** malware scan against WordPress.org plugin checksums plus local signatures, core file integrity, known-vulnerability alerts using your own WPScan token, and database health checks. Quarantine and cleanup are manual. Optional auto-update of vulnerable plugins is off by default.
-* **Backup / restore:** manual and scheduled database/files/full backups, optional passphrase encryption (AES-256-GCM), hash-verified restore with a pre-restore safety backup.
-* **Central management:** manage paired client sites from one hub (standalone by default); only counts, version numbers and the license tier leave a client site, never secrets or license keys.
-* **License (Free / Pro / Agency):** every security feature is free at every tier. A license key only raises how many client sites a central hub may add (Free 3, Pro 25, Agency unlimited); sites already paired above a limit keep working, and expiry has a 14-day grace period before returning to Free limits — nothing is locked or disconnected. Keys are signed offline (Ed25519) and verified on your site; no server is contacted unless you enable the optional online check with your own license-server URL. The full key is never stored, shown, logged or exported. Get a license / contact: contact@absiddikshakib.com.
-* **Guided setup:** a nine-step setup wizard on fresh installs (site-type presets with an exact change preview, login/2FA, firewall, bot protection, scans, backup, email alerts, central management) — every step can be skipped, progress is saved, and the dashboard keeps a suggested-next-steps checklist with direct links. Existing installs get a dismissible banner once, never a forced redirect.
-* **Redesigned admin (2.4.0):** eight menus — Dashboard, Firewall & Bots, Scans & Integrity, Access & Auth, Activity Log, Database & Recovery, Central, Settings — with in-page tabs, an honest dashboard (real state, no security score), and Settings split into tabs (WAF & Rate Limiting, Login & IP/Country, Bot & CAPTCHA, Hardening & Headers with safe and risky toggles separated, Scans & Auto-Update, Two-Factor & Sessions, Alerts / Feeds / Logs, License). Saving one settings tab preserves every other tab exactly; secrets are masked with a Replace toggle and never shown. Old page bookmarks and settings-section links redirect to the new page/tab. Everything works without JavaScript.
-* **Visibility:** hash-chained activity log, throttled email alerts, suspicious-activity correlation and a weekly email security report. Optional signed feeds/watchdog are off by default, no built-in endpoint.
+* **Firewall (WAF):** inspects URIs, parameters and raw JSON/XML bodies (REST, Store API, XML-RPC) for SQL injection, XSS, code execution, file inclusion/traversal and scanners. Monitor mode first; block, learning mode, exclusions, custom rules, rate limits and upload blocking are opt-in.
+* **Login and bots:** per-user and per-IP lockouts, allowlist, progressive delay, IP/country blocking, risk-based CAPTCHA (built-in, Turnstile, hCaptcha or reCAPTCHA). Bot protection starts in monitor mode so checkout never hard-blocks a customer on day one.
+* **Two-factor:** TOTP with recovery codes and replay protection, and/or passkeys (WebAuthn) after the password. Reversible hardening, security headers, session management and force-logout included.
+* **Scans (report only):** malware scan (WordPress.org checksums + signatures), core integrity, vulnerability alerts with your WPScan token, database health. Quarantine/cleanup are manual; vulnerable-plugin auto-update is off by default.
+* **Backup/restore:** manual/scheduled database, files or full backups, optional AES-256-GCM passphrase encryption, hash-verified restore with a safety backup.
+* **Central management and license:** manage paired client sites from one hub (standalone by default; counts/version/tier only leave a site). Every security feature is free at every tier; a license (Free/Pro/Agency) only raises hub site limits (3/25/unlimited), paired sites keep working, expiry has 14-day grace, keys verify offline (Ed25519) and are never stored, shown, logged or exported in full. Get a license / contact: contact@absiddikshakib.com.
+* **Visibility:** hash-chained activity log, throttled email alerts, correlation and a weekly report. Signed feeds/watchdog are off by default with no built-in endpoint. Eight menus with in-page tabs; everything works without JavaScript.
 
-Honest limits: this is an in-plugin firewall, not a server-level firewall; scanning is bounded and cannot catch every payload; it never removes malware automatically. Test on staging first and keep a current backup. Multisite settings are per-site. See the FAQ for detail and lockout recovery.
+Honest limits: an in-plugin firewall, not a server firewall; bounded scanning cannot catch every payload; malware is never removed automatically. Test on staging, keep a backup. Multisite settings are per-site. See the FAQ for detail and lockout recovery.
 
 == Installation ==
 
@@ -173,6 +169,9 @@ Optional online license check (off by default; only if the owner enables it and 
 
 == Upgrade Notice ==
 
+= 2.4.2 =
+Security/UX fixes: profile 2FA forms no longer nest inside the core profile form; settings tab saves can no longer be truncated into disabling protections; cross-user 2FA resets need password step-up + confirmation; backup restore refuses sibling-install tables. Update recommended.
+
 = 2.4.1 =
 New offline-signed license tiers (Free/Pro/Agency). Every security feature stays free; a key only raises the central hub site limit (Free 3, Pro 25, Agency unlimited), existing paired sites are grandfathered, and expiry has a 14-day grace period. Settings and functionality preserved.
 
@@ -211,49 +210,47 @@ Atomic rate limits, signed rule/threat feeds (off, no built-in endpoint), watchd
 
 == Changelog ==
 
-Recent releases only; the full changelog for every version is on GitHub: https://github.com/ABSiddikShakib/ab-security-shield
+= 2.4.2 =
+* Fixed: two-factor/passkey controls on the profile screen no longer nest inside the core profile form (buttons could submit the wrong form); the section renders after Update Profile.
+* Fixed: settings saves are merged server-side per tab, so a truncated submission (max_input_vars) can no longer silently switch protections off or wipe lists — it is refused with a warning. XML-RPC mode can return to Default again. Wizard keeps saved CAPTCHA keys when an invalid key is entered.
+* Security: resetting another user's 2FA/passkeys now requires your password step-up plus explicit confirmation and is audit-logged; an admin who must enrol cannot strip other users' factors. Backup restore only accepts this site's own tables (sibling/subsites refused) with an engine allowlist.
+* Performance: WAF coverage counters aggregate and flush periodically instead of a database write on every frontend request (counts labelled approximate).
+* Docs/CI: readme back within directory limits; GitHub Actions CI (PHP 8.1-8.4, tests, PHPCS) added to the repository (not in the installable zip).
+
+Recent releases only; full history: https://github.com/ABSiddikShakib/ab-security-shield
 
 = 2.4.1 =
-* New: license key system (Settings > License) — offline Ed25519-signed keys verified against the owner's embedded public key, Free/Pro/Agency tiers, dashboard license card, expiry/grace notices and weekly-report renewal reminders. Every security feature remains free at every tier; the only limit is how many client sites a central hub may add (Free 3, Pro 25, Agency unlimited), already-paired sites above a limit keep working, and expiry returns to Free limits after a 14-day grace period without locking or disconnecting anything.
-* New: optional online license check (off by default, owner-configured server URL, signed responses only, SSRF-guarded) for revocation; offline verification is primary and failures keep the offline status.
-* Security: the full license key is never stored in plain text, echoed, logged or exported (hash + last four characters + encrypted payload for re-verification); activation attempts are rate-limited; license-server settings cannot be changed by a central hub or settings import. Get a license / contact: contact@absiddikshakib.com.
+* License keys (Settings > License): offline Ed25519-signed Free/Pro/Agency keys, dashboard card, expiry/grace notices. All security features free at every tier; only the central-hub site limit changes (3/25/unlimited), paired sites keep working. Optional online check off by default. Full key never stored/shown/logged/exported. Contact: contact@absiddikshakib.com.
 
 = 2.4.0 =
-* New: redesigned admin — eight menus (Dashboard, Firewall & Bots, Scans & Integrity, Access & Auth, Activity Log, Database & Recovery, Central, Settings) with in-page tabs, honest dashboard posture/action-needed panels, drawers, filter pills and sticky unsaved-changes save bars. Everything works without JavaScript.
-* New: Settings split into seven tabs (WAF & Rate Limiting, Login & IP/Country, Bot & CAPTCHA, Hardening & Headers with safe/risky toggles visually separated and risky confirmations, Scans & Auto-Update including backup schedule, Two-Factor & Sessions, Alerts / Feeds / Logs including signed-feed settings). Each tab form carries every other setting hidden, so saving one tab preserves all other tabs, secrets and WAF exclusions exactly; secrets are masked behind a Replace toggle and never echoed.
-* Fixed: settings action redirects (WAF exclusion add/remove, learning clear, Cloudflare range refresh, CAPTCHA test keys, signed/threat feed update/rollback/report) now land on the relevant settings tab with a visible success/error notice instead of landing silently.
-* Changed: pre-2.4.0 page slugs and settings-section anchor links redirect/map to the new page/tab; settings, handlers, nonces, capability and defaults are unchanged.
+* Redesigned admin: eight menus with in-page tabs, honest dashboard, Settings in tabs with sticky save bar, masked secrets. Works without JavaScript; old bookmarks redirect.
 
 = 2.3.9 =
-* New: guided setup wizard (fresh installs open it after activation; existing installs get a dismissible banner once, never a forced redirect) — site-type presets (Blog/WooCommerce/Agency/Custom) with an exact settings-change preview, then login protection + 2FA/passkey suggestions, WAF monitor-first guidance, bot protection/CAPTCHA provider choice, malware scan schedule + first scan, backup schedule/retention, email alerts with test send, central management role, and a finish summary. Every step can be skipped, progress resumes, applied changes are activity-logged, and secrets are never stored in wizard state.
-* New: dashboard "Suggested next steps" checklist (run wizard, enrol 2FA, switch WAF/bot to block after monitor review, first scan/backup, backup schedule) with direct links and per-item dismiss.
+* Guided nine-step setup wizard (skippable, resumable) and dashboard suggested-next-steps checklist.
 
 = 2.3.8 =
-* Security: backup import/restore refuses zip-bomb archives before extraction (entry/size/ratio/disk caps, capped streaming) and only restores this site's prefixed tables with literal-VALUES inserts; central pairing/revoke are atomic (no code reuse, revoked secrets cannot resurrect); SSRF guard blocks CGNAT/documentation/benchmarking/multicast/NAT64-embedded and other special ranges.
-* Fix: multisite network deactivation/uninstall cleans cron/options/tables on every subsite; settings reads are cached per request; readme/screenshots refreshed for WordPress.org.
-* Change: bot protection defaults to monitor mode on fresh installs (like the WAF) so checkout cannot hard-block real customers on day one; the dashboard prompts owners to review counters and switch to block. Existing installs keep their saved mode.
+* Backup-import zip-bomb/prefix guards, atomic central pairing/revoke, wider SSRF ranges, multisite uninstall cleanup, bot protection monitor-by-default on fresh installs.
 
 = 2.3.7 =
-* Security fix: a forged `?rest_route=` parameter could make the WAF treat a non-REST request as REST (including the signed central-agent exemption) so block mode inspected nothing. Plain-permalink REST is now honoured only where WordPress dispatches it.
-* Fix: password step-up for TOTP enrolment/recovery-code regeneration; weekly report scheduling fixed; duplicate central scan triggers collapsed.
+* Fixed forged `?rest_route=` WAF bypass; TOTP enrolment password step-up; weekly report scheduling; central scan dedupe.
 
 = 2.3.6 =
-* Bug fixes: passkey auto-submit stands down for external CAPTCHA providers; passkey-only login shows a recovery-code field; auto-update failures report the specific WordPress error code.
+* Passkey auto-submit stands down for external CAPTCHAs; recovery-code field in passkey-only mode; specific auto-update error codes.
 
 = 2.3.5 =
-* Bug fixes: auto-update maintenance-hour changes reschedule the daily cron; auto-updates preserve network activation on multisite; REST/XML-RPC comments are no longer bot-scored.
+* Maintenance-hour cron reschedule; network activation preserved on auto-update; REST/XML-RPC comments not bot-scored.
 
 = 2.3.4 =
-* Backup / restore (new): manual and scheduled (off by default) database, files or full backups in protected storage with a JSON manifest and per-file hashes; optional AES-256-GCM passphrase encryption; hash-verified restore with a pre-restore safety backup; pre-auto-update backup by default.
+* Backup/restore with protected storage, manifest hashes, optional encryption, verified restore and pre-auto-update backup.
 
 = 2.3.3 =
-* Auto-update of vulnerable plugins (new, off by default): updates only plugins with a WordPress.org fixing package, with exclude list, delay window, maintenance hour and failure alerts. No automatic rollback.
+* Optional vulnerable-plugin auto-update (off by default, WordPress.org fixing packages only, no automatic rollback).
 
 = 2.3.2 =
-* Central management (new, standalone by default): hub/agent roles, one-time pairing codes, HMAC-signed requests, counts-only status, settings push that can never carry secrets, async scan triggers.
+* Central management hub/agent (standalone by default, pairing codes, HMAC-signed counts-only status).
 
 = 2.3.1 =
-* Bot protection / CAPTCHA (new): honeypot, signed form timing, proof-of-JavaScript and scanner heuristics with risk-based CAPTCHA on login, registration, lost-password, comment and classic WooCommerce forms. Built-in question by default; optional Turnstile/hCaptcha/reCAPTCHA.
+* Bot protection/CAPTCHA: honeypot, signed timing, proof-of-JS, heuristics, built-in/Turnstile/hCaptcha/reCAPTCHA.
 
 = 2.3.0 =
-* Atomic database-backed WAF rate limits, signed rule/threat feeds (off, no built-in endpoint), integrity watchdog, TOTP replay protection, passkeys as a second factor after the password.
+* Atomic rate limits, signed feeds (off), integrity watchdog, TOTP replay protection, passkeys.

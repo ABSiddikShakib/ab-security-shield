@@ -61,6 +61,10 @@ function reset_settings( $overrides = array() ) {
 function reset_rate_table() {
 	$GLOBALS['wpdb']->tables['wp_abss_rate_limits'] = array();
 	$GLOBALS['abss_test_transient_store']           = array();
+	$GLOBALS['abss_test_object_cache']              = array();
+	$GLOBALS['abss_test_ext_object_cache']          = true;
+	delete_option( Waf::COVERAGE_LAST_FLUSH_OPTION );
+	delete_option( Waf::COVERAGE_FLUSH_LOCK_OPTION );
 }
 
 function waf_request( $overrides = array() ) {
@@ -311,6 +315,124 @@ check( 'today_counts merges coverage with monitored/blocked', isset( $today['mon
 Settings::update( array( 'waf_coverage_stats_enabled' => false ) );
 $waf->inspect( waf_request( array( 'uri' => '/?q=clean', 'get' => array( 'q' => 'clean' ) ) ) );
 check( 'coverage opt-out records nothing', 1 === $waf->coverage_counts( 1 )['inspected'] );
+reset_settings();
+
+// Audit item 9: coverage aggregation. Before, every
+// frontend hit wrote the daily bucket row (50 hits = 50
+// database writes). Now ordinary hits only increment
+// object-cache pending counters; one throttled flush
+// writes the accumulated delta.
+function coverage_bucket_write_queries() {
+	$writes = 0;
+	foreach ( $GLOBALS['wpdb']->queries as $query ) {
+		if ( 1 === preg_match( '/^(UPDATE|INSERT INTO|DELETE FROM) `wp_abss_rate_limits`/', $query ) ) {
+			++$writes;
+		}
+	}
+	return $writes;
+}
+reset_settings();
+reset_rate_table();
+delete_option( Waf::STATS_OPTION );
+$GLOBALS['wpdb']->queries = array();
+for ( $i = 0; $i < 50; $i++ ) {
+	$waf->inspect( waf_request( array( 'uri' => '/?q=clean' . $i, 'get' => array( 'q' => 'clean' ) ) ) );
+}
+check( 'perf: 50 ordinary hits do zero coverage DB writes', 0 === coverage_bucket_write_queries()
+	&& 0 === count( $GLOBALS['wpdb']->tables['wp_abss_rate_limits'] ) );
+check( 'pending coverage counts are visible before flush', 50 === $waf->coverage_counts( 1 )['inspected'] );
+$GLOBALS['wpdb']->queries = array();
+$flushed                  = $waf->flush_coverage();
+check( 'flush writes the accumulated delta once', 50 === $flushed
+	&& 1 === count( $GLOBALS['wpdb']->tables['wp_abss_rate_limits'] )
+	&& coverage_bucket_write_queries() <= 1 );
+check( 'flushed coverage is not double-counted', 50 === $waf->coverage_counts( 1 )['inspected'] );
+$GLOBALS['wpdb']->queries = array();
+check( 'second flush with nothing pending writes nothing', 0 === $waf->flush_coverage()
+	&& 0 === coverage_bucket_write_queries() );
+for ( $i = 0; $i < 10; $i++ ) {
+	$waf->inspect( waf_request( array( 'uri' => '/?q=clean', 'get' => array( 'q' => 'clean' ) ) ) );
+}
+check( 'hits after flush aggregate again with zero DB writes', 0 === coverage_bucket_write_queries()
+	&& 60 === $waf->coverage_counts( 1 )['inspected'] );
+check( 'hourly cleanup cron is a coverage flush backstop', isset( $GLOBALS['abss_test_hooks'][ WafRateLimit::CLEANUP_CRON_HOOK ] ) );
+do_action( WafRateLimit::CLEANUP_CRON_HOOK );
+check( 'cron backstop flushes pending coverage', 60 === $waf->coverage_counts( 1 )['inspected']
+	&& 60 === (int) $GLOBALS['wpdb']->tables['wp_abss_rate_limits'][0]->hit_count );
+
+// Cache eviction before a flush loses only the pending
+// counts (documented approximate loss), never corrupts
+// flushed totals.
+for ( $i = 0; $i < 5; $i++ ) {
+	$waf->inspect( waf_request( array( 'uri' => '/?q=clean', 'get' => array( 'q' => 'clean' ) ) ) );
+}
+wp_cache_delete( 'pending_' . wp_date( 'Y-m-d', $now ) . '_inspected', Waf::COVERAGE_CACHE_GROUP );
+check( 'evicted pending counts are lost, flushed totals intact', 0 === $waf->flush_coverage()
+	&& 60 === $waf->coverage_counts( 1 )['inspected'] );
+
+// Atomic delta add survives the insert race (competing
+// bucket at 5, our delta 7 lands on top).
+reset_rate_table();
+$GLOBALS['wpdb']->simulate_rate_insert_race = true;
+check( 'atomic delta add survives insert race', WafRateLimit::atomic_add_bucket(
+	hash( 'sha256', 'coverage-delta-race' ),
+	'coverage',
+	$now,
+	$now + DAY_IN_SECONDS,
+	$now,
+	7
+) && 12 === (int) $GLOBALS['wpdb']->tables['wp_abss_rate_limits'][0]->hit_count );
+
+// Bucket reads chunk past 64 keys (31 days x 4 kinds).
+reset_rate_table();
+$many_keys = array();
+for ( $i = 0; $i < 124; $i++ ) {
+	$many_keys[] = hash( 'sha256', 'bucket-' . $i );
+	$GLOBALS['wpdb']->insert(
+		'wp_abss_rate_limits',
+		array(
+			'bucket_key'     => $many_keys[ $i ],
+			'endpoint_group' => 'coverage',
+			'window_start'   => $now,
+			'hit_count'      => 1,
+			'expires_at'     => $now + DAY_IN_SECONDS,
+			'updated_at'     => $now,
+		)
+	);
+}
+check( 'bucket_counts reads all 124 coverage keys', 124 === count( WafRateLimit::bucket_counts( $many_keys ) ) );
+
+// Without a persistent object cache: no per-hit DB
+// write either; counts buffer in-process and only the
+// lock+interval-throttled flush-window request records.
+reset_settings();
+reset_rate_table();
+$GLOBALS['abss_test_ext_object_cache'] = false;
+$GLOBALS['wpdb']->queries              = array();
+$local_waf                             = new Waf( $clock );
+$local_waf->inspect( waf_request( array( 'uri' => '/?q=clean', 'get' => array( 'q' => 'clean' ) ) ) );
+check( 'no-cache hit does zero coverage DB writes', 0 === coverage_bucket_write_queries()
+	&& 0 === count( $GLOBALS['wpdb']->tables['wp_abss_rate_limits'] ) );
+check( 'no-cache pending count visible in-process', 1 === $local_waf->coverage_counts( 1 )['inspected'] );
+check( 'no-cache flush-window request records its count', 1 === $local_waf->flush_coverage()
+	&& 1 === $local_waf->coverage_counts( 1 )['inspected'] );
+$local_waf2 = new Waf( $clock );
+$local_waf2->inspect( waf_request( array( 'uri' => '/?q=clean', 'get' => array( 'q' => 'clean' ) ) ) );
+check( 'no-cache hits inside the flush interval are dropped, not written', 0 === $local_waf2->flush_coverage()
+	&& 1 === ( new Waf( $clock ) )->coverage_counts( 1 )['inspected'] );
+delete_option( Waf::COVERAGE_LAST_FLUSH_OPTION );
+update_option( Waf::COVERAGE_FLUSH_LOCK_OPTION, $now, false );
+$local_waf3 = new Waf( $clock );
+$local_waf3->inspect( waf_request( array( 'uri' => '/?q=clean', 'get' => array( 'q' => 'clean' ) ) ) );
+check( 'no-cache flush lock contention drops counts without writing', 0 === $local_waf3->flush_coverage() );
+delete_option( Waf::COVERAGE_FLUSH_LOCK_OPTION );
+$now += Waf::COVERAGE_FLUSH_INTERVAL + 1;
+$local_waf4 = new Waf( $clock );
+$local_waf4->inspect( waf_request( array( 'uri' => '/?q=clean', 'get' => array( 'q' => 'clean' ) ) ) );
+check( 'no-cache flush records again after the interval', 1 === $local_waf4->flush_coverage() );
+$now -= Waf::COVERAGE_FLUSH_INTERVAL + 1;
+$GLOBALS['abss_test_ext_object_cache'] = true;
+reset_rate_table();
 reset_settings();
 
 // ------------------------------------------------------------------
@@ -1059,6 +1181,8 @@ check( 'feed secret field is masked with clear checkbox', false !== strpos( $fie
 $clean = $page->sanitize_settings(
 	array(
 		'_abss_form'           => '1',
+		'_abss_scope'          => 'tab-alerts',
+		'_abss_sentinel'       => '1',
 		'waf_rule_feed_url'    => 'https://feeds.example.com/rules.json',
 		'waf_rule_feed_secret' => '',
 	)
@@ -1067,6 +1191,8 @@ check( 'blank feed secret field keeps saved secret', $feed_secret === $clean['wa
 $clean = $page->sanitize_settings(
 	array(
 		'_abss_form'           => '1',
+		'_abss_scope'          => 'tab-alerts',
+		'_abss_sentinel'       => '1',
 		'waf_rule_feed_url'    => 'https://127.0.0.1/rules.json',
 		'waf_rule_feed_secret' => 'bad secret!',
 	)
@@ -1074,10 +1200,12 @@ $clean = $page->sanitize_settings(
 check( 'invalid feed URL/secret keep previous values', 'https://feeds.example.com/rules.json' === $clean['waf_rule_feed_url'] && $feed_secret === $clean['waf_rule_feed_secret'] );
 $clean = $page->sanitize_settings(
 	array(
-		'_abss_form'                  => '1',
-		'waf_rule_feed_url'           => 'https://feeds.example.com/rules.json',
-		'waf_rule_feed_secret'        => '',
-		'clear_waf_rule_feed_secret'  => '1',
+		'_abss_form'                 => '1',
+		'_abss_scope'                => 'tab-alerts',
+		'_abss_sentinel'             => '1',
+		'waf_rule_feed_url'          => 'https://feeds.example.com/rules.json',
+		'waf_rule_feed_secret'       => '',
+		'clear_waf_rule_feed_secret' => '1',
 	)
 );
 check( 'clear checkbox removes feed secret', '' === $clean['waf_rule_feed_secret'] );
@@ -1287,7 +1415,7 @@ $dashboard_html          = capture(
 		( new DashboardPage() )->render();
 	}
 );
-check( 'dashboard shows WAF coverage counters', false !== strpos( $dashboard_html, 'Coverage today:' ) && false !== strpos( $dashboard_html, 'inspected' ) && false !== strpos( $dashboard_html, 'oversized' ) );
+check( 'dashboard shows WAF coverage counters', false !== strpos( $dashboard_html, 'Coverage today (aggregated, approximate):' ) && false !== strpos( $dashboard_html, 'inspected' ) && false !== strpos( $dashboard_html, 'oversized' ) );
 $malware_html = capture(
 	static function () {
 		( new MalwareScanPage() )->render_quarantine_tab();

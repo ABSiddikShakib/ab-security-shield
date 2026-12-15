@@ -204,3 +204,77 @@ function human_time_diff( $from, $to = 0 ) {
 	}
 	return round( $diff / 86400 ) . ' days';
 }
+
+// In-memory object-cache stubs with persistent-cache
+// semantics (wp_cache_incr/decr fail on a missing key,
+// wp_cache_add is atomic). Tests toggle
+// $GLOBALS['abss_test_ext_object_cache'] to simulate a
+// site without a persistent object cache; TTLs are not
+// enforced, tests clear the store explicitly.
+$GLOBALS['abss_test_object_cache']     = array();
+$GLOBALS['abss_test_ext_object_cache'] = true;
+
+if ( ! function_exists( 'wp_using_ext_object_cache' ) ) {
+	function wp_using_ext_object_cache() {
+		return ! empty( $GLOBALS['abss_test_ext_object_cache'] );
+	}
+}
+
+if ( ! function_exists( 'wp_cache_get' ) ) {
+	function wp_cache_get( $key, $group = '' ) {
+		$cache_key = $group . ':' . $key;
+		return array_key_exists( $cache_key, $GLOBALS['abss_test_object_cache'] )
+			? $GLOBALS['abss_test_object_cache'][ $cache_key ] : false;
+	}
+}
+
+if ( ! function_exists( 'wp_cache_set' ) ) {
+	function wp_cache_set( $key, $value, $group = '', $expire = 0 ) {
+		$GLOBALS['abss_test_object_cache'][ $group . ':' . $key ] = $value;
+		return true;
+	}
+}
+
+if ( ! function_exists( 'wp_cache_add' ) ) {
+	function wp_cache_add( $key, $value, $group = '', $expire = 0 ) {
+		$cache_key = $group . ':' . $key;
+		if ( array_key_exists( $cache_key, $GLOBALS['abss_test_object_cache'] ) ) {
+			return false;
+		}
+		$GLOBALS['abss_test_object_cache'][ $cache_key ] = $value;
+		return true;
+	}
+}
+
+if ( ! function_exists( 'wp_cache_delete' ) ) {
+	function wp_cache_delete( $key, $group = '' ) {
+		unset( $GLOBALS['abss_test_object_cache'][ $group . ':' . $key ] );
+		return true;
+	}
+}
+
+if ( ! function_exists( 'wp_cache_incr' ) ) {
+	function wp_cache_incr( $key, $offset = 1, $group = '' ) {
+		$cache_key = $group . ':' . $key;
+		if ( ! array_key_exists( $cache_key, $GLOBALS['abss_test_object_cache'] ) ) {
+			return false;
+		}
+		$GLOBALS['abss_test_object_cache'][ $cache_key ] =
+			(int) $GLOBALS['abss_test_object_cache'][ $cache_key ] + (int) $offset;
+		return $GLOBALS['abss_test_object_cache'][ $cache_key ];
+	}
+}
+
+if ( ! function_exists( 'wp_cache_decr' ) ) {
+	function wp_cache_decr( $key, $offset = 1, $group = '' ) {
+		$cache_key = $group . ':' . $key;
+		if ( ! array_key_exists( $cache_key, $GLOBALS['abss_test_object_cache'] ) ) {
+			return false;
+		}
+		$GLOBALS['abss_test_object_cache'][ $cache_key ] = max(
+			0,
+			(int) $GLOBALS['abss_test_object_cache'][ $cache_key ] - (int) $offset
+		);
+		return $GLOBALS['abss_test_object_cache'][ $cache_key ];
+	}
+}
