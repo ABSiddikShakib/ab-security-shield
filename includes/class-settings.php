@@ -404,6 +404,18 @@ class Settings {
 			// site turns critical/offline or reports new
 			// critical findings (transition-only, deduped).
 			'central_alerts_enabled'              => true,
+
+			// License (2.4.1). Keys verify offline against
+			// the owner's embedded public key; no server is
+			// contacted unless the owner enables the
+			// optional online check and supplies their own
+			// license-server URL. The activated key itself
+			// is never a setting (see License::OPTION_NAME).
+			// These keys are non-transferable so a hub push
+			// or import can never point a client site at a
+			// different license server.
+			'license_online_enabled'              => false,
+			'license_online_url'                  => '',
 		);
 	}
 
@@ -690,6 +702,7 @@ class Settings {
 			'backup_include_all_tables',
 			'backup_before_auto_update',
 			'backup_notify',
+			'license_online_enabled',
 		);
 
 		foreach ( $booleans as $key ) {
@@ -816,6 +829,14 @@ class Settings {
 			$output[ $feed_prefix . '_secret' ] = 1 === preg_match( '/^[A-Za-z0-9+\/=_.\-]{16,256}$/', $feed_secret )
 				? $feed_secret : '';
 		}
+
+		// Optional license-server URL: same syntax rules as
+		// signed feeds (public HTTPS, port 443, no
+		// credentials); invalid stores as empty.
+		$license_url                  = isset( $input['license_online_url'] ) && is_string( $input['license_online_url'] )
+			? trim( $input['license_online_url'] ) : '';
+		$output['license_online_url'] = '' !== $license_url && null === WafRuleFeed::validate_url_syntax( $license_url )
+			? $license_url : '';
 
 		// Return in defaults order so stored values compare cleanly.
 		return array_merge( $defaults, $output );

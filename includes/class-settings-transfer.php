@@ -76,7 +76,7 @@ class SettingsTransfer {
 	 *
 	 * @var string[]
 	 */
-	const NON_TRANSFERABLE_KEYS = array( 'central_role', 'central_allow_private_sites', 'central_alerts_enabled', 'vuln_auto_update_enabled', 'backup_schedule', 'backup_retention', 'backup_before_auto_update' );
+	const NON_TRANSFERABLE_KEYS = array( 'central_role', 'central_allow_private_sites', 'central_alerts_enabled', 'vuln_auto_update_enabled', 'backup_schedule', 'backup_retention', 'backup_before_auto_update', 'license_online_enabled', 'license_online_url' );
 
 	/**
 	 * Signature algorithm identifier stored in exports.

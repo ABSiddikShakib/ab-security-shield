@@ -81,6 +81,7 @@ class Plugin {
 		( new ThreatIntelFeed() )->register();
 		( new IntegrityWatchdog() )->register();
 		( new CentralManagement() )->register();
+		( new License() )->register();
 		ClientIp::register();
 		// Cloudflare-range refresh only while cloudflare mode
 		// is selected; clear it when the mode changes away.

@@ -1158,9 +1158,10 @@ class CentralManagement {
 	 * Agent status payload: versions and counts only.
 	 * No secrets, no finding details, no file paths, no IPs.
 	 *
+	 * @param License|null $license License override (tests).
 	 * @return array<string,mixed>
 	 */
-	public function agent_status_payload() {
+	public function agent_status_payload( $license = null ) {
 		$malware   = ( new MalwareScan( $this->clock ) )->get_state();
 		$integrity = ( new FileIntegrity( $this->clock ) )->get_state();
 		$vuln      = ( new VulnerabilityCheck( $this->clock ) )->get_state();
@@ -1210,6 +1211,9 @@ class CentralManagement {
 				'last_run_at'    => isset( $watchdog['last_check'] ) ? (int) $watchdog['last_check'] : 0,
 				'last_change_at' => isset( $watchdog['last_change_at'] ) ? (int) $watchdog['last_change_at'] : 0,
 			),
+			// License tier only — never the key, expiry or
+			// license ID.
+			'license_tier'      => ( null !== $license ? $license : new License( $this->clock ) )->tier(),
 			'generated_at'      => $this->now(),
 		);
 
@@ -2046,6 +2050,20 @@ class CentralManagement {
 		}
 		if ( count( $this->list_sites() ) >= self::MAX_SITES ) {
 			$result['error'] = __( 'The hub site limit has been reached.', 'ab-security-shield' );
+			return $result;
+		}
+		// License tier limit (2.4.1): gates ADDING sites
+		// only. Sites already paired above the limit keep
+		// working (grandfathered) and every security
+		// feature stays free at every tier.
+		$license = new License( $this->clock );
+		if ( ! $license->can_add_hub_site( count( $this->list_sites() ) ) ) {
+			$result['error'] = sprintf(
+				/* translators: 1: hub site limit, 2: support email address. */
+				__( 'Your license allows %1$d paired hub sites, and that limit has been reached. Sites already paired keep working. To add more, upgrade your license — contact %2$s.', 'ab-security-shield' ),
+				$license->hub_site_limit(),
+				License::contact_email()
+			);
 			return $result;
 		}
 		foreach ( $this->list_sites() as $existing ) {

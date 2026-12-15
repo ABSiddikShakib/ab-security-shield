@@ -2,8 +2,8 @@
 /**
  * Plugin Name:       AB Security Shield
  * Plugin URI:        https://absiddikshakib.com/
- * Description:       Lightweight WordPress security: web application firewall (monitor/block), login protection, bot protection/CAPTCHA and IP/country blocking, hardening, file integrity, malware scan (plugin checksums + signatures), vulnerability alerts with opt-in auto-update of vulnerable plugins, activity log, email alerts and a weekly security report, TOTP two-factor authentication, passkeys (second factor), signed rule/threat feeds (off by default, no built-in endpoint), central management for client sites (standalone by default), backup/restore (database + wp-content, scheduled/manual/encrypted, hash-verified restore), guided setup wizard with site-type presets and suggested next steps, and database check/cleanup.
- * Version:           2.4.0
+ * Description:       Lightweight WordPress security: web application firewall (monitor/block), login protection, bot protection/CAPTCHA and IP/country blocking, hardening, file integrity, malware scan (plugin checksums + signatures), vulnerability alerts with opt-in auto-update of vulnerable plugins, activity log, email alerts and a weekly security report, TOTP two-factor authentication, passkeys (second factor), signed rule/threat feeds (off by default, no built-in endpoint), central management for client sites (standalone by default), backup/restore (database + wp-content, scheduled/manual/encrypted, hash-verified restore), guided setup wizard with site-type presets and suggested next steps, offline-signed license tiers (Free/Pro/Agency; security features free at every tier, license only raises the central hub site limit), and database check/cleanup.
+ * Version:           2.4.1
  * Author:            AB Siddik Shakib
  * Author URI:        https://absiddikshakib.com/
  * License:           GPLv2 or later
@@ -18,7 +18,7 @@
 
 defined( 'ABSPATH' ) || exit;
 
-define( 'ABSS_VERSION', '2.4.0' );
+define( 'ABSS_VERSION', '2.4.1' );
 define( 'ABSS_PLUGIN_FILE', __FILE__ );
 define( 'ABSS_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
 define( 'ABSS_PLUGIN_URL', plugin_dir_url( __FILE__ ) );

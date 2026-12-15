@@ -20,6 +20,7 @@ use ABSecurityShield\CentralManagement;
 use ABSecurityShield\DatabaseCheck;
 use ABSecurityShield\FileIntegrity;
 use ABSecurityShield\Hardening;
+use ABSecurityShield\License;
 use ABSecurityShield\LoginProtection;
 use ABSecurityShield\MalwareScan;
 use ABSecurityShield\Settings;
@@ -596,6 +597,21 @@ class DashboardPage {
 			);
 		}
 
+		$license_status = ( new License() )->status();
+		if ( in_array( $license_status['state'], array( 'grace', 'expired', 'revoked', 'invalid' ), true ) ) {
+			$items[] = array(
+				'pill' => 'grace' === $license_status['state'] ? __( 'License grace period', 'ab-security-shield' ) : __( 'License expired', 'ab-security-shield' ),
+				'tone' => 'warn',
+				'text' => sprintf(
+					/* translators: %s: support email address. */
+					__( 'Your license needs attention. Security features keep working and paired hub sites stay connected; only adding hub sites beyond the Free limit is affected. To renew, contact %s.', 'ab-security-shield' ),
+					License::contact_email()
+				),
+				'url'  => SettingsPage::tab_url( 'license' ),
+				'link' => __( 'Review license', 'ab-security-shield' ),
+			);
+		}
+
 		return $items;
 	}
 
@@ -749,6 +765,75 @@ class DashboardPage {
 				'url'    => $this->settings_url( 'alerts' ),
 				'link'   => __( 'Alert settings', 'ab-security-shield' ),
 			),
+			$this->license_posture_item(),
+		);
+	}
+
+	/**
+	 * License posture card: tier pill plus honest state.
+	 *
+	 * @return array<string,string>
+	 */
+	private function license_posture_item() {
+		$status = ( new License() )->status();
+		$tiers  = array(
+			'free'   => __( 'Free', 'ab-security-shield' ),
+			'pro'    => __( 'Pro', 'ab-security-shield' ),
+			'agency' => __( 'Agency', 'ab-security-shield' ),
+		);
+		$limit  = 0 === $status['sites_limit']
+			? __( 'unlimited hub sites', 'ab-security-shield' )
+			: sprintf(
+				/* translators: %d: hub site limit. */
+				_n( 'up to %d hub site', 'up to %d hub sites', $status['sites_limit'], 'ab-security-shield' ),
+				$status['sites_limit']
+			);
+		if ( 'active' === $status['state'] ) {
+			$detail = 0 === $status['expiry']
+				? sprintf(
+					/* translators: %s: hub site limit description. */
+					__( 'Lifetime license, %s. Every security feature is included at every tier.', 'ab-security-shield' ),
+					$limit
+				)
+				: sprintf(
+					/* translators: 1: hub site limit description, 2: expiry date, 3: support email. */
+					__( '%1$s. Expires %2$s. Renew via %3$s.', 'ab-security-shield' ),
+					$limit,
+					wp_date( get_option( 'date_format', 'Y-m-d' ), $status['expiry'] ),
+					License::contact_email()
+				);
+			$tone = 'ok';
+		} elseif ( 'grace' === $status['state'] ) {
+			$detail = sprintf(
+				/* translators: 1: grace days left, 2: support email. */
+				__( 'Expired, in grace period (%1$d days left). Renew via %2$s — security features and paired sites keep working either way.', 'ab-security-shield' ),
+				$status['grace_days_left'],
+				License::contact_email()
+			);
+			$tone = 'warn';
+		} elseif ( 'free' === $status['state'] ) {
+			$detail = sprintf(
+				/* translators: 1: hub site limit description, 2: support email. */
+				__( 'Free tier: every security feature included, %1$s. For more hub sites, contact %2$s.', 'ab-security-shield' ),
+				$limit,
+				License::contact_email()
+			);
+			$tone = 'neutral';
+		} else {
+			$detail = sprintf(
+				/* translators: %s: support email. */
+				__( 'Free limits apply. Security features and paired sites keep working. For help, contact %s.', 'ab-security-shield' ),
+				License::contact_email()
+			);
+			$tone = 'warn';
+		}
+		return array(
+			'label'  => __( 'License', 'ab-security-shield' ),
+			'pill'   => $tiers[ $status['tier'] ],
+			'tone'   => $tone,
+			'detail' => $detail,
+			'url'    => SettingsPage::tab_url( 'license' ),
+			'link'   => __( 'License settings', 'ab-security-shield' ),
 		);
 	}
 

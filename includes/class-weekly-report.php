@@ -345,6 +345,7 @@ class WeeklyReport {
 		$lines = array_merge( $lines, $this->database_lines( $actions ) );
 		$lines = array_merge( $lines, $this->two_factor_lines( $actions ) );
 		$lines = array_merge( $lines, $this->highlight_lines() );
+		$lines = array_merge( $lines, $this->license_lines( $actions ) );
 
 		$lines[] = __( 'Action items', 'ab-security-shield' );
 		if ( empty( $actions ) ) {
@@ -779,6 +780,49 @@ class WeeklyReport {
 		$lines[] = '';
 
 		return $lines;
+	}
+
+	/**
+	 * Activity highlights section.
+	 *
+	 * @return string[]
+	 */
+	/**
+	 * License section: only when a license expires within
+	 * 14 days, is in grace, or has expired/been revoked.
+	 * Free sites get no license nagging in the report.
+	 *
+	 * @param string[] $actions Action items (by reference).
+	 * @return string[]
+	 */
+	private function license_lines( array &$actions ) {
+		$status = ( new License( $this->clock ) )->status();
+		$soon   = 'active' === $status['state'] && $status['expiry'] > 0 && $status['days_left'] <= 14;
+		if ( ! $soon && ! in_array( $status['state'], array( 'grace', 'expired', 'revoked' ), true ) ) {
+			return array();
+		}
+		if ( 'grace' === $status['state'] ) {
+			$actions[] = sprintf(
+				/* translators: 1: grace days left, 2: support email. */
+				__( 'License expired and is in its grace period (%1$d days left). Renew via %2$s; security features and paired hub sites keep working either way.', 'ab-security-shield' ),
+				$status['grace_days_left'],
+				License::contact_email()
+			);
+		} elseif ( $soon ) {
+			$actions[] = sprintf(
+				/* translators: 1: days left, 2: support email. */
+				__( 'License expires in %1$d days. Renew via %2$s to keep the higher hub-site limit.', 'ab-security-shield' ),
+				$status['days_left'],
+				License::contact_email()
+			);
+		} else {
+			$actions[] = sprintf(
+				/* translators: %s: support email. */
+				__( 'License is no longer active; Free hub-site limits apply. Security features and paired hub sites keep working. To renew, contact %s.', 'ab-security-shield' ),
+				License::contact_email()
+			);
+		}
+		return array();
 	}
 
 	/**

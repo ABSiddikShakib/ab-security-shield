@@ -26,6 +26,7 @@ use ABSecurityShield\ThreatIntelFeed;
 use ABSecurityShield\IntegrityWatchdog;
 use ABSecurityShield\Hardening;
 use ABSecurityShield\BotProtection;
+use ABSecurityShield\License;
 
 defined( 'ABSPATH' ) || exit;
 
@@ -234,6 +235,7 @@ class SettingsPage {
 			'scans'      => __( 'Scans & Auto-Update', 'ab-security-shield' ),
 			'two-factor' => __( 'Two-Factor & Sessions', 'ab-security-shield' ),
 			'alerts'     => __( 'Alerts / Feeds / Logs', 'ab-security-shield' ),
+			'license'    => __( 'License', 'ab-security-shield' ),
 		);
 	}
 
@@ -256,6 +258,7 @@ class SettingsPage {
 			'two_factor'  => 'two-factor',
 			'alerts'      => 'alerts',
 			'log'         => 'alerts',
+			'license'     => 'license',
 		);
 	}
 
@@ -381,6 +384,11 @@ class SettingsPage {
 			'threat-feed-failed'      => array( 'error', __( 'Threat-intel feed update failed; the previous data stays in force. See the feed panel below for the last check detail.', 'ab-security-shield' ) ),
 			'threat-report-sent'      => array( 'success', __( 'Anonymised threat report sent.', 'ab-security-shield' ) ),
 			'threat-report-failed'    => array( 'error', __( 'The anonymised threat report could not be sent. See the feed panel below for the last status.', 'ab-security-shield' ) ),
+			'license-activated'       => array( 'success', __( 'License activated. The status panel below shows your tier and limits.', 'ab-security-shield' ) ),
+			'license-failed'          => array( 'error', __( 'That license key could not be verified. Check for typing errors, or contact support using the email in the license panel below.', 'ab-security-shield' ) ),
+			'license-deactivated'     => array( 'success', __( 'License deactivated. This site is back to Free limits; paired hub sites keep working.', 'ab-security-shield' ) ),
+			'license-checked'         => array( 'success', __( 'Online license check completed.', 'ab-security-shield' ) ),
+			'license-check-failed'    => array( 'error', __( 'Online license check failed; the offline license status stays in force.', 'ab-security-shield' ) ),
 		);
 		if ( ! isset( $notices[ $status ] ) ) {
 			return null;
@@ -407,6 +415,9 @@ class SettingsPage {
 		}
 		if ( 0 === strpos( $status, 'rule-feed-' ) || 0 === strpos( $status, 'threat-' ) ) {
 			return 'alerts';
+		}
+		if ( 0 === strpos( $status, 'license-' ) ) {
+			return 'license';
 		}
 		return 'waf';
 	}
@@ -820,6 +831,10 @@ class SettingsPage {
 			'two_factor'  => array(
 				'title' => __( 'Two-factor authentication', 'ab-security-shield' ),
 				'intro' => __( 'Authenticator-app (TOTP) codes entered on the login form. Users enrol from their profile screen; recovery codes are issued at enrolment. Application passwords are not challenged. Off by default.', 'ab-security-shield' ),
+			),
+			'license'     => array(
+				'title' => __( 'License', 'ab-security-shield' ),
+				'intro' => __( 'Every security feature is free at every tier — WAF, login protection, two-factor/passkeys, scans, backup and alerts are never locked. A license only raises how many client sites a central-management hub may add: Free 3, Pro 25, Agency unlimited. Sites already paired above a limit keep working, and an expired license has a 14-day grace period before returning to Free limits. Keys verify offline on this site; no server is contacted unless you enable the optional online check below.', 'ab-security-shield' ),
 			),
 			'log'         => array(
 				'title' => __( 'Activity log', 'ab-security-shield' ),
@@ -2061,6 +2076,23 @@ class SettingsPage {
 				'checkbox_label' => __( 'Detect suspicious event combinations', 'ab-security-shield' ),
 				'description'    => __( 'On by default. Watches recent log events for combinations that suggest an attack or takeover: failed logins + lockout + WAF hits from one IP, an admin login shortly after lockouts, a plugin install/activation together with a new/promoted administrator, and a settings change together with a new administrator. A match adds a Suspicious activity log entry and a throttled email alert (deduplicated per incident). It never blocks anything and needs the activity log switched on.', 'ab-security-shield' ),
 			),
+
+			// License.
+			array(
+				'key'            => 'license_online_enabled',
+				'section'        => 'license',
+				'type'           => 'checkbox',
+				'label'          => __( 'Online license check', 'ab-security-shield' ),
+				'checkbox_label' => __( 'Allow checking license status with the license server', 'ab-security-shield' ),
+				'description'    => __( 'Off by default. Offline verification always applies; the online check only adds revocation. When enabled and you press "Check online now" (or activate a key), this site sends the license ID, a hash of the key, the site URL and plugin version to the server URL below. The response must be signed by the license owner or it is ignored, and any failure keeps the offline status. This cannot be changed by a central hub or settings import.', 'ab-security-shield' ),
+			),
+			array(
+				'key'         => 'license_online_url',
+				'section'     => 'license',
+				'type'        => 'text',
+				'label'       => __( 'License server URL', 'ab-security-shield' ),
+				'description' => __( 'Public HTTPS URL of the license server (port 443, no credentials). There is no built-in server; leave empty to stay fully offline.', 'ab-security-shield' ),
+			),
 		);
 	}
 
@@ -2080,6 +2112,8 @@ class SettingsPage {
 			$this->render_waf_panels();
 		} elseif ( 'alerts' === $tab ) {
 			$this->render_feed_panels();
+		} elseif ( 'license' === $tab ) {
+			$this->render_license_panel();
 		} elseif ( 'hardening' === $tab ) {
 			$this->render_sensitive_files_panel();
 		} elseif ( 'two-factor' === $tab ) {
@@ -2093,6 +2127,123 @@ class SettingsPage {
 			</p>
 			<?php
 		}
+	}
+
+	/**
+	 * License status + activation panel. The full key is
+	 * never rendered: only tier, expiry, limits and the
+	 * last four characters.
+	 *
+	 * @return void
+	 */
+	private function render_license_panel() {
+		$license      = new License();
+		$status       = $license->status();
+		$email        = License::contact_email();
+		$tiers        = array(
+			'free'   => __( 'Free', 'ab-security-shield' ),
+			'pro'    => __( 'Pro', 'ab-security-shield' ),
+			'agency' => __( 'Agency', 'ab-security-shield' ),
+		);
+		$state_labels = array(
+			'free'         => __( 'Free (no license key)', 'ab-security-shield' ),
+			'active'       => __( 'Active', 'ab-security-shield' ),
+			'grace'        => __( 'Expired — in 14-day grace period', 'ab-security-shield' ),
+			'expired'      => __( 'Expired (Free limits apply)', 'ab-security-shield' ),
+			'revoked'      => __( 'Revoked by license server (Free limits apply)', 'ab-security-shield' ),
+			'invalid'      => __( 'Stored license could not be verified (Free limits apply)', 'ab-security-shield' ),
+			'unverifiable' => __( 'Cannot verify on this server: the PHP sodium extension is missing (Free limits apply)', 'ab-security-shield' ),
+		);
+		$expiry_text  = 0 === $status['expiry']
+			? __( 'Lifetime', 'ab-security-shield' )
+			: wp_date( get_option( 'date_format', 'Y-m-d' ), $status['expiry'] );
+		if ( 'active' === $status['state'] && $status['expiry'] > 0 ) {
+			$expiry_text .= ' (' . sprintf(
+				/* translators: %d: days left. */
+				_n( '%d day left', '%d days left', $status['days_left'], 'ab-security-shield' ),
+				$status['days_left']
+			) . ')';
+		}
+		if ( 'grace' === $status['state'] ) {
+			$expiry_text .= ' (' . sprintf(
+				/* translators: %d: grace days left. */
+				_n( '%d grace day left', '%d grace days left', $status['grace_days_left'], 'ab-security-shield' ),
+				$status['grace_days_left']
+			) . ')';
+		}
+		?>
+		<hr />
+		<h2><?php echo esc_html__( 'License status', 'ab-security-shield' ); ?></h2>
+		<?php if ( 'grace' === $status['state'] || 'expired' === $status['state'] || 'revoked' === $status['state'] ) : ?>
+			<div class="notice notice-warning"><p>
+				<?php
+				echo esc_html(
+					sprintf(
+						/* translators: %s: support email address. */
+						__( 'Your license needs attention. Security features keep working and paired hub sites stay connected; only adding hub sites beyond the Free limit is affected. To renew, contact %s.', 'ab-security-shield' ),
+						$email
+					)
+				);
+				?>
+			</p></div>
+		<?php endif; ?>
+		<table class="widefat striped" style="max-width:760px;">
+			<tbody>
+				<tr><th scope="row"><?php echo esc_html__( 'Tier', 'ab-security-shield' ); ?></th><td><?php echo esc_html( $tiers[ $status['tier'] ] ); ?></td></tr>
+				<tr><th scope="row"><?php echo esc_html__( 'Status', 'ab-security-shield' ); ?></th><td><?php echo esc_html( $state_labels[ $status['state'] ] ); ?></td></tr>
+				<tr><th scope="row"><?php echo esc_html__( 'Hub sites you may add', 'ab-security-shield' ); ?></th><td><?php echo esc_html( 0 === $status['sites_limit'] ? __( 'Unlimited', 'ab-security-shield' ) : (string) $status['sites_limit'] ); ?></td></tr>
+				<?php if ( '' !== $status['license_id'] ) : ?>
+					<tr><th scope="row"><?php echo esc_html__( 'License ID', 'ab-security-shield' ); ?></th><td><code><?php echo esc_html( $status['license_id'] ); ?></code></td></tr>
+					<tr><th scope="row"><?php echo esc_html__( 'Key ending', 'ab-security-shield' ); ?></th><td><code>…<?php echo esc_html( $status['last4'] ); ?></code></td></tr>
+					<tr><th scope="row"><?php echo esc_html__( 'Expiry', 'ab-security-shield' ); ?></th><td><?php echo esc_html( $expiry_text ); ?></td></tr>
+				<?php endif; ?>
+				<?php if ( $status['online_checked_at'] > 0 ) : ?>
+					<tr><th scope="row"><?php echo esc_html__( 'Last online check', 'ab-security-shield' ); ?></th><td><?php echo esc_html( wp_date( get_option( 'date_format', 'Y-m-d' ) . ' ' . get_option( 'time_format', 'H:i' ), $status['online_checked_at'] ) ); ?></td></tr>
+				<?php endif; ?>
+			</tbody>
+		</table>
+
+		<h3><?php echo esc_html__( 'Activate a license key', 'ab-security-shield' ); ?></h3>
+		<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
+			<input type="hidden" name="action" value="abss_license_activate" />
+			<?php wp_nonce_field( 'abss_license_activate' ); ?>
+			<p>
+				<label for="abss-license-key"><?php echo esc_html__( 'License key', 'ab-security-shield' ); ?></label><br />
+				<input type="text" id="abss-license-key" name="abss_license_key" class="regular-text" autocomplete="off" spellcheck="false" placeholder="ABSS-XXXX-XXXX-…" />
+			</p>
+			<?php submit_button( __( 'Activate license', 'ab-security-shield' ), 'primary', 'submit', false ); ?>
+			<p class="description"><?php echo esc_html__( 'The key is verified offline on this site and is never stored in full, shown again, logged or exported. Activating replaces any current license.', 'ab-security-shield' ); ?></p>
+		</form>
+
+		<?php if ( '' !== $status['license_id'] || 'free' !== $status['state'] ) : ?>
+			<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="margin-top:12px;">
+				<input type="hidden" name="action" value="abss_license_deactivate" />
+				<?php wp_nonce_field( 'abss_license_deactivate' ); ?>
+				<?php
+				submit_button(
+					__( 'Deactivate license', 'ab-security-shield' ),
+					'secondary abss-confirm',
+					'submit',
+					false,
+					array( 'data-confirm' => __( 'Deactivate this license? The site returns to Free limits; paired hub sites keep working and no security feature is switched off.', 'ab-security-shield' ) )
+				);
+				?>
+			</form>
+		<?php endif; ?>
+
+		<?php if ( (bool) Settings::get( 'license_online_enabled', false ) && '' !== $status['license_id'] ) : ?>
+			<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="margin-top:12px;">
+				<input type="hidden" name="action" value="abss_license_recheck" />
+				<?php wp_nonce_field( 'abss_license_recheck' ); ?>
+				<?php submit_button( __( 'Check online now', 'ab-security-shield' ), 'secondary', 'submit', false ); ?>
+			</form>
+		<?php endif; ?>
+
+		<p style="margin-top:16px;">
+			<a class="button" href="<?php echo esc_url( 'mailto:' . $email . '?subject=' . rawurlencode( __( 'AB Security Shield license', 'ab-security-shield' ) ) ); ?>"><?php echo esc_html__( 'Get a license / contact', 'ab-security-shield' ); ?></a>
+			<?php echo esc_html( $email ); ?>
+		</p>
+		<?php
 	}
 
 	/**

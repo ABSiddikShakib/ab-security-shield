@@ -10,6 +10,7 @@ namespace ABSecurityShield\Admin;
 
 use ABSecurityShield\ActivityLog;
 use ABSecurityShield\CentralManagement;
+use ABSecurityShield\License;
 use ABSecurityShield\Settings;
 use ABSecurityShield\SettingsTransfer;
 
@@ -633,6 +634,29 @@ class CentralPage {
 		<?php // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Ui helpers return fully escaped markup. ?>
 		<?php echo Ui::card_open( __( 'Add a client site', 'ab-security-shield' ) ); ?>
 		<p><?php echo esc_html__( 'On the client site set the role to Agent and generate a pairing code, then enter its URL and the code here. Remote sites must be public HTTPS.', 'ab-security-shield' ); ?></p>
+		<?php $license_status = ( new License() )->status(); ?>
+		<p class="description">
+			<?php
+			echo esc_html(
+				0 === $license_status['sites_limit']
+					? sprintf(
+						/* translators: 1: paired site count, 2: tier name. */
+						__( '%1$d site(s) paired. Your %2$s license allows unlimited hub sites.', 'ab-security-shield' ),
+						count( $sites ),
+						$license_status['tier']
+					)
+					: sprintf(
+						/* translators: 1: paired site count, 2: hub site limit, 3: tier name, 4: support email. */
+						__( '%1$d of %2$d hub sites used (%3$s tier). Sites already paired keep working above the limit; a license only raises how many you may add. Get a license / contact %4$s.', 'ab-security-shield' ),
+						count( $sites ),
+						$license_status['sites_limit'],
+						$license_status['tier'],
+						License::contact_email()
+					)
+			);
+			?>
+			<a href="<?php echo esc_url( SettingsPage::tab_url( 'license' ) ); ?>"><?php echo esc_html__( 'License settings', 'ab-security-shield' ); ?></a>
+		</p>
 		<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
 			<input type="hidden" name="action" value="abss_central_add_site" />
 			<?php wp_nonce_field( 'abss_central_add_site' ); ?>

@@ -211,6 +211,10 @@ class ActivityLog {
 			'setup_wizard_step'             => __( 'Setup wizard step applied', 'ab-security-shield' ),
 			'setup_wizard_completed'        => __( 'Setup wizard completed', 'ab-security-shield' ),
 			'setup_wizard_skipped'          => __( 'Setup wizard skipped', 'ab-security-shield' ),
+			'license_activated'             => __( 'License activated', 'ab-security-shield' ),
+			'license_deactivated'           => __( 'License deactivated', 'ab-security-shield' ),
+			'license_activation_failed'     => __( 'License activation failed', 'ab-security-shield' ),
+			'license_online_checked'        => __( 'Online license check completed', 'ab-security-shield' ),
 		);
 	}
 
@@ -330,6 +334,10 @@ class ActivityLog {
 				'setup_wizard_step',
 				'setup_wizard_completed',
 				'setup_wizard_skipped',
+				'license_activated',
+				'license_deactivated',
+				'license_activation_failed',
+				'license_online_checked',
 			);
 		}
 

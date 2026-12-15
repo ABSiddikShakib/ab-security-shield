@@ -97,7 +97,7 @@ $defaults = Settings::defaults();
 check( 'central role standalone default', 'standalone' === $defaults['central_role'] );
 check( 'private sites off default', false === $defaults['central_allow_private_sites'] );
 check( 'central alerts on default', true === $defaults['central_alerts_enabled'] );
-check( '135 settings keys', 135 === count( $defaults ) );
+check( '137 settings keys', 137 === count( $defaults ) );
 check( 'standalone: agent disabled', ! CentralManagement::agent_enabled() );
 check( 'standalone: hub disabled', ! CentralManagement::hub_enabled() );
 $central->register_routes();

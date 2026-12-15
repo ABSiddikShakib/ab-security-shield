@@ -161,8 +161,8 @@ foreach ( $GLOBALS['abss_test_hooks']['admin_init'] as $callback ) {
 
 check( 'setting registered for abss_settings', 'abss_settings' === $GLOBALS['abss_test_registered']['option'] );
 check( 'setting not exposed in REST', false === $GLOBALS['abss_test_registered']['args']['show_in_rest'] );
-check( 'ten sections registered', 10 === count( $GLOBALS['abss_test_sections'] ) );
-check( 'all 129 fields registered', 129 === count( $GLOBALS['abss_test_fields'] ) );
+check( 'eleven sections registered', 11 === count( $GLOBALS['abss_test_sections'] ) );
+check( 'all 131 fields registered', 131 === count( $GLOBALS['abss_test_fields'] ) );
 
 // --- Form sanitisation ----------------------------------------------------
 $page = new SettingsPage();
@@ -288,7 +288,7 @@ check( 'HSTS + xmlrpc mode + sensitive files shown', false !== strpos( $settings
 // Seven tabs in order, routing fallback, old section anchors map
 // to their new tab, sticky save bar + no-JS submit on every tab,
 // safe/risky hardening separation, masked secrets with Replace.
-check( 'seven settings tabs in order', array( 'waf', 'login-ip', 'bot', 'hardening', 'scans', 'two-factor', 'alerts' ) === array_keys( SettingsPage::tabs() ) );
+check( 'eight settings tabs in order', array( 'waf', 'login-ip', 'bot', 'hardening', 'scans', 'two-factor', 'alerts', 'license' ) === array_keys( SettingsPage::tabs() ) );
 check( 'settings tab labels', 'WAF & Rate Limiting' === SettingsPage::tabs()['waf'] && 'Alerts / Feeds / Logs' === SettingsPage::tabs()['alerts'] );
 check( 'unknown settings tab falls back to waf', 'waf' === SettingsPage::resolve_tab( 'bogus' ) && 'bot' === SettingsPage::resolve_tab( 'bot' ) );
 check( 'old section anchors map to tabs', false !== strpos( SettingsPage::url_for_section( 'ip_blocking' ), 'tab=login-ip' ) && false !== strpos( SettingsPage::url_for_section( 'ip_blocking' ), '#abss-section-ip_blocking' ) && false !== strpos( SettingsPage::url_for_section( 'backup' ), 'tab=scans' ) && false !== strpos( SettingsPage::url_for_section( 'log' ), 'tab=alerts' ) );
