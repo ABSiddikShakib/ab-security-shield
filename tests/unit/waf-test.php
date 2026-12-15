@@ -46,6 +46,11 @@ function waf_request( $overrides = array() ) {
 			'user_agent'         => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0 Safari/537.36',
 			'method'             => 'GET',
 			'ip'                 => '203.0.113.10',
+			// Simulated web request: the tests themselves run
+			// under the CLI SAPI, which is rate-limit exempt.
+			'remote_addr'        => '203.0.113.10',
+			'sapi'               => 'fpm-fcgi',
+			'wp_cli'             => false,
 			'logged_in'          => false,
 			'can_manage_options' => false,
 			'can_edit_posts'     => false,
@@ -947,7 +952,8 @@ check( 'regex CPU guard: backtrack limit restored', ini_get( 'pcre.backtrack_lim
 waf_unset_raw( 'waf_custom_rules' );
 
 // Rate limiting.
-$limiter = new WafRateLimit( static function () { return 1700000000; } );
+$web_context = array( 'sapi' => 'fpm-fcgi', 'wp_cli' => false, 'remote_addr' => '203.0.113.10' );
+$limiter     = new WafRateLimit( static function () { return 1700000000; }, $web_context );
 check( 'rate limit login default 30', 30 === $limiter->limit_for_group( 'login' ) );
 check( 'rate limit general off by default', 0 === $limiter->limit_for_group( 'general' ) );
 $last = null;
@@ -969,6 +975,80 @@ check( 'rate limit can be disabled', 0 === $limiter->limit_for_group( 'login' ) 
 waf_unset_raw( 'waf_rate_limit_per_minute' );
 waf_unset_raw( 'waf_rate_limit_enabled' );
 
+// Local recovery is never rate limited (QA issue 3): CLI for
+// every group, loopback HTTP for general only, and forwarded
+// headers can never grant loopback.
+$cli_limiter = new WafRateLimit(
+	static function () { return 1700000000; },
+	array( 'sapi' => 'cli', 'wp_cli' => false, 'remote_addr' => '' )
+);
+$last = null;
+for ( $i = 0; $i < 5; $i++ ) {
+	$last = $cli_limiter->check( '198.51.100.21', 'login', 2 );
+}
+check( 'rate limit CLI SAPI exempt even for login', true === $last['allowed'] && true === $last['exempt'] && 0 === $last['count'] );
+$wp_cli_limiter = new WafRateLimit(
+	static function () { return 1700000000; },
+	array( 'sapi' => 'fpm-fcgi', 'wp_cli' => true, 'remote_addr' => '203.0.113.10' )
+);
+check( 'rate limit WP_CLI constant exempt', true === $wp_cli_limiter->check( '198.51.100.22', 'general', 1 )['exempt'] );
+$loopback_limiter = new WafRateLimit(
+	static function () { return 1700000000; },
+	array( 'sapi' => 'fpm-fcgi', 'wp_cli' => false, 'remote_addr' => '127.0.0.1' )
+);
+$last = null;
+for ( $i = 0; $i < 5; $i++ ) {
+	$last = $loopback_limiter->check( '127.0.0.1', 'general', 2 );
+}
+check( 'rate limit loopback exempt for general', true === $last['allowed'] && true === $last['exempt'] && 0 === $last['count'] );
+$last = null;
+for ( $i = 0; $i < 3; $i++ ) {
+	$last = $loopback_limiter->check( '127.0.0.1', 'login', 2 );
+}
+check( 'rate limit loopback still counted for login', false === $last['allowed'] && false === $last['exempt'] );
+// Spoofed X-Forwarded-For: resolved IP claims loopback but
+// the direct connection (REMOTE_ADDR) is remote.
+$spoof_limiter = new WafRateLimit(
+	static function () { return 1700000000; },
+	array( 'sapi' => 'fpm-fcgi', 'wp_cli' => false, 'remote_addr' => '198.51.100.23' )
+);
+$last = null;
+for ( $i = 0; $i < 3; $i++ ) {
+	$last = $spoof_limiter->check( '127.0.0.1', 'general', 2 );
+}
+check( 'rate limit spoofed loopback header not exempt', false === $last['allowed'] && false === $last['exempt'] );
+// Local reverse proxy forwarding a real visitor: REMOTE_ADDR
+// is loopback but the resolved visitor IP is public.
+$last = null;
+for ( $i = 0; $i < 3; $i++ ) {
+	$last = $loopback_limiter->check( '198.51.100.24', 'general', 2 );
+}
+check( 'rate limit proxied public visitor not exempt', false === $last['allowed'] && false === $last['exempt'] );
+$cli_server_limiter = new WafRateLimit(
+	static function () { return 1700000000; },
+	array( 'sapi' => 'cli-server', 'wp_cli' => false, 'remote_addr' => '198.51.100.25' )
+);
+check( 'rate limit cli-server SAPI not exempt', false === $cli_server_limiter->check( '198.51.100.25', 'general', 1 )['exempt'] );
+
+// Same exemption through inspect() with a low general limit:
+// loopback and CLI pass repeatedly, a remote visitor hits.
+waf_set_raw( 'waf_rate_limit_per_minute', 1 );
+$loopback_request = waf_request( array( 'ip' => '127.0.0.1', 'remote_addr' => '127.0.0.1' ) );
+check(
+	'inspect loopback general never rate limited',
+	null === $waf->inspect( $loopback_request ) && null === $waf->inspect( $loopback_request )
+);
+$cli_request = waf_request( array( 'ip' => '198.51.100.26', 'remote_addr' => '', 'sapi' => 'cli' ) );
+check(
+	'inspect CLI never rate limited',
+	null === $waf->inspect( $cli_request ) && null === $waf->inspect( $cli_request )
+);
+$remote_request = waf_request( array( 'ip' => '198.51.100.27', 'remote_addr' => '198.51.100.27' ) );
+$waf->inspect( $remote_request );
+$hit = $waf->inspect( $remote_request );
+check( 'inspect remote general still rate limited', null !== $hit && 'waf_rate_limit' === $hit['rule'] );
+waf_unset_raw( 'waf_rate_limit_per_minute' );
+
 // Learning mode + exclusions.
 delete_option( Waf::LEARNING_OPTION );
 waf_set_raw( 'waf_mode', 'learning' );
@@ -989,6 +1069,59 @@ check(
 	'exclusion does not cover other params',
 	null !== $waf->evaluate( waf_request( array( 'uri' => '/search/', 'get' => array( 'other' => '<script>x</script>' ) ) ) )
 );
+// Narrow exclusion must also work for GET, where the payload
+// is in the query string (QA issue 2): the URI-level scan
+// used to hit with param '' before the GET scan could apply
+// the path+param+rule exclusion, unlike POST.
+check(
+	'GET exclusion honoured for exact path+param+rule',
+	null === $waf->evaluate( waf_request( array(
+		'uri' => '/search/?q=%3Cscript%3Ex%3C%2Fscript%3E',
+		'get' => array( 'q' => '<script>x</script>' ),
+	) ) )
+);
+check(
+	'GET exclusion honoured for array param',
+	null === $waf->evaluate( waf_request( array(
+		'uri' => '/search/?q%5B%5D=%3Cscript%3Ex%3C%2Fscript%3E',
+		'get' => array( 'q' => array( '<script>x</script>' ) ),
+	) ) )
+);
+$hit = $waf->evaluate( waf_request( array(
+	'uri' => '/search/?q=%3Cscript%3Ex%3C%2Fscript%3E&other=%3Cscript%3Ey%3C%2Fscript%3E',
+	'get' => array( 'q' => '<script>x</script>', 'other' => '<script>y</script>' ),
+) ) );
+check( 'GET exclusion does not cover neighbouring param', null !== $hit && 'xss_script_tag' === $hit['rule'] );
+$hit = $waf->evaluate( waf_request( array(
+	'uri' => '/search/?q=javascript%3Aalert(1)',
+	'get' => array( 'q' => 'javascript:alert(1)' ),
+) ) );
+check( 'GET exclusion does not cover neighbouring rule', null !== $hit && 'xss_javascript_uri' === $hit['rule'] );
+$hit = $waf->evaluate( waf_request( array(
+	'uri' => '/search/?q=%3Cscript%3Ex%3C%2Fscript%3E+javascript%3Aalert(1)',
+	'get' => array( 'q' => '<script>x</script> javascript:alert(1)' ),
+) ) );
+check(
+	'GET exclusion does not hide second rule in same param',
+	null !== $hit && 'xss_javascript_uri' === $hit['rule'] && 'q' === $hit['param']
+);
+$hit = $waf->evaluate( waf_request( array(
+	'uri' => '/other/?q=%3Cscript%3Ex%3C%2Fscript%3E',
+	'get' => array( 'q' => '<script>x</script>' ),
+) ) );
+check( 'GET exclusion does not cover neighbouring path', null !== $hit && 'xss_script_tag' === $hit['rule'] );
+$hit = $waf->evaluate( waf_request( array(
+	'uri' => '/search/?q=%3Cscript%3Ex%3C%2Fscript%3E&q=clean',
+	'get' => array( 'q' => 'clean' ),
+) ) );
+check( 'GET exclusion does not hide duplicate-param pollution', null !== $hit && 'waf_param_pollution' === $hit['rule'] );
+$hit = $waf->evaluate( waf_request( array(
+	'uri'    => '/search/?q=%3Cscript%3Ex%3C%2Fscript%3E',
+	'method' => 'POST',
+	'get'    => array( 'q' => '<script>x</script>' ),
+	'post'   => array( 'other' => '<script>y</script>' ),
+) ) );
+check( 'GET exclusion does not cover POST body attack', null !== $hit && 'post' === $hit['source'] );
 check( 'all-empty exclusion rejected', null === Waf::sanitize_exclusion( array() ) );
 $GLOBALS['abss_test_can'] = false;
 check( 'exclusion add requires manage_options', false === Waf::add_exclusion( array( 'path' => '/x/' ) ) );

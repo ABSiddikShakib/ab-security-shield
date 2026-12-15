@@ -1169,8 +1169,18 @@ class CentralManagement {
 		$watchdog  = get_option( IntegrityWatchdog::STATE_OPTION, array() );
 		$watchdog  = is_array( $watchdog ) ? $watchdog : array();
 
-		$malware_counts = MalwareScan::effective_counts(
-			isset( $malware['counts'] ) && is_array( $malware['counts'] ) ? $malware['counts'] : array()
+		// Raw counts plus a marker: 'high' here excludes the
+		// checksum_modified/checksum_unexpected subsets, and
+		// every consumer (compute_health(), the hub's status
+		// sanitiser) folds them in via
+		// MalwareScan::effective_counts() exactly once.
+		// Agents up to 2.4.2 sent 'high' already effective
+		// with no marker, so unmarked counts are taken as
+		// effective and never folded a second time.
+		$malware_counts = array_merge(
+			MalwareScan::empty_counts(),
+			isset( $malware['counts'] ) && is_array( $malware['counts'] ) ? $malware['counts'] : array(),
+			array( 'high_excludes_checksum' => 1 )
 		);
 
 		$payload = array(
@@ -1390,6 +1400,26 @@ class CentralManagement {
 	}
 
 	/**
+	 * Malware counts with checksum findings folded into
+	 * 'high', exactly once. Current agents send raw counts
+	 * marked high_excludes_checksum; agents up to 2.4.2 sent
+	 * 'high' already effective with no marker, and folding
+	 * those again would double-count checksum findings in
+	 * hub health and hub views. The marker is stripped so
+	 * stored/displayed counts are plain effective counts.
+	 *
+	 * @param array<string,mixed> $counts Raw or legacy counts.
+	 * @return array<string,mixed>
+	 */
+	private static function effective_malware_counts( array $counts ) {
+		if ( empty( $counts['high_excludes_checksum'] ) ) {
+			return $counts;
+		}
+		unset( $counts['high_excludes_checksum'] );
+		return MalwareScan::effective_counts( $counts );
+	}
+
+	/**
 	 * Compute a health verdict from a status payload.
 	 * Pure helper shared by agent and hub (the hub passes
 	 * its own version to flag outdated agents).
@@ -1404,8 +1434,10 @@ class CentralManagement {
 		$critical = false;
 		$warning  = false;
 
-		$malware = isset( $status['malware_scan']['counts'] ) && is_array( $status['malware_scan']['counts'] )
-			? $status['malware_scan']['counts'] : array();
+		$malware = self::effective_malware_counts(
+			isset( $status['malware_scan']['counts'] ) && is_array( $status['malware_scan']['counts'] )
+				? $status['malware_scan']['counts'] : array()
+		);
 		if ( ! empty( $malware['critical'] ) ) {
 			$critical  = true;
 			$reasons[] = 'malware_critical';
@@ -2323,14 +2355,21 @@ class CentralManagement {
 		$text     = static function ( $value, $max = 191 ) {
 			return is_string( $value ) ? substr( sanitize_text_field( $value ), 0, $max ) : '';
 		};
-		$scan     = static function ( $value ) use ( $text ) {
-			$value = is_array( $value ) ? $value : array();
+		$scan     = static function ( $value, $is_malware = false ) use ( $text ) {
+			$value  = is_array( $value ) ? $value : array();
+			$counts = self::int_counts( isset( $value['counts'] ) ? $value['counts'] : array() );
+			if ( $is_malware ) {
+				// Stored hub counts are always effective
+				// ('high' includes checksum findings), so
+				// every hub view can read them directly.
+				$counts = self::int_counts( self::effective_malware_counts( $counts ) );
+			}
 			return array(
 				'status'        => $text( isset( $value['status'] ) ? $value['status'] : '', 32 ),
 				'finished_at'   => isset( $value['finished_at'] ) ? max( 0, (int) $value['finished_at'] ) : 0,
 				'last_run'      => isset( $value['last_run'] ) ? max( 0, (int) $value['last_run'] ) : 0,
 				'checked_files' => isset( $value['checked_files'] ) ? max( 0, (int) $value['checked_files'] ) : 0,
-				'counts'        => self::int_counts( isset( $value['counts'] ) ? $value['counts'] : array() ),
+				'counts'        => $counts,
 			);
 		};
 		$watchdog = isset( $data['watchdog'] ) && is_array( $data['watchdog'] ) ? $data['watchdog'] : array();
@@ -2346,7 +2385,7 @@ class CentralManagement {
 			'waf_enabled'       => ! empty( $data['waf_enabled'] ),
 			'waf_mode'          => in_array( isset( $data['waf_mode'] ) ? $data['waf_mode'] : '', array( 'monitor', 'learning', 'block' ), true )
 				? (string) $data['waf_mode'] : 'monitor',
-			'malware_scan'      => $scan( isset( $data['malware_scan'] ) ? $data['malware_scan'] : array() ),
+			'malware_scan'      => $scan( isset( $data['malware_scan'] ) ? $data['malware_scan'] : array(), true ),
 			'file_integrity'    => $scan( isset( $data['file_integrity'] ) ? $data['file_integrity'] : array() ),
 			'vulnerabilities'   => $scan( isset( $data['vulnerabilities'] ) ? $data['vulnerabilities'] : array() ),
 			'auto_update'       => array(

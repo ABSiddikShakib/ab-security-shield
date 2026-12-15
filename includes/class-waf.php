@@ -798,8 +798,11 @@ class Waf {
 	 *
 	 * Administrators (unless waf_inspect_admins) and
 	 * allowlisted IPs are exempt, matching rule evaluation.
-	 * Login/XML-RPC limits count POST only; REST/general
-	 * limits exist only when the owner configured them.
+	 * CLI processes are exempt for every group and loopback
+	 * HTTP for the general group, so local recovery cannot
+	 * 429 itself (see WafRateLimit). Login/XML-RPC limits
+	 * count POST only; REST/general limits exist only when
+	 * the owner configured them.
 	 *
 	 * @param array<string,mixed> $request Request data.
 	 * @return array<string,string>|null
@@ -839,8 +842,28 @@ class Waf {
 			return null;
 		}
 
-		$ip     = isset( $request['ip'] ) && is_string( $request['ip'] ) ? $request['ip'] : '';
-		$result = ( new WafRateLimit( $this->clock ) )->check( $ip, $group );
+		$ip = isset( $request['ip'] ) && is_string( $request['ip'] ) ? $request['ip'] : '';
+
+		// Local-recovery context (CLI SAPI / WP-CLI / direct
+		// REMOTE_ADDR) for WafRateLimit's exemption. Taken
+		// from the request array when present (build_request()
+		// fills it from the real process; tests inject it);
+		// absent keys mean "read the real process". The
+		// remote address is the direct connection only —
+		// forwarded headers are never consulted for this.
+		$context = null;
+		if ( array_key_exists( 'sapi', $request )
+			|| array_key_exists( 'wp_cli', $request )
+			|| array_key_exists( 'remote_addr', $request ) ) {
+			$context = array(
+				'sapi'        => isset( $request['sapi'] ) && is_string( $request['sapi'] ) ? $request['sapi'] : '',
+				'wp_cli'      => ! empty( $request['wp_cli'] ),
+				'remote_addr' => isset( $request['remote_addr'] ) && is_string( $request['remote_addr'] )
+					? $request['remote_addr'] : '',
+			);
+		}
+
+		$result = ( new WafRateLimit( $this->clock, $context ) )->check( $ip, $group );
 
 		if ( $result['allowed'] ) {
 			return null;
@@ -1078,9 +1101,21 @@ class Waf {
 			$hit = $this->match_custom_rules( self::normalize( $uri_to_scan ), $path, '' );
 		}
 		if ( null !== $hit ) {
-			$hit['source'] = 'uri';
-			$hit['param']  = isset( $hit['param'] ) ? $hit['param'] : '';
-			return $hit;
+			// A narrow path+param+rule exclusion cannot be
+			// seen by this URI-level scan (param ''), so a
+			// GET payload in the excluded parameter would
+			// hit here before the per-parameter GET scan
+			// ever runs — unlike POST, where the body scan
+			// has the parameter context. Give the exclusion
+			// a chance to prove the hit is solely the
+			// excluded parameter (see the helper); anything
+			// else still returns the hit.
+			$hit = $this->uri_hit_after_param_exclusions( $hit, $uri_to_scan, $path, $body_categories );
+			if ( null !== $hit ) {
+				$hit['source'] = 'uri';
+				$hit['param']  = isset( $hit['param'] ) ? $hit['param'] : '';
+				return $hit;
+			}
 		}
 
 		// Uploaded file parts in the request itself: file
@@ -2133,8 +2168,9 @@ class Waf {
 
 		$hit = null;
 		foreach ( $rules as $index => $rule ) {
-			$rule_id = isset( $rule['rule_id'] ) ? $rule['rule_id'] : 'custom_' . ( $index + 1 );
-			if ( in_array( $rule_id, $this->excluded_rule_ids( $path, $param ), true ) ) {
+			$rule_id  = isset( $rule['rule_id'] ) ? $rule['rule_id'] : 'custom_' . ( $index + 1 );
+			$excluded = $this->excluded_rule_ids( $path, $param );
+			if ( in_array( '*', $excluded, true ) || in_array( $rule_id, $excluded, true ) ) {
 				continue;
 			}
 			if ( 1 === preg_match( '#' . $rule['pattern'] . '#i', $text ) ) {
@@ -2335,14 +2371,8 @@ class Waf {
 		$ids = array();
 
 		foreach ( self::exclusions() as $exclusion ) {
-			if ( '' !== $exclusion['path'] ) {
-				$pattern = $exclusion['path'];
-				$matches = '*' === substr( $pattern, -1 )
-					? 0 === strpos( $path, substr( $pattern, 0, -1 ) )
-					: $path === $pattern;
-				if ( ! $matches ) {
-					continue;
-				}
+			if ( ! self::exclusion_path_matches( $exclusion['path'], $path ) ) {
+				continue;
 			}
 			if ( '' !== $exclusion['param'] && $exclusion['param'] !== $param ) {
 				continue;
@@ -2351,6 +2381,193 @@ class Waf {
 		}
 
 		return $ids;
+	}
+
+	/**
+	 * Whether an exclusion path matches a request path:
+	 * empty matches any path, a trailing * is a prefix,
+	 * anything else is exact.
+	 *
+	 * @param string $pattern Exclusion path (may be empty).
+	 * @param string $path    Lowercased request path.
+	 * @return bool
+	 */
+	private static function exclusion_path_matches( $pattern, $path ) {
+		if ( '' === $pattern ) {
+			return true;
+		}
+
+		return '*' === substr( $pattern, -1 )
+			? 0 === strpos( $path, substr( $pattern, 0, -1 ) )
+			: $path === $pattern;
+	}
+
+	/**
+	 * URI-level hit after applying narrow param exclusions,
+	 * or null when the hit is solely the excluded parameter.
+	 *
+	 * The URI scan has no parameter context, so without this
+	 * a path+param+rule exclusion could never work for GET:
+	 * the query string hits at URI level before the
+	 * per-parameter GET scan runs. Relief is deliberately
+	 * narrow and fail-closed. It applies only when an
+	 * administrator exclusion names this exact path, a
+	 * non-empty parameter, and this exact rule (or no rule,
+	 * meaning every rule for that parameter), and then only
+	 * when both re-scans are clean:
+	 *
+	 * - the URI with exactly that parameter's query pairs
+	 *   removed (a neighbouring parameter, the path itself,
+	 *   or any other residual payload still hits), and
+	 * - each removed pair on its own, scanned with that
+	 *   parameter's exclusions (a different rule hiding in
+	 *   the same parameter — including in a duplicate pair
+	 *   PHP would collapse, or a sensitive field the leaf
+	 *   scan skips — still hits), and
+	 * - at least one removed pair matching the hit rule on
+	 *   its own, proving attribution (a pattern spanning
+	 *   the excluded pair and a neighbour, e.g. a custom
+	 *   rule with .*, is not relieved).
+	 *
+	 * When relief applies the caller falls through to the
+	 * normal per-parameter scans, which re-check the
+	 * parameter with its exclusions exactly as for POST.
+	 * Query-pair names are compared the way PHP exposes
+	 * them in $_GET (URL-decoded, base name before any
+	 * [..], dots/spaces folded to underscores), so the
+	 * parameter relieved here is the same parameter the
+	 * GET scan will see; any other spelling fails closed.
+	 *
+	 * @param array<string,string> $hit        URI-level hit.
+	 * @param string               $uri        URI text that was scanned.
+	 * @param string               $path       Lowercased request path.
+	 * @param string[]             $categories Enabled categories.
+	 * @return array<string,string>|null Hit to return, or null for relief.
+	 */
+	private function uri_hit_after_param_exclusions( array $hit, $uri, $path, array $categories ) {
+		$candidates = array();
+		foreach ( self::exclusions() as $exclusion ) {
+			if ( '' === $exclusion['param']
+				|| ( '' !== $exclusion['rule'] && $exclusion['rule'] !== $hit['rule'] )
+				|| ! self::exclusion_path_matches( $exclusion['path'], $path ) ) {
+				continue;
+			}
+			$candidates[] = $exclusion['param'];
+		}
+
+		if ( empty( $candidates ) ) {
+			return $hit;
+		}
+
+		$fragment = '';
+		$hash_pos = strpos( $uri, '#' );
+		if ( false !== $hash_pos ) {
+			$fragment = substr( $uri, $hash_pos );
+			$uri      = substr( $uri, 0, $hash_pos );
+		}
+
+		$query_pos = strpos( $uri, '?' );
+		if ( false === $query_pos ) {
+			return $hit;
+		}
+
+		$kept    = array();
+		$removed = array();
+		foreach ( explode( '&', substr( $uri, $query_pos + 1 ) ) as $pair ) {
+			$param = self::query_pair_param( $pair );
+			if ( in_array( $param, $candidates, true ) ) {
+				$removed[] = array(
+					'pair'  => $pair,
+					'param' => $param,
+				);
+			} else {
+				$kept[] = $pair;
+			}
+		}
+
+		if ( empty( $removed ) ) {
+			return $hit;
+		}
+
+		$residual     = substr( $uri, 0, $query_pos )
+			. ( empty( $kept ) ? '' : '?' . implode( '&', $kept ) )
+			. $fragment;
+		$residual_hit = self::match_rules(
+			self::normalize( $residual ),
+			$categories,
+			$this->excluded_rule_ids( $path, '' )
+		);
+		if ( null === $residual_hit ) {
+			$residual_hit = $this->match_custom_rules( self::normalize( $residual ), $path, '' );
+		}
+		if ( null !== $residual_hit ) {
+			return $residual_hit;
+		}
+
+		$attributed = false;
+		foreach ( $removed as $entry ) {
+			$normalized = self::normalize( $entry['pair'] );
+			$pair_hit   = self::match_rules(
+				$normalized,
+				$categories,
+				$this->excluded_rule_ids( $path, $entry['param'] )
+			);
+			if ( null === $pair_hit ) {
+				$pair_hit = $this->match_custom_rules(
+					$normalized,
+					$path,
+					$entry['param']
+				);
+			}
+			if ( null !== $pair_hit ) {
+				$pair_hit['param'] = $entry['param'];
+				return $pair_hit;
+			}
+
+			// Attribution: the pair alone, without this
+			// exclusion, must match the hit rule. Anything
+			// else (a match spanning pairs, or formed with
+			// the path) fails closed with the original hit.
+			if ( 'custom' === $hit['category'] ) {
+				$alone = $this->match_custom_rules( $normalized, $path, '' );
+			} else {
+				$alone = self::match_rules(
+					$normalized,
+					$categories,
+					array_values(
+						array_diff(
+							$this->excluded_rule_ids( $path, $entry['param'] ),
+							array( $hit['rule'], '*' )
+						)
+					)
+				);
+			}
+			if ( null !== $alone && $alone['rule'] === $hit['rule'] ) {
+				$attributed = true;
+			}
+		}
+
+		return $attributed ? null : $hit;
+	}
+
+	/**
+	 * Parameter name of one query pair as PHP exposes it in
+	 * $_GET: URL-decoded, base name before any [..] array
+	 * syntax, dots and spaces folded to underscores.
+	 *
+	 * @param string $pair One name=value query pair.
+	 * @return string
+	 */
+	private static function query_pair_param( $pair ) {
+		$eq   = strpos( $pair, '=' );
+		$name = urldecode( false === $eq ? $pair : substr( $pair, 0, $eq ) );
+
+		$bracket = strpos( $name, '[' );
+		if ( false !== $bracket ) {
+			$name = substr( $name, 0, $bracket );
+		}
+
+		return str_replace( array( '.', ' ' ), '_', $name );
 	}
 
 	/**
@@ -3292,6 +3509,14 @@ class Waf {
 			'user_agent'         => isset( $_SERVER['HTTP_USER_AGENT'] ) ? substr( (string) wp_unslash( $_SERVER['HTTP_USER_AGENT'] ), 0, 512 ) : '',
 			'method'             => $method,
 			'ip'                 => LoginProtection::current_ip(),
+			// Direct connection only, for the rate-limit
+			// loopback exemption: never a forwarded header,
+			// so a remote attacker cannot spoof loopback.
+			// phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Compared exactly to 127.0.0.1/::1 in WafRateLimit; never output or stored.
+			'remote_addr'        => isset( $_SERVER['REMOTE_ADDR'] ) && is_string( $_SERVER['REMOTE_ADDR'] )
+				? trim( wp_unslash( $_SERVER['REMOTE_ADDR'] ) ) : '', // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- See above.
+			'sapi'               => (string) php_sapi_name(),
+			'wp_cli'             => defined( 'WP_CLI' ) && WP_CLI,
 			'logged_in'          => $logged_in,
 			'can_manage_options' => $logged_in && current_user_can( 'manage_options' ),
 			'can_edit_posts'     => $logged_in && current_user_can( 'edit_posts' ),
@@ -3774,7 +3999,10 @@ class Waf {
 	 * @return array<string,string>|null
 	 */
 	private static function match_rules( $text, array $categories, array $excluded_rule_ids = array() ) {
-		if ( '' === $text ) {
+		// '*' is excluded_rule_ids() for an exclusion with no
+		// rule named: every rule is excluded in that context
+		// (is_excluded() already honours it for other hits).
+		if ( '' === $text || in_array( '*', $excluded_rule_ids, true ) ) {
 			return null;
 		}
 

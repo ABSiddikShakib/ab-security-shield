@@ -235,7 +235,7 @@ class AdminMenu {
 	 * Tab groups: group key => page slug + tab key => label.
 	 * The first tab of each group is its default. Dashboard,
 	 * Activity Log and Central are single screens and keep
-	 * their existing slugs; Settings has its own seven tabs
+	 * their existing slugs; Settings has its own eight tabs
 	 * (SettingsPage::tabs()); Database &
 	 * Recovery reuses the Database slug with Backup as a tab.
 	 *

@@ -76,6 +76,28 @@ check( 'wizard page registered', in_array( 'ab-security-shield-setup', $slugs, t
 check( 'wizard handler registered', isset( $GLOBALS['abss_test_hooks']['admin_post_abss_setup_wizard'] ) );
 check( 'wizard dismiss handler registered', isset( $GLOBALS['abss_test_hooks']['admin_post_abss_setup_wizard_dismiss'] ) );
 
+// Hidden submenu (null parent): core cannot resolve the
+// page title, so the wizard sets the global $title on
+// admin_init — no empty <title>, no strip_tags(null)
+// deprecation in admin-header.php. Other pages untouched.
+$title_hook_registered = false;
+foreach ( $GLOBALS['abss_test_hooks']['admin_init'] as $callback ) {
+	if ( is_array( $callback ) && isset( $callback[1] ) && 'set_page_title' === $callback[1] ) {
+		$title_hook_registered = true;
+	}
+}
+check( 'wizard title hook registered on admin_init', $title_hook_registered );
+$GLOBALS['title'] = null;
+$_GET['page']     = 'ab-security-shield-setup';
+( new SetupWizardPage() )->set_page_title();
+check( 'wizard page title is a non-empty string', is_string( $GLOBALS['title'] ) && '' !== trim( strip_tags( $GLOBALS['title'] ) ) );
+check( 'wizard page title names the wizard', false !== strpos( $GLOBALS['title'], 'Setup Wizard' ) );
+$GLOBALS['title'] = 'Existing Title';
+$_GET['page']     = 'ab-security-shield';
+( new SetupWizardPage() )->set_page_title();
+check( 'non-wizard page title untouched', 'Existing Title' === $GLOBALS['title'] );
+unset( $_GET['page'], $GLOBALS['title'] );
+
 // --- Presets -------------------------------------------------------------
 Settings::ensure_defaults();
 Settings::update(

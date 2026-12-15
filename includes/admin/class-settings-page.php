@@ -1,6 +1,6 @@
 <?php
 /**
- * Settings page (v2.4.0: seven tabs), built on the
+ * Settings page (v2.4.0: eight tabs), built on the
  * WordPress Settings API. Each tab form posts only its own
  * fields plus a server-known scope ID (SettingsForm);
  * sanitize_settings() merges them over the stored settings,
@@ -306,7 +306,7 @@ class SettingsPage {
 	}
 
 	/**
-	 * Settings tabs (v2.4.0): tab key => label. Seven tabs
+	 * Settings tabs (v2.4.0): tab key => label. Eight tabs
 	 * replace the single scroll; each tab is its own scoped
 	 * form (SettingsForm) merged server-side over the stored
 	 * settings, so saving one tab cannot lose another tab's
@@ -511,7 +511,7 @@ class SettingsPage {
 	}
 
 	/**
-	 * Render the settings page: seven tabs (?tab=), each its
+	 * Render the settings page: eight tabs (?tab=), each its
 	 * own scoped form via SettingsForm (only this tab's
 	 * fields are posted; secrets blank = keep). The save
 	 * merges over the stored settings, so saving one tab

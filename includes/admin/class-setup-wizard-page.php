@@ -36,7 +36,35 @@ class SetupWizardPage {
 	 */
 	public function register() {
 		add_action( 'admin_init', array( $this, 'maybe_redirect_fresh_install' ) );
+		add_action( 'admin_init', array( $this, 'set_page_title' ) );
 		add_action( 'admin_notices', array( $this, 'render_banner' ) );
+	}
+
+	/**
+	 * Give the hidden wizard screen a real document title.
+	 *
+	 * The wizard is registered as a hidden submenu (null
+	 * parent), so WordPress cannot resolve its page title
+	 * from the menu: get_admin_page_title() returns null,
+	 * the <title> is empty and admin-header.php passes
+	 * null to strip_tags() (PHP 8.1+ deprecation on every
+	 * wizard load). Core returns a non-empty global $title
+	 * as-is, so set it here on admin_init — after the menu
+	 * is built, before the header renders. Only the wizard
+	 * screen is touched; every other page keeps the title
+	 * core resolves from its menu entry.
+	 *
+	 * @return void
+	 */
+	public function set_page_title() {
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only page check; value only compared.
+		$page = isset( $_GET['page'] ) ? sanitize_text_field( wp_unslash( $_GET['page'] ) ) : '';
+		if ( self::SLUG !== $page ) {
+			return;
+		}
+		global $title;
+		// phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- Deliberate: core returns a non-empty $title as the page title, and the hidden wizard submenu gives it no other way to resolve one.
+		$title = __( 'Setup Wizard', 'ab-security-shield' );
 	}
 
 	/**

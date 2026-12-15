@@ -4,7 +4,7 @@ Tags: security, firewall, waf, login protection, hardening
 Requires at least: 6.5
 Tested up to: 7.2
 Requires PHP: 8.1
-Stable tag: 2.4.2
+Stable tag: 2.4.3
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -135,7 +135,7 @@ Open Security Shield > Database & Recovery > Backup / restore to create a manual
 
 = How do I upgrade to 2.4.0, and how do I roll back? =
 
-Back up files and database first, then update the plugin zip as usual. 2.4.0 is an admin redesign only: eight menus with in-page tabs and Settings split into seven tabs. No settings, handlers or defaults change and no migration runs; saving one settings tab preserves every other tab (including secrets and WAF exclusions), and old page bookmarks/settings-section links redirect to the new page/tab. To roll back, restore the 2.3.9 plugin folder/zip from your backup; settings are read unchanged by the older version.
+Back up files and database first, then update the plugin zip as usual. 2.4.0 is an admin redesign only: eight menus with in-page tabs and Settings split into eight tabs. No settings, handlers or defaults change and no migration runs; saving one settings tab preserves every other tab (including secrets and WAF exclusions), and old page bookmarks/settings-section links redirect to the new page/tab. To roll back, restore the 2.3.9 plugin folder/zip from your backup; settings are read unchanged by the older version.
 
 = How does licensing work? What is locked without a key? =
 
@@ -169,6 +169,9 @@ Optional online license check (off by default; only if the owner enables it and 
 
 == Upgrade Notice ==
 
+= 2.4.3 =
+QA fixes: no more malware false positives on SQLite installs; narrow WAF exclusions work for GET; WP-CLI/loopback no longer rate-limited; faster vulnerability checks; consistent finding counts. Settings preserved.
+
 = 2.4.2 =
 Security/UX fixes: profile 2FA forms no longer nest inside the core profile form; settings tab saves can no longer be truncated into disabling protections; cross-user 2FA resets need password step-up + confirmation; backup restore refuses sibling-install tables. Update recommended.
 
@@ -176,7 +179,7 @@ Security/UX fixes: profile 2FA forms no longer nest inside the core profile form
 New offline-signed license tiers (Free/Pro/Agency). Every security feature stays free; a key only raises the central hub site limit (Free 3, Pro 25, Agency unlimited), existing paired sites are grandfathered, and expiry has a 14-day grace period. Settings and functionality preserved.
 
 = 2.4.0 =
-Admin redesign: eight menus with tabs and Settings split into seven tabs (saving one preserves the others; secrets masked). Presentation only — settings, handlers and defaults unchanged; old bookmarks redirect.
+Admin redesign: eight menus with tabs and Settings split into eight tabs (saving one preserves the others; secrets masked). Presentation only — settings, handlers and defaults unchanged; old bookmarks redirect.
 
 = 2.3.9 =
 Guided setup wizard with site-type presets, skip-any-step flow and a dashboard suggested-next-steps checklist. Existing installs get a dismissible banner once; settings preserved.
@@ -209,6 +212,11 @@ Adds bot protection / CAPTCHA for login, registration, lost-password, comment an
 Atomic rate limits, signed rule/threat feeds (off, no built-in endpoint), watchdog, TOTP replay table, passkeys as 2FA after password. Back up first; new tables are created automatically, settings preserved.
 
 == Changelog ==
+
+= 2.4.3 =
+* Fixed: malware scan no longer flags SQLite-integration files (database directory, upgrade/index.php) or Akismet/SQLite-driver code on clean installs; finding counts include checksum-modified files in every view, so hub health clears on a clean scan.
+* Fixed: narrow WAF exclusions (path + parameter + rule) now apply to GET requests as they do to POST, with exact matching — neighbouring parameters/rules still block. WP-CLI is exempt from rate limits and loopback HTTP is exempt from the general limit (login/XML-RPC/REST limits still apply), so local recovery cannot 429.
+* Fixed: setup wizard page title/deprecation; vulnerability checks use a shorter timeout and overall budget, deferring the rest honestly instead of running for minutes; plugin activation/deactivation are activity-logged.
 
 = 2.4.2 =
 * Fixed: two-factor/passkey controls on the profile screen no longer nest inside the core profile form (buttons could submit the wrong form); the section renders after Update Profile.

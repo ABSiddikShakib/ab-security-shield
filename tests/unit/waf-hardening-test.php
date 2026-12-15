@@ -81,6 +81,11 @@ function waf_request( $overrides = array() ) {
 			'user_agent'         => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0 Safari/537.36',
 			'method'             => 'GET',
 			'ip'                 => '203.0.113.10',
+			// Simulated web request: the tests themselves run
+			// under the CLI SAPI, which is rate-limit exempt.
+			'remote_addr'        => '203.0.113.10',
+			'sapi'               => 'fpm-fcgi',
+			'wp_cli'             => false,
 			'logged_in'          => false,
 			'can_manage_options' => false,
 			'can_edit_posts'     => false,
@@ -156,7 +161,8 @@ WafRateLimit::ensure_table_if_needed();
 check( 'rate-limit table creation is migration-safe no-op when current', $dbdelta_count === count( $GLOBALS['abss_test_dbdelta'] ) );
 
 reset_rate_table();
-$limiter = new WafRateLimit( $clock );
+$web_context = array( 'sapi' => 'fpm-fcgi', 'wp_cli' => false, 'remote_addr' => '203.0.113.10' );
+$limiter     = new WafRateLimit( $clock, $web_context );
 $first   = $limiter->check( '203.0.113.10', 'login', 2 );
 $second  = $limiter->check( '203.0.113.10', 'login', 2 );
 $third   = $limiter->check( '203.0.113.10', 'login', 2 );
@@ -168,7 +174,7 @@ $rows_json = (string) json_encode( $GLOBALS['wpdb']->tables['wp_abss_rate_limits
 check( 'rate-limit rows store hashed keys, never raw IP', false === strpos( $rows_json, '203.0.113.10' ) && 1 === preg_match( '/[a-f0-9]{64}/', $rows_json ) );
 
 $now += 61;
-check( 'rate-limit window rolls over', 1 === ( new WafRateLimit( $clock ) )->check( '203.0.113.10', 'login', 2 )['count'] );
+check( 'rate-limit window rolls over', 1 === ( new WafRateLimit( $clock, $web_context ) )->check( '203.0.113.10', 'login', 2 )['count'] );
 $now -= 61;
 
 // Concurrency simulation: a competing first request wins
@@ -230,6 +236,106 @@ reset_settings(
 ( new WafRateLimit( $clock ) )->register();
 check( 'cleanup cron cleared when rate limiting and coverage off', false === wp_next_scheduled( WafRateLimit::CLEANUP_CRON_HOOK ) );
 reset_settings();
+
+// Local-recovery exemption (QA issue 3): CLI exempt for every
+// group; loopback HTTP exempt for general only, granted by
+// REMOTE_ADDR alone (never forwarded headers) and only when
+// the resolved visitor is loopback too.
+reset_rate_table();
+$cli_limiter = new WafRateLimit( $clock, array( 'sapi' => 'cli', 'wp_cli' => false, 'remote_addr' => '' ) );
+foreach ( array( 'login', 'xmlrpc', 'rest', 'general' ) as $group ) {
+	$last = null;
+	for ( $i = 0; $i < 4; $i++ ) {
+		$last = $cli_limiter->check( '203.0.113.10', $group, 2 );
+	}
+	check( "CLI exempt from {$group} rate limit", true === $last['allowed'] && true === $last['exempt'] && 0 === $last['count'] );
+}
+$wp_cli_limiter = new WafRateLimit( $clock, array( 'sapi' => 'fpm-fcgi', 'wp_cli' => true, 'remote_addr' => '203.0.113.10' ) );
+check( 'WP_CLI constant exempt from login rate limit', true === $wp_cli_limiter->check( '203.0.113.10', 'login', 1 )['exempt'] );
+foreach ( array( '127.0.0.1', '::1' ) as $loopback ) {
+	$loopback_limiter = new WafRateLimit(
+		$clock,
+		array( 'sapi' => 'fpm-fcgi', 'wp_cli' => false, 'remote_addr' => $loopback )
+	);
+	$last = null;
+	for ( $i = 0; $i < 4; $i++ ) {
+		$last = $loopback_limiter->check( $loopback, 'general', 2 );
+	}
+	check( "loopback {$loopback} exempt for general", true === $last['allowed'] && true === $last['exempt'] );
+	foreach ( array( 'login', 'xmlrpc', 'rest' ) as $group ) {
+		$last = null;
+		for ( $i = 0; $i < 3; $i++ ) {
+			$last = $loopback_limiter->check( $loopback, $group, 2 );
+		}
+		check( "loopback {$loopback} still counted for {$group}", false === $last['allowed'] && false === $last['exempt'] );
+	}
+}
+// Spoofed X-Forwarded-For: 127.0.0.1 from a remote address:
+// resolved IP claims loopback, REMOTE_ADDR does not.
+$spoof_limiter = new WafRateLimit(
+	$clock,
+	array( 'sapi' => 'fpm-fcgi', 'wp_cli' => false, 'remote_addr' => '198.51.100.30' )
+);
+$last = null;
+for ( $i = 0; $i < 3; $i++ ) {
+	$last = $spoof_limiter->check( '127.0.0.1', 'general', 2 );
+}
+check( 'spoofed loopback header from remote not exempt', false === $last['allowed'] && false === $last['exempt'] );
+// Local reverse proxy forwarding a public visitor.
+$proxy_limiter = new WafRateLimit(
+	$clock,
+	array( 'sapi' => 'fpm-fcgi', 'wp_cli' => false, 'remote_addr' => '127.0.0.1' )
+);
+$last = null;
+for ( $i = 0; $i < 3; $i++ ) {
+	$last = $proxy_limiter->check( '198.51.100.31', 'general', 2 );
+}
+check( 'proxied public visitor via loopback not exempt', false === $last['allowed'] && false === $last['exempt'] );
+$near_loopback_limiter = new WafRateLimit(
+	$clock,
+	array( 'sapi' => 'fpm-fcgi', 'wp_cli' => false, 'remote_addr' => '127.0.0.2' )
+);
+check( '127.0.0.2 is not exempt loopback', false === $near_loopback_limiter->check( '127.0.0.2', 'general', 1 )['exempt'] );
+
+// Through inspect() in block mode with a low general limit:
+// loopback/CLI recovery never 429s, remote spoofing does.
+reset_settings(
+	array(
+		'waf_mode'                    => 'block',
+		'waf_rate_limit_per_minute'   => 1,
+	)
+);
+reset_rate_table();
+$loopback_request = waf_request( array( 'ip' => '127.0.0.1', 'remote_addr' => '127.0.0.1' ) );
+check(
+	'block mode loopback general never 429',
+	null === $waf->inspect( $loopback_request ) && null === $waf->inspect( $loopback_request )
+);
+$cli_login = waf_request(
+	array(
+		'uri'         => '/wp-login.php',
+		'method'      => 'POST',
+		'ip'          => '198.51.100.32',
+		'remote_addr' => '',
+		'sapi'        => 'cli',
+		'post'        => array( 'log' => 'someone' ),
+	)
+);
+check(
+	'block mode CLI login never 429',
+	null === $waf->inspect( $cli_login ) && null === $waf->inspect( $cli_login )
+);
+$spoof_request = waf_request( array( 'ip' => '127.0.0.1', 'remote_addr' => '198.51.100.33' ) );
+$waf->inspect( $spoof_request );
+$spoof_blocked = false;
+try {
+	$waf->inspect( $spoof_request );
+} catch ( ABSS_Test_WP_Die $e ) {
+	$spoof_blocked = true;
+}
+check( 'block mode spoofed loopback still 429', $spoof_blocked );
+reset_settings();
+reset_rate_table();
 
 // ------------------------------------------------------------------
 // Oversized-body policy + coverage classification.
@@ -672,6 +778,93 @@ check( 'JSON duplicate sensitive key flagged', null !== $hit && 'waf_param_pollu
 check( 'pollution exclusion can be added', Waf::add_exclusion( array( 'path' => '/', 'param' => 'q', 'rule' => 'waf_param_pollution' ) ) );
 check( 'pollution exclusion applies by rule + param', null === $waf->evaluate( waf_request( array( 'uri' => '/?q=one&q=two', 'get' => array( 'q' => 'two' ) ) ) ) );
 Settings::update( array( 'waf_exclusions' => array() ) );
+
+// Narrow GET exclusion (QA issue 2): exact path+param+rule
+// passes in the query string, neighbouring variants hit.
+reset_settings(
+	array(
+		'waf_exclusions' => array(
+			array( 'path' => '/find/*', 'param' => 'q', 'rule' => 'sqli_union_select' ),
+		),
+	)
+);
+$sqli_value = '1 union select user_pass from wp_users';
+check(
+	'GET narrow exclusion exact match passes',
+	null === $waf->evaluate( waf_request( array(
+		'uri' => '/find/?q=1+union+select+user_pass+from+wp_users',
+		'get' => array( 'q' => $sqli_value ),
+	) ) )
+);
+$hit = $waf->evaluate( waf_request( array(
+	'uri' => '/find/?q=1+union+select+user_pass+from+wp_users&other=1+union+select+user_pass+from+wp_users',
+	'get' => array( 'q' => $sqli_value, 'other' => $sqli_value ),
+) ) );
+check( 'GET narrow exclusion neighbouring param hits', null !== $hit && 'sqli_union_select' === $hit['rule'] );
+$hit = $waf->evaluate( waf_request( array(
+	'uri' => '/find/?other=1+union+select+user_pass+from+wp_users',
+	'get' => array( 'other' => $sqli_value ),
+) ) );
+check( 'GET narrow exclusion absent param does not relieve neighbour', null !== $hit && 'sqli_union_select' === $hit['rule'] );
+$hit = $waf->evaluate( waf_request( array(
+	'uri' => '/find/?q=1+union+select+user_pass+from+wp_users+%3Cscript%3Ex%3C%2Fscript%3E',
+	'get' => array( 'q' => $sqli_value . ' <script>x</script>' ),
+) ) );
+check(
+	'GET narrow exclusion neighbouring rule in same param hits',
+	null !== $hit && 'xss_script_tag' === $hit['rule'] && 'q' === $hit['param']
+);
+$hit = $waf->evaluate( waf_request( array(
+	'uri' => '/elsewhere/?q=1+union+select+user_pass+from+wp_users',
+	'get' => array( 'q' => $sqli_value ),
+) ) );
+check( 'GET narrow exclusion neighbouring path hits', null !== $hit && 'sqli_union_select' === $hit['rule'] );
+$hit = $waf->evaluate( waf_request( array(
+	'uri' => '/find/union%20select/?q=1+union+select+user_pass+from+wp_users',
+	'get' => array( 'q' => $sqli_value ),
+) ) );
+check( 'GET narrow exclusion does not relieve path payload', null !== $hit && 'sqli_union_select' === $hit['rule'] );
+// Custom rules get the same narrow GET relief, no wider.
+reset_settings(
+	array(
+		'waf_custom_rules' => array(
+			array( 'pattern' => 'evilbot', 'action' => 'block', 'label' => 'bot' ),
+		),
+		'waf_exclusions'   => array(
+			array( 'path' => '/find/', 'param' => 'q', 'rule' => 'custom_1' ),
+		),
+	)
+);
+check(
+	'GET custom-rule narrow exclusion exact match passes',
+	null === $waf->evaluate( waf_request( array(
+		'uri' => '/find/?q=evilbot',
+		'get' => array( 'q' => 'evilbot' ),
+	) ) )
+);
+$hit = $waf->evaluate( waf_request( array(
+	'uri' => '/find/?q=evilbot&other=evilbot',
+	'get' => array( 'q' => 'evilbot', 'other' => 'evilbot' ),
+) ) );
+check( 'GET custom-rule exclusion neighbouring param hits', null !== $hit && 'custom_1' === $hit['rule'] );
+// A custom pattern spanning the excluded pair and a
+// neighbour is not attributable to the excluded param alone.
+reset_settings(
+	array(
+		'waf_custom_rules' => array(
+			array( 'pattern' => 'foo.*bar', 'action' => 'block', 'label' => 'span' ),
+		),
+		'waf_exclusions'   => array(
+			array( 'path' => '/find/', 'param' => 'q', 'rule' => 'custom_1' ),
+		),
+	)
+);
+$hit = $waf->evaluate( waf_request( array(
+	'uri' => '/find/?q=foo&other=bar',
+	'get' => array( 'q' => 'foo', 'other' => 'bar' ),
+) ) );
+check( 'GET custom-rule exclusion spanning pairs still hits', null !== $hit && 'custom_1' === $hit['rule'] );
+reset_settings();
 
 Settings::update( array( 'waf_param_pollution_enabled' => false ) );
 check( 'pollution toggle off disables detection', null === $waf->evaluate( waf_request( array( 'uri' => '/?q=one&q=two', 'get' => array( 'q' => 'two' ) ) ) ) );

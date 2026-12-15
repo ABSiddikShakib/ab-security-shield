@@ -4,12 +4,15 @@
  *
  * Deactivation stops background work but keeps settings and data,
  * so reactivating restores the previous configuration. Full data
- * removal happens only in uninstall.php.
+ * removal happens only in uninstall.php. The deactivation itself
+ * is recorded in the activity log (see log_own_deactivation()).
  *
  * @package ABSecurityShield
  */
 
 namespace ABSecurityShield;
+
+use Throwable;
 
 defined( 'ABSPATH' ) || exit;
 
@@ -95,6 +98,7 @@ class Deactivator {
 				$offset     += $batch_count;
 			} while ( self::SITE_BATCH === $batch_count );
 			if ( $offset > 0 ) {
+				self::log_own_deactivation();
 				return;
 			}
 			// No sites returned (lookup failure): fall through
@@ -102,6 +106,7 @@ class Deactivator {
 		}
 
 		self::clear_cron_hooks();
+		self::log_own_deactivation();
 
 		// Transients and data are deliberately kept on
 		// deactivation (they expire on their own, within 24h);
@@ -118,5 +123,74 @@ class Deactivator {
 		foreach ( self::CRON_HOOKS as $hook ) {
 			wp_clear_scheduled_hook( $hook );
 		}
+	}
+
+	/**
+	 * Record this plugin's own deactivation in the activity log.
+	 *
+	 * ActivityLog normally logs plugin deactivations from
+	 * the deactivated_plugin hook, which core fires right
+	 * after this deactivation hook while the listener is
+	 * still registered — so when that listener is present
+	 * it logs the event and this method does nothing,
+	 * keeping the record to exactly one row. When the
+	 * listener is absent (deactivation invoked without
+	 * Plugin::run() having registered it), log directly.
+	 * If the activity table does not exist or logging
+	 * fails, deactivation must not fail with it; the log
+	 * writer itself also never throws.
+	 *
+	 * @return void
+	 */
+	private static function log_own_deactivation() {
+		if ( self::activity_log_listener_registered( 'deactivated_plugin', 'log_plugin_deactivated' ) ) {
+			return;
+		}
+		try {
+			( new ActivityLog() )->log_plugin_deactivated( ABSS_PLUGIN_BASENAME );
+		} catch ( Throwable $e ) {
+			unset( $e );
+		}
+	}
+
+	/**
+	 * Whether ActivityLog's listener for a hook is registered.
+	 *
+	 * Inspects the core $wp_filter registry (WP_Hook objects
+	 * since WordPress 4.7; plain arrays tolerated) for an
+	 * ActivityLog callback with the given method name.
+	 *
+	 * @param string $hook   Hook name.
+	 * @param string $method ActivityLog method name.
+	 * @return bool
+	 */
+	private static function activity_log_listener_registered( $hook, $method ) {
+		global $wp_filter;
+
+		if ( ! isset( $wp_filter[ $hook ] ) ) {
+			return false;
+		}
+		$registered = $wp_filter[ $hook ];
+		$callbacks  = is_object( $registered ) && isset( $registered->callbacks ) && is_array( $registered->callbacks )
+			? $registered->callbacks
+			: ( is_array( $registered ) ? $registered : array() );
+
+		foreach ( $callbacks as $priority_callbacks ) {
+			if ( ! is_array( $priority_callbacks ) ) {
+				continue;
+			}
+			foreach ( $priority_callbacks as $entry ) {
+				$callback = is_array( $entry ) && isset( $entry['function'] ) ? $entry['function'] : $entry;
+				if ( ! is_array( $callback ) || ! isset( $callback[0], $callback[1] ) || $method !== $callback[1] ) {
+					continue;
+				}
+				if ( $callback[0] instanceof ActivityLog
+					|| ( is_string( $callback[0] ) && 'ABSecurityShield\ActivityLog' === ltrim( $callback[0], '\\' ) ) ) {
+					return true;
+				}
+			}
+		}
+
+		return false;
 	}
 }

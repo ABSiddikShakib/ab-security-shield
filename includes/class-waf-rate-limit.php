@@ -64,6 +64,23 @@ default an exceeded limit only logs):
 	group. waf_rate_limit_enabled = false disables all of it.
 - Allowlisted IPs and (unless waf_inspect_admins is on)
 	administrators are exempt; an unknown/empty IP fails open.
+- Local recovery is never rate limited. A CLI process
+	(php_sapi_name() === 'cli', or the WP_CLI constant) is
+	exempt for every group: it already has local code
+	execution, no remote request can become the CLI SAPI,
+	and counting it only breaks WP-CLI/cron recovery when a
+	low general limit is configured. Loopback HTTP is
+	exempt for the general group only (wp-admin counts as
+	general), and only when REMOTE_ADDR itself is exactly
+	127.0.0.1 or ::1 AND the resolved client IP is also
+	loopback — forwarded headers (X-Forwarded-For and
+	friends) can therefore never grant the exemption, and
+	a local reverse proxy forwarding a real visitor (whose
+	resolved IP is public) does not exempt that visitor.
+	Login/XML-RPC/REST limits still apply to loopback HTTP,
+	so a local service or SSRF cannot brute-force
+	credentials uncounted; true recovery belongs on CLI,
+	which is exempt above.
 */
 
 /**
@@ -119,12 +136,27 @@ class WafRateLimit {
 	private $clock;
 
 	/**
+	 * Injected request context for the local-recovery
+	 * exemption (sapi, wp_cli, remote_addr), or null to
+	 * read the real process/request. Injectable because
+	 * the unit tests themselves run under the CLI SAPI and
+	 * must be able to simulate a web request; an injected
+	 * context with missing keys fails closed (not CLI, no
+	 * loopback), never open.
+	 *
+	 * @var array{sapi?:string,wp_cli?:bool,remote_addr?:string}|null
+	 */
+	private $context;
+
+	/**
 	 * Constructor.
 	 *
-	 * @param callable|null $clock Optional clock for tests.
+	 * @param callable|null $clock   Optional clock for tests.
+	 * @param array|null    $context Optional sapi/wp_cli/remote_addr context for tests.
 	 */
-	public function __construct( $clock = null ) {
-		$this->clock = $clock;
+	public function __construct( $clock = null, $context = null ) {
+		$this->clock   = $clock;
+		$this->context = is_array( $context ) ? $context : null;
 	}
 
 	/**
@@ -257,19 +289,89 @@ class WafRateLimit {
 	}
 
 	/**
-	 * Whether this IP is exempt (allowlisted, or unknown —
-	 * an undetectable IP must fail open, never lock out a
-	 * whole site behind one shared empty key).
+	 * Whether this request is exempt from counting:
+	 * allowlisted IP, unknown IP (an undetectable IP must
+	 * fail open, never lock out a whole site behind one
+	 * shared empty key), CLI process (every group), or
+	 * loopback HTTP (general group only). See the file
+	 * header for why the loopback scope is general-only
+	 * and why headers can never grant it.
 	 *
-	 * @param string $ip Visitor IP.
+	 * @param string $ip    Resolved visitor IP.
+	 * @param string $group Endpoint group.
 	 * @return bool
 	 */
-	public function is_exempt( $ip ) {
+	public function is_exempt( $ip, $group = 'general' ) {
 		if ( ! is_string( $ip ) || '' === $ip ) {
 			return true;
 		}
 
-		return ( new LoginProtection() )->is_allowlisted( $ip );
+		if ( ( new LoginProtection() )->is_allowlisted( $ip ) ) {
+			return true;
+		}
+
+		$context = $this->request_context();
+
+		// CLI recovery (WP-CLI, system cron, imports): a
+		// local process with code execution already; exact
+		// SAPI match only, so the built-in web server
+		// ('cli-server') and every web SAPI still count.
+		if ( 'cli' === $context['sapi'] || $context['wp_cli'] ) {
+			return true;
+		}
+
+		// Loopback HTTP, general group only. REMOTE_ADDR is
+		// the direct connection set by the server — never a
+		// forwarded header — and the resolved client IP must
+		// also be loopback, so a local reverse proxy
+		// forwarding a public visitor does not exempt them,
+		// and a spoofed X-Forwarded-For: 127.0.0.1 from a
+		// remote address grants nothing.
+		return 'general' === $group
+			&& self::is_loopback_address( $context['remote_addr'] )
+			&& self::is_loopback_address( $ip );
+	}
+
+	/**
+	 * Whether an address is exactly IPv4 or IPv6 loopback.
+	 * The wider 127.0.0.0/8 range is deliberately not
+	 * exempt: only the two addresses a local recovery
+	 * request actually arrives from.
+	 *
+	 * @param string $address Address to test.
+	 * @return bool
+	 */
+	private static function is_loopback_address( $address ) {
+		return is_string( $address )
+			&& in_array( trim( $address ), array( '127.0.0.1', '::1' ), true );
+	}
+
+	/**
+	 * SAPI / WP-CLI / REMOTE_ADDR context: the injected
+	 * test context when given (missing keys fail closed),
+	 * otherwise the real process and direct connection.
+	 * Forwarded headers are never read here.
+	 *
+	 * @return array{sapi:string,wp_cli:bool,remote_addr:string}
+	 */
+	private function request_context() {
+		if ( null !== $this->context ) {
+			return array(
+				'sapi'        => isset( $this->context['sapi'] ) && is_string( $this->context['sapi'] )
+					? $this->context['sapi'] : '',
+				'wp_cli'      => ! empty( $this->context['wp_cli'] ),
+				'remote_addr' => isset( $this->context['remote_addr'] ) && is_string( $this->context['remote_addr'] )
+					? $this->context['remote_addr'] : '',
+			);
+		}
+
+		return array(
+			'sapi'        => (string) php_sapi_name(),
+			'wp_cli'      => defined( 'WP_CLI' ) && WP_CLI,
+			// phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Compared exactly to 127.0.0.1/::1 only; never output or stored.
+			'remote_addr' => isset( $_SERVER['REMOTE_ADDR'] ) && is_string( $_SERVER['REMOTE_ADDR'] )
+				? trim( wp_unslash( $_SERVER['REMOTE_ADDR'] ) ) : '', // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- See above.
+		);
 	}
 
 	/**
@@ -302,7 +404,7 @@ class WafRateLimit {
 			return $result;
 		}
 
-		if ( $this->is_exempt( $ip ) ) {
+		if ( $this->is_exempt( $ip, $group ) ) {
 			$result['exempt'] = true;
 			return $result;
 		}
